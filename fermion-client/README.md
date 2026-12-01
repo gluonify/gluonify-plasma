@@ -66,6 +66,7 @@ It also carries `stepId()` (the BPMN step, since the same skill can be used twic
 - Heartbeat: while a handler runs, a `Progress` (`correlationId`, `action`, `stepId`) is sent every `heartbeat-interval`; fermion does not resend a task whose node is beating. `SkillHandler.expectedDuration()` (optional, announced in `Hello` in ISO-8601) covers what the heartbeat cannot see, for example a multi-day human validation that the node keeps outside the handler.
 
 - Reconnection: a scheduled task that pings (5 s) and reconnects; a NEW connector per attempt (a reused connector accumulates headers until HTTP 431).
+- Shutdown: on Quarkus's `ShutdownEvent` the client closes its connection (bounded wait of 5 s) while Vert.x still runs, then neither connects nor reconnects; the `Start` messages still queued are not replayed (`fermion-client=shutdown ... pending=N not submitted`, WARN). Left open, the channel was closed by Vert.x after its executors had stopped (`RejectedExecutionException: Executor is being shut down` logged at each redeployment).
 - `startWorkflow(workflow, correlationId, [globalTransactionId], payload)`: during a disconnection, the `Start` goes into a bounded queue, replayed in order after `Auth` and `Hello`. Queue full: `FermionQueueFullException`. Inactive client: `FermionClientException`.
 - `announceUsage()` re-announces skills and workflows (`WorkflowUsage`); `onWorkflowError((correlationId, message) -> …)` receives refusals; `isConnected()`.
 - Native: the SDK types are in `Reflection.java`; no static `HttpClient` or `Random`.

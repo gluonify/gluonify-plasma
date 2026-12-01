@@ -18,6 +18,7 @@ import tools.jackson.databind.json.JsonMapper;
 /** The Fermion client without a server: which URL it settles on, how it connects, queues, replays and reconnects, with every failure the network can bring. */
 class FermionClientPlainGapsTest {
     static final String PROBE_URL = "GLUONIFY_SERVICE_FERMION_URL";
+    static final List<String> CLOSED_ONCE = List.of("close");
 
     final ObjectMapper mapper = JsonMapper.builder().build();
     final PlainFermionFixtures.Link first = new PlainFermionFixtures.Link("c-1");
@@ -331,5 +332,57 @@ class FermionClientPlainGapsTest {
         c.reconnect();
         assertTrue(c.isConnected());
         assertEquals(2, second.sent.size());
+    }
+
+    // --- shutdown ---
+
+    @Test
+    void theShutdownClosesTheConnectionAndNothingReconnectsAfterIt() {
+        final FermionClient c = active();
+        c.connect();
+        c.onStop(null);
+        assertEquals(CLOSED_ONCE, first.events, "the connection is closed while Vert.x still runs");
+        assertFalse(c.isConnected());
+        final PlainFermionFixtures.Link late = new PlainFermionFixtures.Link("after-stop");
+        next[0] = late;
+        c.reconnect();
+        c.connect();
+        assertEquals(1, c.connectorsCreated(), "no attempt once the application stops");
+        assertTrue(late.sent.isEmpty());
+        c.connectionLost(first.connection());
+        c.onStop(null);
+        assertEquals(CLOSED_ONCE, first.events, "a second event closes nothing more");
+    }
+
+    @Test
+    void aConnectionThatCannotBeClosedAtShutdownIsStillForgotten() {
+        final FermionClient c = active();
+        c.connect();
+        first.closeFails = true;
+        c.onStop(null);
+        assertEquals(CLOSED_ONCE, first.events);
+        assertFalse(c.isConnected());
+    }
+
+    @Test
+    void theQueuedStartsAreNotReplayedAfterTheShutdown() {
+        final FermionClient c = active();
+        c.startWorkflow("stopping", "queued-at-stop", Map.of());
+        c.onStop(null);
+        c.reconnect();
+        c.connect();
+        assertEquals(0, c.connectorsCreated());
+        assertEquals(1, c.pendingCount(), "kept, never sent");
+        assertTrue(first.sent.isEmpty());
+    }
+
+    @Test
+    void aDisabledClientIgnoresTheShutdown() {
+        final FermionClient off = client(Map.of());
+        off.onStop(null);
+        off.reconnect();
+        assertFalse(off.isConnected());
+        assertEquals(0, off.connectorsCreated());
+        assertTrue(connectorCalls.isEmpty());
     }
 }

@@ -88,7 +88,10 @@ final class PlainFermionFixtures {
                     yield null;
                 }
                 case "sendPing" -> pingFails ? Uni.createFrom().failure(new IllegalStateException("no pong")) : Uni.createFrom().voidItem();
-                case "close" -> closeFails ? Uni.createFrom().failure(new IllegalStateException("already dead")) : Uni.createFrom().voidItem();
+                case "close" -> {
+                    events.add("close");
+                    yield closeFails ? Uni.createFrom().failure(new IllegalStateException("already dead")) : Uni.createFrom().voidItem();
+                }
                 case "toString" -> "Link[" + id + "]";
                 case "hashCode" -> id.hashCode();
                 case "equals" -> p == a[0];

@@ -6,6 +6,7 @@ import io.gluonify.plasma.fermion.WorkflowDescriptor;
 import io.gluonify.plasma.services.Endpoint;
 import io.gluonify.plasma.services.GluonifyServices;
 import io.quarkus.logging.Log;
+import io.quarkus.runtime.ShutdownEvent;
 import io.quarkus.runtime.StartupEvent;
 import io.quarkus.scheduler.Scheduled;
 import io.quarkus.websockets.next.WebSocketClientConnection;
@@ -31,6 +32,7 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * Permanent connection to gluonify-fermion and workflow submission API. A node can submit, run tasks (beans
  * {@link SkillHandler}), or both. Automatic reconnection; the {@code Start} messages emitted during a disconnection wait in a bounded queue.
+ * The connection is closed when the application stops ({@link ShutdownEvent}), and never reopened after.
  */
 @ApplicationScoped
 public class FermionClient {
@@ -78,6 +80,8 @@ public class FermionClient {
     /** The version {@link #matrix()} settled on, {@code null} for none; meaningful once {@code matrixRead}. Guarded by {@code matrixLock}. */
     private String matrixVersion;
     private boolean matrixRead;
+    /** Set once the application stops: no connection, reconnection nor replay of the queue after it. */
+    private volatile boolean closing;
 
     /** Active client: enabled and fermion URL known (configured, or resolved by {@code GluonifyServices}). */
     public boolean isActive() {
@@ -214,9 +218,38 @@ public class FermionClient {
         }
     }
 
+    /**
+     * Closes the connection while the application stops and Vert.x still runs: left open, the channel would be closed by Vert.x after its event
+     * loops and the worker executor are gone ({@code RejectedExecutionException: Executor is being shut down}). From then on the client neither
+     * connects nor reconnects, and the {@code Start} messages still queued are not replayed (a warning counts them). The wait for an attempt in
+     * progress and for the close are bounded.
+     *
+     * @param event the shutdown event
+     */
+    void onStop(@Observes final ShutdownEvent event) {
+
+        closing = true;
+        synchronized (lock) {
+            if (!pending.isEmpty()) {
+                Log.warnv("fermion-client=shutdown node={0} pending={1} not submitted", identity.id(), pending.size());
+            }
+            final WebSocketClientConnection current = connection.getAndSet(null);
+            if (current == null) {
+                return;
+            }
+            Log.infov("fermion-client=closing node={0}", identity.id());
+            try {
+                current.close().await().atMost(PING_TIMEOUT);
+            }
+            catch (final RuntimeException e) {
+                Log.debugv("fermion-client=close node={0} error={1}", identity.id(), e.getMessage());
+            }
+        }
+    }
+
     @Scheduled(every = "${gluonify.fermion.client.reconnect-interval:10s}", concurrentExecution = Scheduled.ConcurrentExecution.SKIP)
     void reconnect() {
-        if (!isActive()) {
+        if (closing || !isActive()) {
             return;
         }
         final WebSocketClientConnection current = connection.get();
@@ -240,8 +273,14 @@ public class FermionClient {
         connect();
     }
 
-    /** Called when the channel closes: forgets the connection (compared by identifier, so as not to overwrite a more recent connection). */
+    /**
+     * Called when the channel closes: forgets the connection (compared by identifier, so as not to overwrite a more recent connection). Nothing
+     * once the application stops: {@link #onStop} has already forgotten the connection it closes.
+     */
     void connectionLost(final WebSocketClientConnection closed) {
+        if (closing) {
+            return;
+        }
         final WebSocketClientConnection current = connection.get();
         if (current != null && closed != null && current.id().equals(closed.id())) {
             connection.compareAndSet(current, null);
@@ -249,10 +288,10 @@ public class FermionClient {
         }
     }
 
-    /** Attempts a connection (a new connector); on success: {@code Auth}, {@code Hello}, then replay of the queue. */
+    /** Attempts a connection (a new connector); on success: {@code Auth}, {@code Hello}, then replay of the queue. Nothing once the application stops. */
     void connect() {
         synchronized (lock) {
-            if (isConnected()) {
+            if (closing || isConnected()) {
                 return;
             }
             if (!tokens.isResolvable()) {
