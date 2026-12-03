@@ -292,12 +292,12 @@ No platform repository calls the removed forms any more (audit of every sibling 
 
 **Still deprecated in 0.8.0** (kept while the platform's own tests call them; removed in the version after that):
 
-| Deprecated | Use | Remaining callers (2026-11-27) |
+| Deprecated | Use | Remaining callers (2026-12-03) |
 |---|---|---|
-| `new ProcessUsage(proc, cgroupRoot, ticks, nowMs, startMs, heapBytes)` | `new ProcessUsage(new ProcessUsage.Roots(proc, cgroupRoot), ticks, nowMs, startMs, heapBytes)` | the `UsageContractTest` of 21 components, higgs `UsageResourceTest`, sea `RuntimeConfigTest` |
-| `new UsageResource(usage, clock, contributors, component, version, instance, node)` | `new UsageResource(usage, clock, contributors, new UsageReport.Identity(component, version, instance, node))` | the `UsageContractTest` of 21 components, sea `RuntimeConfigTest`, strange `NodeUsageUnitTest` |
-| `UsageMeter.add(at, subject, unit, dims, quantity, internal, onBehalfOf)` | `add(at, subject, new UsageMeter.Measure(unit, dims, quantity), new UsageMeter.Attribution(internal, onBehalfOf))` | higgs `UsageRelayTest` |
-| `UsageReport.of(component, version, instance, node, at, process, cgroup, attribution, shares[, storageBytes])` | `UsageReport.of(new Identity(component, version, instance, node), new Snapshot(at, process, cgroup), attribution, shares[, storageBytes])` | higgs `UsageResourceTest` and `UsageResourceMergeBranchesTest`, rup `RupUsageContributorTest` |
+| `new ProcessUsage(proc, cgroupRoot, ticks, nowMs, startMs, heapBytes)` | `new ProcessUsage(new ProcessUsage.Roots(proc, cgroupRoot), ticks, nowMs, startMs, heapBytes)` | sea `RuntimeConfigTest.java:75` only (every `UsageContractTest`, higgs `UsageResourceTest` and strange `NodeUsageUnitTest` moved on 2026-12-03) |
+| `new UsageResource(usage, clock, contributors, component, version, instance, node)` | `new UsageResource(usage, clock, contributors, new UsageReport.Identity(component, version, instance, node))` | sea `RuntimeConfigTest.java:75` only |
+| `UsageMeter.add(at, subject, unit, dims, quantity, internal, onBehalfOf)` | `add(at, subject, new UsageMeter.Measure(unit, dims, quantity), new UsageMeter.Attribution(internal, onBehalfOf))` | none (2026-12-03) |
+| `UsageReport.of(component, version, instance, node, at, process, cgroup, attribution, shares[, storageBytes])` | `UsageReport.of(new Identity(component, version, instance, node), new Snapshot(at, process, cgroup), attribution, shares[, storageBytes])` | none (2026-12-03) |
 
 ## License
 
