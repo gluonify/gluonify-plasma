@@ -58,4 +58,28 @@
       <scope>test</scope>
     </dependency>
   </dependencies>
+
+  <build>
+    <plugins>
+      <!-- GdownDatabaseMarkerIT reads the packaged jar as Bup reads it (the marker META-INF/gluonify/gdown-database): after package, in verify. -->
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-failsafe-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <gluonify.gdown.jar>${project.build.directory}/${project.build.finalName}.jar</gluonify.gdown.jar>
+          </systemPropertyVariables>
+        </configuration>
+        <executions>
+          <execution>
+            <id>gluonify-packaged-jar</id>
+            <goals>
+              <goal>integration-test</goal>
+              <goal>verify</goal>
+            </goals>
+          </execution>
+        </executions>
+      </plugin>
+    </plugins>
+  </build>
 </project>

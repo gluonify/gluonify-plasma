@@ -6,7 +6,18 @@ gDown over Bolt for customer applications, in three small pieces:
 - **`WideNumbers`**: gDown's integers beyond 64 bits (`INT128`, `UINT64`…), `FLOAT128`/`FLOAT256` values and exact decimals (`DECIMAL(p, s)`, GQL batch G11) travel over Bolt as their decimal text (`cast("p", "DECIMAL(10, 2)")` casts a text parameter to a decimal type). `WideNumbers.integer(BigInteger)` and `decimal(BigDecimal)` make a parameter, `WideNumbers.cast("p", "INT128")` the `CAST($p AS INT128)` that gives it its type in the statement, `integer(Value)` and `decimal(Value)` read a result back whatever its Bolt form.
 - **Converters**: `io.gluonify.plasma.gdown.ogm.BigIntegerConverter` / `BigDecimalConverter` for Neo4j-OGM (`@Convert`), `io.gluonify.plasma.gdown.springdata.BigIntegerPropertyConverter` / `BigDecimalPropertyConverter` for Spring Data Neo4j (`@ConvertWith`). A value that fits a Bolt integer is stored as one; a wider one is stored as its text (a statement with `CAST` stores the typed value). A Bolt float is read as its shortest decimal text (`BigDecimal.valueOf`).
 
-The jar carries the service marker `META-INF/gluonify/services/gdown`: Bup adds `?gdown` to `uses` when it finds it on the runtime classpath (it already infers `gdown` from the Neo4j driver, Neo4j-OGM, Spring Data Neo4j and `quarkus-neo4j`). It does **not** carry `META-INF/gluonify/gdown-database`: `GdownDriver` reads neither `GLUONIFY_GDOWN_DATABASE` nor the confined account's `GLUONIFY_GDOWN_USER` / `GLUONIFY_GDOWN_PASSWORD`, so depending on the module does not ask for a dedicated database; an application that wants one references those variables in its configuration or declares `gdownDatabase: true` (see gluonify-bup).
+## Markers read by the builder
+
+The jar carries two markers, read by Bup (gluonify-bup) by their entry name in the jars of the `io.gluonify.plasma` group on the application's runtime classpath (their content, the marker's own name, is not read):
+
+| Entry | Bup infers | What the application gets |
+|---|---|---|
+| `META-INF/gluonify/services/gdown` | `?gdown` added to `uses` (Bup also infers it from the Neo4j driver, Neo4j-OGM, Spring Data Neo4j and `quarkus-neo4j`) | the gDown address (`GLUONIFY_SERVICE_GDOWN_URL`, `GLUONIFY_GDOWN_BOLT_URL`) and its token, the network towards gDown |
+| `META-INF/gluonify/gdown-database` (decision of the user, 2026-12-04; first in the SDK version after 0.7.5) | `gdownDatabase: true` (`GdownDatabaseInference.MARKER`), when nothing is declared and no packaged configuration already references `${GLUONIFY_GDOWN_DATABASE\|USER\|PASSWORD}` | a **dedicated gDown database**: its own Raft group, a confined account, and the variables `GLUONIFY_GDOWN_DATABASE`, `GLUONIFY_GDOWN_USER` and `GLUONIFY_GDOWN_PASSWORD` (the password as a secret); the database is never deleted with a redeployment |
+
+A declared `gdownDatabase` (build request or `gluonify.json`) always wins: `"gdownDatabase": false` switches the inference off, which an application must declare when it wants no dedicated database or when its organization's contract sets `services.gdownDatabase=false` (Higgs refuses the deployment otherwise). Bup's build log names the origin, for example `dedicated gDown database: true (inferred: gluonify-plasma-gdown (META-INF/gluonify/gdown-database))`.
+
+`GdownDriver` itself is unchanged: it still presents the application's token as a bearer token, reads none of the three variables and names no database, so its sessions go where the server sends that token. An application reaches its dedicated database through its own configuration of those variables (the confined account, as gluonify-source does). Making the driver select the dedicated database, and choosing which credential it then presents, is a later design (plasma `plan.md`).
 
 ## Dependencies
 
@@ -40,4 +51,4 @@ A statement in the GQL language mode may also write the literal: `CYPHER ql=GQL 
 
 ## Tests
 
-`WideNumbersTest`, `GdownDriverTest` (settings, schemes, trust, token manager; the driver is built without connecting), `BigIntegerConverterTest`, `BigDecimalConverterTest`, `PropertyConverterTest`, `ServiceMarkerTest`.
+`WideNumbersTest`, `GdownDriverTest` (settings, schemes, trust, token manager; the driver is built without connecting), `BigIntegerConverterTest`, `BigDecimalConverterTest`, `PropertyConverterTest`, `ServiceMarkerTest` (both markers in `target/classes`), and `GdownDatabaseMarkerIT` (failsafe, after `package`: the built jar copied as Bup copies the runtime classpath, `<group>.<artifact>-<version>.jar`, and looked up for `META-INF/gluonify/gdown-database` as Bup does; both markers are files of the jar).

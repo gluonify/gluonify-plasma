@@ -1,6 +1,7 @@
 package io.gluonify.plasma.gdown;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.net.URISyntaxException;
@@ -15,17 +16,30 @@ import java.util.zip.ZipFile;
 import org.junit.jupiter.api.Test;
 
 /**
- * Service marker ({@code META-INF/gluonify/services/<service>}, see the gluonify-plasma README): the gDown client declares the {@code gdown} service. The builder (Bup) reads
- * these markers in the jars of the application's run-time classpath and infers {@code uses} from them.
+ * Markers of the module (see the gluonify-plasma README), read by the builder (Bup) in the jars of the application's run-time classpath: the service marker
+ * {@code META-INF/gluonify/services/gdown}, from which Bup infers {@code uses}, and {@code META-INF/gluonify/gdown-database}, from which it infers {@code gdownDatabase: true}.
+ *
+ * @author David CABILLIC
  */
 class ServiceMarkerTest {
 
     static final String DIR = "META-INF/gluonify/services/";
 
+    /** The entry Bup looks for ({@code GdownDatabaseInference.MARKER}): its name only, the content is not read. */
+    static final String DATABASE_MARKER = "META-INF/gluonify/gdown-database";
+
     @Test
     void theModuleCarriesTheGdownMarker() throws Exception {
 
         assertEquals(Set.of("gdown"), markers(GdownDriver.class));
+    }
+
+    @Test
+    void theModuleCarriesTheDedicatedDatabaseMarker() throws Exception {
+
+        final Path location = Path.of(GdownDriver.class.getProtectionDomain().getCodeSource().getLocation().toURI());
+        assertTrue(Files.isDirectory(location), "run from target/classes (the jar is checked by GdownDatabaseMarkerIT)");
+        assertTrue(Files.isRegularFile(location.resolve(DATABASE_MARKER)), DATABASE_MARKER);
     }
 
     /** Markers shipped by the module (the {@code target/classes} folder or jar) that contains {@code owner}, and only it. */
