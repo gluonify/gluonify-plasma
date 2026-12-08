@@ -213,7 +213,7 @@ class GdownDriverTest {
         env.put(USER, " " + ACCOUNT + " ");
         final GdownDriver.Settings s = settings(env);
         assertEquals(ACCOUNT, s.account().user(), "stripped");
-        assertEquals(secret, s.account().password(), "the secret as given");
+        assertEquals(secret, s.account().secret(), "the secret as given");
         assertEquals(AuthTokens.basic(ACCOUNT, secret), s.account().token());
         assertFalse(s.toString().contains(secret), s.toString());
         assertFalse(s.account().toString().contains(secret), s.account().toString());

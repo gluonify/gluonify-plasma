@@ -138,9 +138,9 @@ public final class GdownDriver {
      * The confined account of an application's dedicated database, presented as Bolt {@code basic}.
      *
      * @param user     The account
-     * @param password Its secret, never shown
+     * @param secret   Its secret, never shown
      */
-    record Account(String user, String password) {
+    record Account(String user, String secret) {
 
         /**
          * The Bolt credential.
@@ -149,13 +149,13 @@ public final class GdownDriver {
          */
         AuthToken token() {
 
-            return AuthTokens.basic(user, password);
+            return AuthTokens.basic(user, secret);
         }
 
         @Override
         public String toString() {
 
-            return "Account[user=" + user + ", password=(hidden)]";
+            return "Account[user=" + user + ", secret=(hidden)]";
         }
     }
 
