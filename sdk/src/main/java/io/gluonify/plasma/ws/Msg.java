@@ -90,6 +90,12 @@ public sealed interface Msg {
     String AGENT_FEATURE_FRESH_STATE = "fresh-state-folders";
 
     /**
+     * Cause of a held instance in {@link State#held()}: its process exited with status 78 ({@code EX_CONFIG}, a configuration the application refuses), so the
+     * agent does not start it again until its deployment changes (a new generation or specification).
+     */
+    String HELD_EXIT_78 = "exit-78";
+
+    /**
      * First message from an already enrolled node.
      *
      * <p>{@code features}: optional functions the agent supports (see {@link #AGENT_FEATURE_BOLT_PAIR_FILES}); empty for an older agent, which does not send the field.
@@ -226,14 +232,63 @@ public sealed interface Msg {
      * Running instances, ready ones (Quarkus health check UP) and the generation with which each started; also serves as a heartbeat.
      * {@code pins}: digests of the images designated by a tag that THIS node resolved (application -> {@link ImagePin}); the control-plane records the first one
      * for the whole cluster (gluonify-codex/provenance.md § 8). Absent from an old agent: empty.
+     *
+     * <p>{@code held}: instances the agent holds stopped on purpose (instance name -> cause code, today only {@link #HELD_EXIT_78}): it does not start them again
+     * until their deployment changes, and the control-plane shows them as held rather than failing. Absent from an older agent: empty; an older control-plane
+     * ignores the field (unknown properties are not refused on this channel).
+     *
+     * @param running instances whose process runs
+     * @param ready running instances whose readiness probe answers 200
+     * @param generations generation with which each instance started
+     * @param metrics measurements of the node and its instances; {@code null} reads as empty
+     * @param failures last failure text per instance; {@code null} reads as empty
+     * @param host description of the host; {@code null} for an old agent
+     * @param startups startup times per instance; {@code null} reads as empty
+     * @param pins image digests resolved by this node, per application; {@code null} reads as empty
+     * @param held held instances and their cause code; {@code null} reads as empty
+     * @author David CABILLIC
      */
     record State(List<String> running, List<String> ready, Map<String, Long> generations, Map<String, Double> metrics, Map<String, String> failures, Host host, Map<String, Startup> startups,
-                 Map<String, ImagePin> pins) implements Msg {
+                 Map<String, ImagePin> pins, Map<String, String> held) implements Msg {
+
+        /**
+         * A state whose maps are never null; {@code held} cannot be changed.
+         *
+         * @param running instances whose process runs
+         * @param ready running instances whose readiness probe answers 200
+         * @param generations generation with which each instance started
+         * @param metrics measurements; {@code null} reads as empty
+         * @param failures last failure text per instance; {@code null} reads as empty
+         * @param host description of the host; {@code null} for an old agent
+         * @param startups startup times per instance; {@code null} reads as empty
+         * @param pins image digests per application; {@code null} reads as empty
+         * @param held held instances and their cause code; {@code null} reads as empty
+         */
         public State {
+
             metrics = metrics == null ? Map.of() : metrics;
             failures = failures == null ? Map.of() : failures;
             startups = startups == null ? Map.of() : startups;
             pins = pins == null ? Map.of() : pins;
+            held = held == null ? Map.of() : Map.copyOf(held);
+        }
+
+        /**
+         * Compatibility: state without held instances (an agent that holds none, or an older one).
+         *
+         * @param running instances whose process runs
+         * @param ready running instances whose readiness probe answers 200
+         * @param generations generation with which each instance started
+         * @param metrics measurements; {@code null} reads as empty
+         * @param failures last failure text per instance; {@code null} reads as empty
+         * @param host description of the host; {@code null} for an old agent
+         * @param startups startup times per instance; {@code null} reads as empty
+         * @param pins image digests per application; {@code null} reads as empty
+         */
+        public State(final List<String> running, final List<String> ready, final Map<String, Long> generations, final Map<String, Double> metrics, final Map<String, String> failures, final Host host, final Map<String, Startup> startups,
+                     final Map<String, ImagePin> pins) {
+
+            this(running, ready, generations, metrics, failures, host, startups, pins, null);
         }
 
         /** Compatibility: state without image digests. */
