@@ -14,6 +14,8 @@ import java.util.function.LongSupplier;
  * {@link #add} never blocks (one concurrent table per window); {@link #drain} returns the closed windows as records, numbered by an increasing {@code seq}.
  * A unit outside THIS service's catalog, or a non-enumerated dimension, is refused ({@link #invalid()} counts it, never an exception).
  * Beyond {@code maxKeysPerWindow} keys in a window, the following ones are merged into {@code app = _overflow} of the same organization (§ 4.4): never dropped.
+ *
+ * @author David CABILLIC
  */
 public final class UsageMeter {
     private static final String INTERNAL_SUFFIX = "|internal";
@@ -211,6 +213,17 @@ public final class UsageMeter {
     /** Records of the closed windows (end <= now), removed from the counters. */
     public List<UsageRecord> drain() {
         return drain(clock.getAsLong());
+    }
+
+    /**
+     * Every window, the current one and any later one included (service shutdown, {@link UsageEmitter#spoolAll(long)}).
+     *
+     * @param now the time of the drain, in milliseconds
+     * @return the records of every window
+     */
+    List<UsageRecord> drainAll(final long now) {
+
+        return drain(Long.MAX_VALUE);
     }
 
     /** All the windows closed at {@code now}; with {@code now = Long.MAX_VALUE}, the current window too (service shutdown). */
