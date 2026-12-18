@@ -11,6 +11,7 @@ import java.lang.reflect.RecordComponent;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -44,6 +45,28 @@ class UsageEmitterStatusTest {
 
     @TempDir
     Path dir;
+
+    /**
+     * A reader built before round 65: the report's twelve components, without {@code emitter}.
+     *
+     * @param contract          the contract identifier
+     * @param component         the component
+     * @param version           its version
+     * @param instance          its instance
+     * @param node              its node
+     * @param at                time of the measure
+     * @param process           measures of the process
+     * @param cgroup            measures of the cgroup
+     * @param attribution       confidence of the attribution
+     * @param byApp             shares per application
+     * @param unattributedShare what is attributed to no application
+     * @param storageBytes      occupied storage
+     * @author David CABILLIC
+     */
+    @SuppressWarnings({"java:S107", "gluonify-native:GN13"})
+    record OldReport(String contract, String component, String version, String instance, String node, long at, UsageReport.Process process,
+            UsageReport.Cgroup cgroup, String attribution, List<UsageReport.AppShare> byApp, UsageReport.Share unattributedShare, Long storageBytes) {
+    }
 
     static UsageEmitter.Status status(final int lastStatus, final long n) {
 
@@ -179,6 +202,54 @@ class UsageEmitterStatusTest {
         final UsageReport carried = JSON.readValue(JSON.writeValueAsBytes(old.withEmitter(status(202, 4))), UsageReport.class);
         assertEquals(status(202, 4), carried.emitter());
         assertEquals(old, carried.withEmitter(null));
+    }
+
+    @Test
+    void aReaderOfTheTwelveComponentsReadsTheNewReport() {
+
+        final UsageReport r = new UsageReport(UsageReport.CONTRACT_ID, "rup", "1.0", null, null, T0, new UsageReport.Process(1.0, 2L, "rss", null, null, null),
+                null, UsageReport.NONE, List.of(), null, 7L).withEmitter(status(202, 4));
+        final OldReport old = JsonMapper.builder().build().readValue(JSON.writeValueAsBytes(r), OldReport.class);
+        assertEquals("rup", old.component());
+        assertEquals(7L, old.storageBytes());
+        assertEquals(r.process(), old.process());
+    }
+
+    @Test
+    void oddEntriesOfTheSpoolFolderNeitherWedgeTheEmitterNorOverflowThePendingCount() throws Exception {
+
+        final AtomicLong clock = new AtomicLong(T0);
+        final UsageSpool first = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 10, clock::get, first);
+        m.add(SHOP, UNIT, STD, 1);
+        clock.set(T0 + 60_000);
+        first.append(m.drain());
+        Files.writeString(dir.resolve("b-99999999999999999999-0-1.jsonl"), "{}\n"); // beyond a long: not a name the spool writes
+        Files.writeString(dir.resolve("b-100-99999999999999999999-1.jsonl"), "{}\n");
+        Files.createDirectory(dir.resolve("b-100-7-5.jsonl")); // a directory named like a batch
+        final List<Path> huge = new ArrayList<>();
+        for (int i = 10; i < 20; i++) {
+            huge.add(Files.writeString(dir.resolve("b-100-" + i + "-999999999999999999.jsonl"), "{}\n")); // ten counts of 10^18 overflow a long
+        }
+
+        final UsageSpool again = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
+        assertEquals(first.epoch(), again.epoch(), "the sequence is read back, not reset by an odd name");
+        assertEquals(Long.MAX_VALUE, again.pendingRecords(), "huge counts saturate instead of wrapping");
+        for (final Path p : huge) {
+            Files.delete(p);
+        }
+        assertEquals(Long.MAX_VALUE, again.pendingRecords(), "listed again only after a change of the spool");
+
+        final List<String> bodies = new ArrayList<>();
+        final UsageEmitter e = new UsageEmitter(m, again, () -> body -> {
+            bodies.add(body);
+            return 202;
+        }, clock::get);
+        e.tick();
+        assertEquals(1, bodies.size(), "the real batch is sent");
+        assertEquals(1, e.sent());
+        assertEquals(0, e.status().pending(), "the odd entries are not batches");
+        assertTrue(Files.isDirectory(dir.resolve("b-100-7-5.jsonl")), "left where it is");
     }
 
     @Test

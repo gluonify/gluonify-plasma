@@ -25,7 +25,8 @@ import java.util.regex.Pattern;
  * @author David CABILLIC
  */
 public final class UsageSpool implements UsageMeter.SeqSource {
-    private static final Pattern NAME = Pattern.compile("b-(\\d+)-(\\d+)-(\\d+)\\.jsonl");
+    /** A batch file name: {@code b-<ms>-<n>-<count>.jsonl}, each number at most 18 digits (it always fits a long). */
+    private static final Pattern NAME = Pattern.compile("b-(\\d{1,18})-(\\d{1,18})-(\\d{1,18})\\.jsonl");
 
     private final Path dir;
     private final int maxRecords;
@@ -36,6 +37,8 @@ public final class UsageSpool implements UsageMeter.SeqSource {
     private long counter;
     private long epoch;
     private long seq;
+    /** The records of the batch files at the last listing, or {@code -1} when the spool changed since (guarded by this spool's monitor). */
+    private long filed = -1;
 
     /** A pending batch: its JSON lines, its write date, and its file (null in memory). */
     public record Batch(long at, List<String> lines, Path file) {}
@@ -87,6 +90,7 @@ public final class UsageSpool implements UsageMeter.SeqSource {
         if (dir != null) {
             try {
                 file = dir.resolve("b-" + now + "-" + (counter++) + "-" + lines.size() + ".jsonl");
+                filed = -1;
                 write(file, (String.join("\n", lines) + "\n").getBytes(StandardCharsets.UTF_8));
             } catch (IOException e) {
                 file = null;
@@ -117,11 +121,11 @@ public final class UsageSpool implements UsageMeter.SeqSource {
         return out;
     }
 
-    /** The batch files of the directory, or an empty list if it cannot be listed. */
+    /** The batch files of the directory (regular files named as the spool names them), or an empty list if it cannot be listed. */
     private List<Path> batchFiles() {
         List<Path> files = new ArrayList<>();
         try (DirectoryStream<Path> s = Files.newDirectoryStream(dir, "b-*.jsonl")) {
-            for (Path p : s) if (NAME.matcher(p.getFileName().toString()).matches()) files.add(p);
+            for (Path p : s) if (NAME.matcher(p.getFileName().toString()).matches() && Files.isRegularFile(p)) files.add(p);
         } catch (IOException e) {
             return List.of();
         }
@@ -150,7 +154,8 @@ public final class UsageSpool implements UsageMeter.SeqSource {
 
     /**
      * Number of pending records, counted from the batch file names ({@code b-<ms>-<n>-<count>.jsonl}) and the batches in memory, without reading any file:
-     * cheap enough for {@code GET /q/usage}. {@link #size()} reads the files and skips a batch that cannot be read.
+     * cheap enough for {@code GET /q/usage}: the folder is listed again only after a change of this spool (a file another process drops there is
+     * seen at the next change). {@link #size()} reads the files and skips a batch that cannot be read. Saturates at {@code Long.MAX_VALUE}.
      *
      * @return the records waiting in the spool
      */
@@ -161,28 +166,42 @@ public final class UsageSpool implements UsageMeter.SeqSource {
             n += b.lines().size();
         }
         if (dir != null) {
-            for (final Path p : batchFiles()) {
-                n += countOf(p);
+            if (filed < 0) {
+                filed = filedRecords();
             }
+            n = saturated(n, filed);
         }
         return n;
     }
 
-    /** The record count a batch file name carries; 0 for a name the spool did not write. */
+    /** The records the batch file names of the folder carry, saturated at {@code Long.MAX_VALUE}. */
+    private long filedRecords() {
+
+        long n = 0;
+        for (final Path p : batchFiles()) {
+            n = saturated(n, countOf(p));
+        }
+        return n;
+    }
+
+    /** {@code a + b} for two counts, or {@code Long.MAX_VALUE} beyond. */
+    private static long saturated(final long a, final long b) {
+
+        return a > Long.MAX_VALUE - b ? Long.MAX_VALUE : a + b;
+    }
+
+    /** The record count a batch file name carries (a name that matched {@link #NAME}: at most 18 digits, it fits a long). */
     private static long countOf(final Path p) {
 
-        final Matcher m = NAME.matcher(p.getFileName().toString());
-        try {
-            return m.matches() ? Long.parseLong(m.group(3)) : 0;
-        } catch (NumberFormatException e) {
-            return 0; // a count beyond a long: not a name this spool wrote
-        }
+        final String name = p.getFileName().toString();
+        return Long.parseLong(name.substring(name.lastIndexOf('-') + 1, name.length() - ".jsonl".length()));
     }
 
     /** The batch has been acknowledged by the calorimeter. */
     public synchronized void remove(final Batch b) {
         memory.remove(b);
         if (b.file() != null) {
+            filed = -1;
             try {
                 Files.deleteIfExists(b.file());
             } catch (IOException e) {

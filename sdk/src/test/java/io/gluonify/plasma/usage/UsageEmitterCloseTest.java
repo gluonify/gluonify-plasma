@@ -2,13 +2,16 @@ package io.gluonify.plasma.usage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
+import java.math.BigDecimal;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -16,6 +19,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.jupiter.api.Test;
@@ -90,6 +94,52 @@ class UsageEmitterCloseTest {
             bodies.add(body);
             return 202;
         }
+    }
+
+    /**
+     * A calorimeter whose client ignores interrupts: the first post returns only when the test releases it.
+     *
+     * @author David CABILLIC
+     */
+    static final class Deaf implements UsageEmitter.Transport {
+
+        final CountDownLatch entered = new CountDownLatch(1);
+
+        final CountDownLatch release = new CountDownLatch(1);
+
+        final List<String> bodies = new CopyOnWriteArrayList<>();
+
+        @Override
+        public int post(final String body) {
+
+            bodies.add(body);
+            entered.countDown();
+            boolean interrupted = false;
+            while (release.getCount() > 0) {
+                try {
+                    release.await();
+                } catch (InterruptedException e) {
+                    interrupted = true; // ignored, as a client that does not look at it
+                }
+            }
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+            return 202;
+        }
+    }
+
+    /** The thread of a bounded close's last send blocked in {@link Deaf#post}, or null. */
+    static Thread blockedInDeaf() {
+
+        for (final Map.Entry<Thread, StackTraceElement[]> t : Thread.getAllStackTraces().entrySet()) {
+            for (final StackTraceElement f : t.getValue()) {
+                if (f.getClassName().endsWith("$Deaf")) {
+                    return t.getKey();
+                }
+            }
+        }
+        return null;
     }
 
     static UsageMeter meter(final AtomicLong clock, final UsageMeter.SeqSource seqs) {
@@ -311,5 +361,69 @@ class UsageEmitterCloseTest {
         assertEquals(1, spool.size());
         assertEquals(List.of(), up.bodies);
         assertEquals(List.of(), e.meter().drain(Long.MAX_VALUE));
+    }
+
+    @Test
+    void anEndlessBudgetWaitsForTheSendAndNeverThrows() {
+
+        for (final Duration endless : List.of(ChronoUnit.FOREVER.getDuration(), Duration.ofSeconds(Long.MAX_VALUE), Duration.ofMillis(Long.MAX_VALUE))) {
+            final AtomicLong clock = new AtomicLong(T0 + 1_000);
+            final UsageSpool spool = new UsageSpool(null, 10_000, 86_400_000L, clock::get);
+            final Accepting up = new Accepting();
+            final UsageEmitter e = new UsageEmitter(meter(clock, spool), spool, () -> up, clock::get);
+            e.meter().add(SHOP, UNIT, STD, 1);
+            e.closeWithin(endless);
+            assertEquals(1, e.sent(), endless.toString());
+            assertEquals(0, spool.size());
+        }
+    }
+
+    @Test
+    void aTransportThatIgnoresInterruptsPostsNoFurtherBatchOnceCut() throws Exception {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = meter(clock, spool);
+        m.add(SHOP, UNIT, STD, 1);
+        clock.set(T0 + 61_000);
+        spool.append(m.drain());
+        m.add(SHOP, UNIT, STD, 2); // the current window: a second batch
+        final Deaf deaf = new Deaf();
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> deaf, clock::get);
+        final long started = System.nanoTime();
+        e.closeWithin(Duration.ofMillis(200));
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 200 + MARGIN_MS);
+        assertTrue(deaf.entered.await(5, TimeUnit.SECONDS));
+        final Thread last = blockedInDeaf();
+        assertNotNull(last);
+        assertEquals("gluonify-usage-last-send", last.getName());
+        deaf.release.countDown();
+        last.join(5_000);
+        assertFalse(last.isAlive());
+        assertEquals(1, deaf.bodies.size(), "the first batch only: the pass stops before the next one");
+        assertEquals(1, spool.size(), "the second batch waits for the next emitter");
+    }
+
+    @Test
+    void closeWithAFailingClockStillSpoolsEveryWindow() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
+        final LongSupplier broken = () -> {
+            throw new IllegalStateException("clock broke");
+        };
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, broken, spool);
+        final UsageMeter.Attribution billable = new UsageMeter.Attribution(false, null);
+        m.add(T0 + 1_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        final Accepting up = new Accepting();
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> up, broken);
+        e.close();
+        assertEquals(1, spool.size(), "the current window is spooled");
+        assertEquals(List.of(), up.bodies, "the send reads the clock: nothing sent, nothing thrown");
+
+        m.add(T0 + 2_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        e.closeWithin(Duration.ofSeconds(5));
+        assertEquals(2, spool.size(), "the bounded close too");
+        assertEquals(List.of(), m.drain(Long.MAX_VALUE));
     }
 }

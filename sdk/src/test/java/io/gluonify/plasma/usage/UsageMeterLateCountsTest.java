@@ -1,7 +1,6 @@
 package io.gluonify.plasma.usage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -12,12 +11,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 /**
  * Late and restarted counts ({@code metering.md} § 4.1, L5 of the round-64 security review): what the calorimeter's ledger keeps of the meter's records
- * in {@link UsageMeter.Mode#SHARED} (readings, the default, ids and late adds unchanged) and {@link UsageMeter.Mode#COUNTING} (no count lost).
+ * in {@link UsageMeter.Mode#SHARED} (readings, the default: ids unchanged, a drain never turns an add into a revision of the drained sum) and
+ * {@link UsageMeter.Mode#COUNTING} (no count lost).
  *
  * @author David CABILLIC
  */
@@ -280,14 +281,120 @@ class UsageMeterLateCountsTest {
                 a.join();
             }
             out.addAll(m.drain(Long.MAX_VALUE));
-            final BigDecimal emitted = out.stream().map(UsageRecord::quantity).reduce(BigDecimal.ZERO, BigDecimal::add);
-            if (mode == UsageMeter.Mode.COUNTING) {
-                assertQuantity((long) threads * perThread, new Ledger().take(out).total());
-            } else {
-                assertFalse(out.isEmpty());
-                assertQuantity((long) threads * perThread, emitted); // every add leaves the meter: none vanishes in a drained window
-            }
+            assertTrue(out.size() > 1, "windows closed during the run");
+            assertQuantity((long) threads * perThread, new Ledger().take(out).total()); // what the calorimeter keeps, in either mode
         }
+    }
+
+    /** Runs {@code action} the first time only. */
+    static Runnable once(final Runnable action) {
+
+        final AtomicBoolean done = new AtomicBoolean();
+        return () -> {
+            if (done.compareAndSet(false, true)) {
+                action.run();
+            }
+        };
+    }
+
+    static String keyOf(final long window) {
+
+        return UsageRecord.id("rup", "fs", window, UsageRecord.key("PRD", SHOP, UNIT, STD));
+    }
+
+    @Test
+    void aSharedAddThatADrainSealsUnderItGoesToTheNextWindow() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
+        m.add(SHOP, UNIT, STD, 3);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLock(once(() -> out.addAll(m.drain(T0 + MINUTE)))); // the drain seals the window the add holds, before its lock
+        m.add(T0 + 59_999, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), new UsageMeter.Attribution(false, null));
+        m.beforeLock(null);
+        out.addAll(m.drain(T0 + 2 * MINUTE));
+        assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList(), "no second record of the drained window");
+        assertQuantity(4, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aCountingAddThatADrainSealsUnderItRevisesTheWindow() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.COUNTING);
+        m.add(SHOP, UNIT, STD, 3);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLock(once(() -> out.addAll(m.drain(T0 + MINUTE))));
+        m.add(T0 + 59_999, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), new UsageMeter.Attribution(false, null));
+        m.beforeLock(null);
+        out.addAll(m.drain(T0 + 2 * MINUTE));
+        assertEquals(2, out.size());
+        assertEquals(out.get(0).id(), out.get(1).id(), "the same window, revised");
+        assertQuantity(4, out.get(1).quantity());
+        assertQuantity(4, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aSharedAddOfTheCurrentTimeNeverRevisesAWindowDrainedSinceTheClockWasRead() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 59_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
+        m.add(SHOP, UNIT, STD, 3);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLookup(once(() -> out.addAll(m.drain(T0 + MINUTE)))); // the drain removes the window: the lookup creates a fresh one
+        m.add(SHOP, UNIT, STD, 1);
+        m.beforeLookup(null);
+        m.add(SHOP, UNIT, STD, 2); // the clock still in the drained window: straight to the next one
+        out.addAll(m.drain(T0 + 2 * MINUTE));
+        assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList());
+        assertQuantity(3, out.get(1).quantity());
+        assertQuantity(6, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aCountingWindowIsRevisableUntilExactlyFiveMinutesAfterItsEnd() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.COUNTING);
+        final UsageMeter.Attribution billable = new UsageMeter.Attribution(false, null);
+        m.add(SHOP, UNIT, STD, 3);
+        clock.set(T0 + MINUTE);
+        final List<UsageRecord> out = new ArrayList<>(m.drain());
+        clock.set(T0 + MINUTE + UsageMeter.RETAINED_MS - 1);
+        assertTrue(m.drain().isEmpty());
+        m.add(T0 + 10_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        final UsageRecord revised = m.drain().get(0);
+        assertEquals(out.get(0).id(), revised.id(), "one millisecond before the limit: still a revision");
+        assertQuantity(4, revised.quantity());
+        out.add(revised);
+
+        clock.set(T0 + MINUTE + UsageMeter.RETAINED_MS);
+        assertTrue(m.drain().isEmpty());
+        m.add(T0 + 10_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        final UsageRecord own = m.drain().get(0);
+        assertNotEquals(revised.id(), own.id(), "at the limit: a record of its own");
+        assertQuantity(1, own.quantity());
+        out.add(own);
+        assertQuantity(5, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aClockGoingBackwardsLosesNoCount() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.COUNTING);
+        m.add(SHOP, UNIT, STD, 3);
+        clock.set(T0 + 2 * MINUTE);
+        final List<UsageRecord> out = new ArrayList<>(m.drain());
+        clock.set(T0 + 30_000); // the clock steps back into the drained window
+        m.add(SHOP, UNIT, STD, 1);
+        assertTrue(m.drain().isEmpty(), "the window is open again by that clock");
+        clock.set(T0 - 10 * MINUTE);
+        assertTrue(m.drain().isEmpty(), "far back: nothing forgotten, nothing drained");
+        clock.set(T0 + 2 * MINUTE);
+        out.addAll(m.drain());
+        assertEquals(out.get(0).id(), out.get(1).id());
+        assertQuantity(4, new Ledger().take(out).total());
     }
 
     static void awaitQuietly(final CountDownLatch go) {

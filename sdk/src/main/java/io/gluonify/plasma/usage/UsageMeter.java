@@ -11,6 +11,7 @@ import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongSupplier;
@@ -41,7 +42,11 @@ public final class UsageMeter {
         /**
          * Readings, and the default: {@code id = sha256(service|replica|window|key)}, the same in every process that reads the same quantity under the same
          * (logical) replica, so that the calorimeter counts it once. A late add is drained as a record of its own with the same id, which replaces the
-         * first one when it comes from the same emitter sequence (a re-read replaces a reading).
+         * first one when it comes from the same emitter sequence (a re-read replaces a reading). An add that a drain overtakes moves to the window after
+         * the latest sealed one, so that it never becomes a record of the drained window's id (the calorimeter would take that record as a revision
+         * and replace the drained sum by the add alone): an add of the current time (the overloads without a time) whose window was drained since
+         * the clock was read, and any add that found its window at the moment a drain sealed it. An add at an explicit past time whose window was
+         * drained earlier is still a record of that window's id: a re-read that replaces the reading.
          */
         SHARED,
 
@@ -72,6 +77,12 @@ public final class UsageMeter {
     private final TreeMap<Long, Map<String, BigDecimal>> drained = new TreeMap<>();
     /** Counting mode: the latest window whose sums were forgotten (guarded by this meter's monitor). */
     private long forgottenThrough = Long.MIN_VALUE;
+    /** The start of the latest window a drain sealed: a stale add of a shared meter moves past it. */
+    private final AtomicLong lastSealed = new AtomicLong(Long.MIN_VALUE);
+    /** Test seam: runs before the lookup of an add's window, where a drain can remove that window. */
+    private final AtomicReference<Runnable> lookupHook = new AtomicReference<>(UsageMeter::noHook);
+    /** Test seam: runs between the lookup of an add's window and its lock, where a drain can seal that window. */
+    private final AtomicReference<Runnable> lockHook = new AtomicReference<>(UsageMeter::noHook);
 
     /** Source of sequence numbers (persisted by {@link UsageSpool}, in memory otherwise). */
     public interface SeqSource {
@@ -208,9 +219,12 @@ public final class UsageMeter {
     /** Keys merged into {@code _overflow}. */
     public long overflowed() { return overflowed.get(); }
 
-    /** Adds {@code quantity} to the current window. */
+    /**
+     * Adds {@code quantity} to the current window. In {@link Mode#SHARED}, an add whose window a drain sealed after the clock was read goes to the
+     * window after the latest sealed one: it is never a record of an already drained window's id.
+     */
     public boolean add(final UsageRecord.Subject subject, final String unit, final Map<String, String> dims, final BigDecimal quantity) {
-        return add(clock.getAsLong(), subject, new Measure(unit, dims, quantity), new Attribution(false, null));
+        return add(clock.getAsLong(), subject, new Measure(unit, dims, quantity), new Attribution(false, null), true);
     }
 
     public boolean add(final UsageRecord.Subject subject, final String unit, final Map<String, String> dims, final long quantity) {
@@ -228,6 +242,20 @@ public final class UsageMeter {
      * @return false if the unit is refused
      */
     public boolean add(final long at, final UsageRecord.Subject subject, final Measure measure, final Attribution attribution) {
+        return add(at, subject, measure, attribution, false);
+    }
+
+    /**
+     * Adds a measure.
+     *
+     * @param at          the time, in milliseconds
+     * @param subject     who the usage is for
+     * @param measure     the unit, dimensions and quantity
+     * @param attribution internal usage and on-behalf-of organisation
+     * @param current     true when {@code at} is the clock read by this meter (shared mode: a window drained since moves the add forward)
+     * @return false if the unit is refused
+     */
+    private boolean add(final long at, final UsageRecord.Subject subject, final Measure measure, final Attribution attribution, final boolean current) {
         final String unit = measure.unit();
         final Map<String, String> dims = measure.dims();
         final BigDecimal quantity = measure.quantity();
@@ -241,26 +269,69 @@ public final class UsageMeter {
         if (quantity.signum() == 0) return true;
         final long window = at - Math.floorMod(at, UsageRecord.WINDOW_MS);
         final Cell entry = new Cell(subject, unit, new TreeMap<>(dims == null ? Map.of() : dims), internal || u.internal(), onBehalfOf);
-        boolean added;
-        do {
-            added = addTo(windows.computeIfAbsent(window, w -> new Window()), entry, quantity);
-        } while (!added); // a window sealed between the lookup and the lock: the next lookup creates a fresh one (a late add)
+        final boolean forward = current && mode == Mode.SHARED;
+        long target = forward && window <= lastSealed.get() ? retarget(window) : window;
+        while (!addTo(target, entry, quantity, forward)) {
+            target = retarget(target);
+        }
         return true;
     }
 
     /**
-     * Adds {@code quantity} to the cell of {@code entry} in {@code w}, unless a drain sealed {@code w}.
+     * Where an add goes when a drain sealed its window before the add reached it (a stale add). Counting: the same window, which the drain
+     * forgot nothing of: the next drain revises its full sum. Shared: the window after the latest one sealed, so that no record of the drained
+     * window's id carries only this add (the calorimeter would take it as a revision and replace the drained sum by it); the count stays, shifted
+     * by at most the add's own delay.
      *
-     * @param w        the window
+     * @param window the window that was sealed
+     * @return the window to try next
+     */
+    private long retarget(final long window) {
+        return mode == Mode.COUNTING ? window : Math.max(window, lastSealed.get()) + UsageRecord.WINDOW_MS;
+    }
+
+    /** The default test seam: nothing. */
+    private static void noHook() {
+        // no test hook installed
+    }
+
+    /**
+     * Test seam: {@code hook} runs once per window lookup of {@link #add}, between the lookup and the lock (a drain run there seals the window the add
+     * holds). Null removes it.
+     *
+     * @param hook what to run
+     */
+    void beforeLock(final Runnable hook) {
+        lockHook.set(hook == null ? UsageMeter::noHook : hook);
+    }
+
+    /**
+     * Test seam: {@code hook} runs once per window lookup of {@link #add}, before the lookup (a drain run there removes the window, and the lookup
+     * creates a fresh one). Null removes it.
+     *
+     * @param hook what to run
+     */
+    void beforeLookup(final Runnable hook) {
+        lookupHook.set(hook == null ? UsageMeter::noHook : hook);
+    }
+
+    /**
+     * Adds {@code quantity} to the cell of {@code entry} in the window that starts at {@code start}, unless a drain sealed it after the lookup.
+     *
+     * @param start    the window's start
      * @param entry    the key's cell, used when the window has none yet
      * @param quantity the quantity
+     * @param forward  true when a window already drained counts as sealed (a fresh one created after the drain removed it)
      * @return false if the window was sealed (nothing added)
      */
-    private boolean addTo(final Window w, final Cell entry, final BigDecimal quantity) {
+    private boolean addTo(final long start, final Cell entry, final BigDecimal quantity, final boolean forward) {
+        lookupHook.get().run();
+        final Window w = windows.computeIfAbsent(start, x -> new Window());
+        lockHook.get().run();
         final Lock read = w.lock.readLock();
         read.lock();
         try {
-            if (w.closed) return false;
+            if (w.closed || (forward && start <= lastSealed.get())) return false;
             cellOf(w.cells, entry).add(quantity);
             return true;
         } finally {
@@ -344,7 +415,7 @@ public final class UsageMeter {
 
     /** All the windows closed at {@code now}; with {@code now = Long.MAX_VALUE}, the current window too (service shutdown). */
     public synchronized List<UsageRecord> drain(final long now) {
-        return drainUpTo(now, now == Long.MAX_VALUE ? clock.getAsLong() : now);
+        return drainUpTo(now, now == Long.MAX_VALUE ? safeNow() : now);
     }
 
     /**
@@ -366,12 +437,22 @@ public final class UsageMeter {
         return out;
     }
 
+    /** The clock, or {@code Long.MIN_VALUE} when it fails (a shutdown drain still drains: it only keeps no sums). */
+    private long safeNow() {
+        try {
+            return clock.getAsLong();
+        } catch (RuntimeException e) {
+            return Long.MIN_VALUE;
+        }
+    }
+
     /** Seals {@code win} and removes it: an add that took it before waits here, an add after it creates a fresh window. */
     private void seal(final long w, final Window win) {
         final Lock write = win.lock.writeLock();
         write.lock();
         try {
             win.closed = true;
+            lastSealed.accumulateAndGet(w, Math::max);
             windows.remove(w, win);
         } finally {
             write.unlock();
@@ -380,7 +461,9 @@ public final class UsageMeter {
 
     /** Counting mode: drops the sums of the windows that ended more than {@link #RETAINED_MS} before {@code now}. */
     private void forget(final long now) {
-        final SortedMap<Long, Map<String, BigDecimal>> old = drained.headMap(now - UsageRecord.WINDOW_MS - RETAINED_MS, true);
+        final long horizon = now - UsageRecord.WINDOW_MS - RETAINED_MS;
+        if (horizon > now) return; // a clock at the bottom of the range (a failing clock): nothing is old
+        final SortedMap<Long, Map<String, BigDecimal>> old = drained.headMap(horizon, true);
         if (old.isEmpty()) return;
         forgottenThrough = Math.max(forgottenThrough, old.lastKey());
         old.clear();

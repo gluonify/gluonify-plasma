@@ -12,7 +12,9 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
@@ -41,6 +43,8 @@ public final class UsageEmitter {
     /** Answer of {@link #post} when the thread was interrupted (no HTTP status has this value). */
     private static final int INTERRUPTED = Integer.MIN_VALUE;
     static final long MAX_BACKOFF = 300_000;
+    /** The longest budget {@link #closeWithin(Duration)} can wait in milliseconds; a longer one waits that long. */
+    private static final Duration LONGEST = Duration.ofMillis(Long.MAX_VALUE);
 
     private final UsageMeter meter;
     private final UsageSpool spool;
@@ -128,7 +132,7 @@ public final class UsageEmitter {
         try {
             List<UsageRecord> closed = meter.drain(clock.getAsLong());
             for (int i = 0; i < closed.size(); i += MAX_BATCH) spool.append(closed.subList(i, Math.min(closed.size(), i + MAX_BATCH)));
-            send();
+            send(UsageEmitter::cutOff);
         } catch (RuntimeException e) {
             // never an exception towards the service
         }
@@ -138,12 +142,13 @@ public final class UsageEmitter {
      * On service shutdown: the current window too (incomplete, but counted), then one last send of every pending batch, each bounded only by the
      * transport's own request timeout, after a {@link #tick()} that is sending. Kept as it was for the services that want everything flushed before they
      * stop (a replica that may never start again leaves nothing behind when the calorimeter answers); {@link #closeWithin(Duration)} bounds the wait.
+     * A failing clock still spools every window (nothing is sent: the send reads the clock).
      */
     public synchronized void close() {
         try {
-            spoolAll(clock.getAsLong());
+            spoolAll(nowOrFloor());
             nextTry = 0;
-            send();
+            send(UsageEmitter::cutOff);
         } catch (RuntimeException e) {
             // shut down anyway
         }
@@ -171,40 +176,56 @@ public final class UsageEmitter {
      * Bounded shutdown: {@link #spoolAll(long)}, then at most one send pass of the pending batches, on a daemon thread, interrupted once
      * {@code budget} has passed (its HTTP request ends at once and its batch stays in the spool, sent by the next emitter on the same folder: the
      * calorimeter keeps the first record of an id, so a batch sent twice is counted once). Never waits for a {@link #tick()} that is sending: the
-     * last send then waits for it on its own thread, and gives up once interrupted. Never throws; returns within {@code budget} plus the spool's
-     * disk write. A null, zero or negative budget spools and sends nothing.
+     * last send then waits for it on its own thread, and gives up once cut: it posts no further batch, even through a transport that ignores
+     * interrupts. Never throws; returns within {@code budget} plus the spool's disk write. A null, zero or negative budget spools and sends nothing;
+     * a failing clock spools and sends nothing (the send reads the clock). Bounds only the closing thread: a {@link #tick()} that is sending on the
+     * service's scheduler keeps its request up to the transport's timeout.
      *
      * @param budget the longest wait for the last send
      */
     public void closeWithin(final Duration budget) {
 
-        try {
-            spoolAll(clock.getAsLong());
-        } catch (RuntimeException e) {
-            // a clock that fails: the windows stay in the meter, the spool is still sent
-        }
+        spoolAll(nowOrFloor());
         if (budget == null || budget.isZero() || budget.isNegative()) {
             return;
         }
-        final Thread last = new Thread(this::lastSend, "gluonify-usage-last-send");
+        final AtomicBoolean cut = new AtomicBoolean();
+        final Thread last = new Thread(() -> lastSend(cut), "gluonify-usage-last-send");
         last.setDaemon(true);
         last.start();
         if (!joined(last, budget)) {
+            cut.set(true);
             last.interrupt();
         }
+    }
+
+    /** The clock, or {@code Long.MIN_VALUE} when it fails: a shutdown still spools every window. */
+    private long nowOrFloor() {
+
+        try {
+            return clock.getAsLong();
+        } catch (RuntimeException e) {
+            return Long.MIN_VALUE;
+        }
+    }
+
+    /** True when the current thread was interrupted (a send stops before its next batch). */
+    private static boolean cutOff() {
+
+        return Thread.currentThread().isInterrupted();
     }
 
     /**
      * Waits for {@code last} at most {@code budget}.
      *
      * @param last   the thread of the last send
-     * @param budget the longest wait (at least one millisecond: {@code join(0)} would wait forever)
+     * @param budget the longest wait (at least one millisecond: {@code join(0)} would wait forever; at most {@code Long.MAX_VALUE} ms)
      * @return true if the thread ended in time
      */
     private static boolean joined(final Thread last, final Duration budget) {
 
         try {
-            last.join(Math.max(1, budget.toMillis()));
+            last.join(budget.compareTo(LONGEST) >= 0 ? Long.MAX_VALUE : Math.max(1, budget.toMillis()));
             return !last.isAlive();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -212,27 +233,38 @@ public final class UsageEmitter {
         }
     }
 
-    /** The last send pass of {@link #closeWithin(Duration)}: skipped when the closing service already gave up waiting (interrupted). */
-    private synchronized void lastSend() {
+    /**
+     * The last send pass of {@link #closeWithin(Duration)}: skipped, or stopped before its next batch, once the closing service gave up waiting.
+     *
+     * @param cut set when the budget has passed
+     */
+    private synchronized void lastSend(final AtomicBoolean cut) {
 
-        if (Thread.currentThread().isInterrupted()) {
+        final BooleanSupplier stop = () -> cut.get() || cutOff();
+        if (stop.getAsBoolean()) {
             return;
         }
         try {
             nextTry = 0;
-            send();
+            send(stop);
         } catch (RuntimeException e) {
             // shut down anyway: the spool keeps what it holds
         }
     }
 
-    private void send() {
+    /**
+     * Sends the pending batches from the oldest, until a failure, an interrupted post or {@code stop}, checked before each batch.
+     *
+     * @param stop true when the pass must end before its next batch
+     */
+    private void send(final BooleanSupplier stop) {
         long now = clock.getAsLong();
         spool.trim(now);
         if (now < nextTry) return;
         Transport t = transport == null ? null : transport.get();
         if (t == null) return;
         for (UsageSpool.Batch b : spool.pending()) {
+            if (stop.getAsBoolean()) return;
             final int status = post(t, b);
             if (status == INTERRUPTED) return;
             lastStatus = status;
