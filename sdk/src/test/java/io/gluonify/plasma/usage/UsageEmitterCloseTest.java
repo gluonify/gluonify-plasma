@@ -282,6 +282,24 @@ class UsageEmitterCloseTest {
     }
 
     @Test
+    void aClockThatFailsDoesNotStopTheBoundedClose() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = meter(clock, spool);
+        m.add(SHOP, UNIT, STD, 1);
+        clock.set(T0 + 61_000);
+        spool.append(m.drain());
+        final Accepting up = new Accepting();
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> up, () -> {
+            throw new IllegalStateException("clock broke");
+        });
+        e.closeWithin(Duration.ofSeconds(5));
+        assertEquals(List.of(), up.bodies, "the send needs the clock too: nothing sent, nothing thrown");
+        assertEquals(1, spool.size());
+    }
+
+    @Test
     void spoolAllMovesTheCurrentWindowWithoutSending() {
 
         final AtomicLong clock = new AtomicLong(T0 + 1_000);

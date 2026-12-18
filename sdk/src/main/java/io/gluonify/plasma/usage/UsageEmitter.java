@@ -178,7 +178,11 @@ public final class UsageEmitter {
      */
     public void closeWithin(final Duration budget) {
 
-        spoolAll(clock.getAsLong());
+        try {
+            spoolAll(clock.getAsLong());
+        } catch (RuntimeException e) {
+            // a clock that fails: the windows stay in the meter, the spool is still sent
+        }
         if (budget == null || budget.isZero() || budget.isNegative()) {
             return;
         }

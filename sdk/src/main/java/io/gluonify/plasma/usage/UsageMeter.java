@@ -151,7 +151,8 @@ public final class UsageMeter {
     }
 
     /**
-     * Creates a meter of the given mode: {@link Mode#COUNTING} for a service's counts, {@link Mode#SHARED} for readings.
+     * Creates a meter of the given mode: {@link Mode#COUNTING} for a service's counts, {@link Mode#SHARED} for readings. A counting meter draws its
+     * start component here: create it at run time (at startup), never in a static initializer of a native image, where every process would share it.
      *
      * @param identity         who emits
      * @param maxKeysPerWindow most keys kept per window; beyond, they are merged into {@code _overflow}
@@ -295,7 +296,7 @@ public final class UsageMeter {
     }
 
     /**
-     * The records of one closed window, in key order; cells with a zero sum are skipped. Counting mode: a window drained before (still known) gives the
+     * The records of one closed window, in key order. Counting mode: a window drained before (still known) gives the
      * revised sum under the same id; a forgotten one gives records of their own.
      *
      * @param w         the window's start
@@ -310,8 +311,7 @@ public final class UsageMeter {
         for (Map.Entry<String, Cell> e : entries) {
             final String k = e.getKey();
             final Cell c = e.getValue();
-            final BigDecimal sum = c.total();
-            if (sum.signum() == 0) continue;
+            final BigDecimal sum = c.total(); // positive: a cell is created and added to under one read lock, which the drain waits for
             final UsageUnit u = UsageCatalog.get(c.unit);
             final long seq = seqs.next();
             final BigDecimal quantity = mode == Mode.COUNTING && !forgotten ? drained.computeIfAbsent(w, x -> new HashMap<>()).merge(k, sum, BigDecimal::add) : sum;
