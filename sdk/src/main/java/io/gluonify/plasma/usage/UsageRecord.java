@@ -15,11 +15,13 @@ import java.util.TreeMap;
  * Usage record ({@code metering.md} § 4.1): the aggregate of one emitter, one one-minute window and one key {@code (env, org, appUuid, unit, dims)}.
  * Serialized by hand ({@link #toJson()}): the SDK does not bundle jackson-databind, and nothing is read back by Jackson on the emitter side (no reflection entry to provide).
  *
- * @param id        {@code sha256(service|replica|window|key)} in hexadecimal: a resend of the same aggregate has the same identifier (idempotence at the calorimeter)
+ * @param id        {@code sha256(service|replica|window|key)} in hexadecimal: a resend of the same aggregate has the same identifier (idempotence at the calorimeter);
+ *                  a counting meter ({@link UsageMeter.Mode#COUNTING}) adds a component drawn at its start to the key, so that two processes' counts differ
  * @param seq       increasing number of the emitter (per {@code emitter.epoch}): a gap in the sequence is a lost record, which the calorimeter reports
  *                  in the period manifest ({@code gaps}, {@code dropped})
  * @param windowStart window start (epoch ms, multiple of 60,000)
  * @param quantity  quantity in the catalog's base unit, at most 9 decimal places
+ * @author David CABILLIC
  */
 public record UsageRecord(String id, long seq, Emitter emitter, String env, long windowStart, Subject subject, String unit, SortedMap<String, String> dims,
                           BigDecimal quantity, boolean internal, String onBehalfOf, String confidence) {

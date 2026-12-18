@@ -1,17 +1,24 @@
 package io.gluonify.plasma.usage;
 
 import java.math.BigDecimal;
+import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
+import java.util.SortedMap;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.LongSupplier;
 
 /**
  * Usage counters of an emitter, per one-minute window aligned on the clock ({@code metering.md} § 4.2) and per key {@code (env, org, app, appUuid, kind, unit, dims)}.
- * {@link #add} never blocks (one concurrent table per window); {@link #drain} returns the closed windows as records, numbered by an increasing {@code seq}.
+ * {@link #add} never blocks (one concurrent table per window; it waits only while a drain seals that very window); {@link #drain} returns the closed windows
+ * as records, numbered by an increasing {@code seq}. An add that lands in a window already drained (late) is drained at the next pass: see {@link Mode}.
  * A unit outside THIS service's catalog, or a non-enumerated dimension, is refused ({@link #invalid()} counts it, never an exception).
  * Beyond {@code maxKeysPerWindow} keys in a window, the following ones are merged into {@code app = _overflow} of the same organization (§ 4.4): never dropped.
  *
@@ -21,6 +28,32 @@ public final class UsageMeter {
     private static final String INTERNAL_SUFFIX = "|internal";
     public static final String OVERFLOW = "_overflow";
 
+    /** How long a counting meter keeps the sums of a drained window after its end, for a late add (five windows). */
+    static final long RETAINED_MS = 5 * UsageRecord.WINDOW_MS;
+
+    /**
+     * What the meter holds, which decides the record ids and what a late add becomes ({@code metering.md} § 4.1).
+     *
+     * @author David CABILLIC
+     */
+    public enum Mode {
+
+        /**
+         * Readings, and the default: {@code id = sha256(service|replica|window|key)}, the same in every process that reads the same quantity under the same
+         * (logical) replica, so that the calorimeter counts it once. A late add is drained as a record of its own with the same id, which replaces the
+         * first one when it comes from the same emitter sequence (a re-read replaces a reading).
+         */
+        SHARED,
+
+        /**
+         * Counts (additive quantities): the id also carries a component drawn when the meter is created, so that a restart, a replacement or a second
+         * replica under the same name counting in the same window is a record of its own, counted too. A late add is drained as the window's full revised
+         * sum under the same id with the next {@code seq} (a revision, which replaces the first record); five minutes after the window's
+         * end, the meter no longer knows that sum and the late add gets an id of its own, counted beside the first record.
+         */
+        COUNTING
+    }
+
     private final String service;
     private final String replica;
     private final String node;
@@ -29,9 +62,16 @@ public final class UsageMeter {
     private final int maxKeysPerWindow;
     private final LongSupplier clock;
     private final SeqSource seqs;
-    private final ConcurrentHashMap<Long, ConcurrentHashMap<String, Cell>> windows = new ConcurrentHashMap<>();
+    private final Mode mode;
+    /** Component of the counting ids drawn at creation (null when {@link Mode#SHARED}). */
+    private final String start;
+    private final ConcurrentHashMap<Long, Window> windows = new ConcurrentHashMap<>();
     private final AtomicLong invalid = new AtomicLong();
     private final AtomicLong overflowed = new AtomicLong();
+    /** Counting mode: the sums of the windows drained in the last {@link #RETAINED_MS}, per window and key (guarded by this meter's monitor). */
+    private final TreeMap<Long, Map<String, BigDecimal>> drained = new TreeMap<>();
+    /** Counting mode: the latest window whose sums were forgotten (guarded by this meter's monitor). */
+    private long forgottenThrough = Long.MIN_VALUE;
 
     /** Source of sequence numbers (persisted by {@link UsageSpool}, in memory otherwise). */
     public interface SeqSource {
@@ -69,6 +109,21 @@ public final class UsageMeter {
         }
 
         synchronized void add(final BigDecimal q) { sum = sum.add(q); }
+
+        synchronized BigDecimal total() { return sum; }
+
+        /** The cell's key in its window, which also names its record ({@link UsageRecord#key} plus the attribution). */
+        String key(final String env) {
+            return UsageRecord.key(env, subject, unit, dims) + (internal ? INTERNAL_SUFFIX : "") + (onBehalfOf == null ? "" : "|for=" + onBehalfOf);
+        }
+    }
+
+    /** The cells of one window; sealed by the drain under the write lock, after which an add takes a fresh window (a late add). */
+    private static final class Window {
+        final ConcurrentHashMap<String, Cell> cells = new ConcurrentHashMap<>();
+        final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+        /** Guarded by {@link #lock}. */
+        boolean closed;
     }
 
     /** Who emits: the service, its replica and node, its version and the environment (null or blank: {@code PRD}). */
@@ -92,6 +147,21 @@ public final class UsageMeter {
      * @param seqs            the source of the record numbers
      */
     public UsageMeter(final Identity identity, final int maxKeysPerWindow, final LongSupplier clock, final SeqSource seqs) {
+        this(identity, maxKeysPerWindow, clock, seqs, Mode.SHARED);
+    }
+
+    /**
+     * Creates a meter of the given mode: {@link Mode#COUNTING} for a service's counts, {@link Mode#SHARED} for readings.
+     *
+     * @param identity         who emits
+     * @param maxKeysPerWindow most keys kept per window; beyond, they are merged into {@code _overflow}
+     * @param clock            the time source, in milliseconds
+     * @param seqs             the source of the record numbers
+     * @param mode             what the meter holds; null: {@link Mode#SHARED}
+     */
+    public UsageMeter(final Identity identity, final int maxKeysPerWindow, final LongSupplier clock, final SeqSource seqs, final Mode mode) {
+        this.mode = mode == null ? Mode.SHARED : mode;
+        this.start = this.mode == Mode.COUNTING ? drawStart() : null;
         this.service = identity.service();
         this.replica = identity.replica();
         this.node = identity.node();
@@ -103,6 +173,20 @@ public final class UsageMeter {
     }
 
     public String service() { return service; }
+
+    /**
+     * What the meter holds.
+     *
+     * @return its mode
+     */
+    public Mode mode() { return mode; }
+
+    /** 128 random bits in hexadecimal, drawn at run time (never in a static field: native image). */
+    private static String drawStart() {
+        final byte[] bits = new byte[16];
+        new SecureRandom().nextBytes(bits);
+        return HexFormat.of().formatHex(bits);
+    }
 
     private static final BigDecimal GB_HOUR_BYTE_SECONDS = BigDecimal.valueOf(1L << 30).multiply(BigDecimal.valueOf(3600));
     private static final BigDecimal MB = BigDecimal.valueOf(1L << 20);
@@ -148,32 +232,50 @@ public final class UsageMeter {
         final BigDecimal quantity = measure.quantity();
         final boolean internal = attribution.internal();
         final String onBehalfOf = attribution.onBehalfOf();
-        UsageUnit u = UsageCatalog.get(unit);
+        final UsageUnit u = UsageCatalog.get(unit);
         if (u == null || !u.service().equals(service) || quantity == null || quantity.signum() < 0 || subject == null || !dimsAllowed(u, dims)) {
             invalid.incrementAndGet();
             return false;
         }
         if (quantity.signum() == 0) return true;
-        long window = at - Math.floorMod(at, UsageRecord.WINDOW_MS);
-        ConcurrentHashMap<String, Cell> cells = windows.computeIfAbsent(window, w -> new ConcurrentHashMap<>());
-        boolean inner = internal || u.internal();
-        TreeMap<String, String> d = new TreeMap<>(dims == null ? Map.of() : dims);
-        String k = UsageRecord.key(env, subject, unit, d) + (inner ? INTERNAL_SUFFIX : "") + (onBehalfOf == null ? "" : "|for=" + onBehalfOf);
-        Cell c = cells.get(k);
-        if (c == null) {
-            if (cells.size() >= maxKeysPerWindow) {
-                overflowed.incrementAndGet();
-                UsageRecord.Subject o = new UsageRecord.Subject(subject.org(), OVERFLOW, null, subject.kind(), null);
-                k = UsageRecord.key(env, o, unit, d) + (inner ? INTERNAL_SUFFIX : "");
-                final String fk = k;
-                c = cells.computeIfAbsent(fk, x -> new Cell(o, unit, d, inner, null));
-            } else {
-                final UsageRecord.Subject s = subject;
-                c = cells.computeIfAbsent(k, x -> new Cell(s, unit, d, inner, onBehalfOf));
-            }
-        }
-        c.add(quantity);
+        final long window = at - Math.floorMod(at, UsageRecord.WINDOW_MS);
+        final Cell entry = new Cell(subject, unit, new TreeMap<>(dims == null ? Map.of() : dims), internal || u.internal(), onBehalfOf);
+        boolean added;
+        do {
+            added = addTo(windows.computeIfAbsent(window, w -> new Window()), entry, quantity);
+        } while (!added); // a window sealed between the lookup and the lock: the next lookup creates a fresh one (a late add)
         return true;
+    }
+
+    /**
+     * Adds {@code quantity} to the cell of {@code entry} in {@code w}, unless a drain sealed {@code w}.
+     *
+     * @param w        the window
+     * @param entry    the key's cell, used when the window has none yet
+     * @param quantity the quantity
+     * @return false if the window was sealed (nothing added)
+     */
+    private boolean addTo(final Window w, final Cell entry, final BigDecimal quantity) {
+        final Lock read = w.lock.readLock();
+        read.lock();
+        try {
+            if (w.closed) return false;
+            cellOf(w.cells, entry).add(quantity);
+            return true;
+        } finally {
+            read.unlock();
+        }
+    }
+
+    /** The window's cell for {@code entry}; beyond {@code maxKeysPerWindow} keys, the {@code _overflow} cell of its organization. */
+    private Cell cellOf(final ConcurrentHashMap<String, Cell> cells, final Cell entry) {
+        final String k = entry.key(env);
+        final Cell c = cells.get(k);
+        if (c != null) return c;
+        if (cells.size() < maxKeysPerWindow) return cells.computeIfAbsent(k, x -> entry);
+        overflowed.incrementAndGet();
+        final Cell o = new Cell(new UsageRecord.Subject(entry.subject.org(), OVERFLOW, null, entry.subject.kind(), null), entry.unit, entry.dims, entry.internal, null);
+        return cells.computeIfAbsent(o.key(env), x -> o);
     }
 
     /**
@@ -192,22 +294,37 @@ public final class UsageMeter {
         return u.acceptsDims(dims);
     }
 
-    /** The records of one closed window, in key order; cells with a zero sum are skipped. */
-    private void records(final long w, final ConcurrentHashMap<String, Cell> cells, final UsageRecord.Emitter em, final List<UsageRecord> out) {
-        List<String> keys = new ArrayList<>(cells.keySet());
-        keys.sort(String::compareTo);
-        for (String k : keys) {
-            Cell c = cells.get(k);
-            BigDecimal sum;
-            synchronized (c) {
-                sum = c.sum;
-            }
+    /**
+     * The records of one closed window, in key order; cells with a zero sum are skipped. Counting mode: a window drained before (still known) gives the
+     * revised sum under the same id; a forgotten one gives records of their own.
+     *
+     * @param w         the window's start
+     * @param cells     its cells, sealed
+     * @param em        the emitter of the records
+     * @param forgotten counting mode: the window may have been drained before and its sums are no longer known
+     * @param out       where the records go
+     */
+    private void records(final long w, final Map<String, Cell> cells, final UsageRecord.Emitter em, final boolean forgotten, final List<UsageRecord> out) {
+        final List<Map.Entry<String, Cell>> entries = new ArrayList<>(cells.entrySet());
+        entries.sort(Map.Entry.comparingByKey());
+        for (Map.Entry<String, Cell> e : entries) {
+            final String k = e.getKey();
+            final Cell c = e.getValue();
+            final BigDecimal sum = c.total();
             if (sum.signum() == 0) continue;
-            UsageUnit u = UsageCatalog.get(c.unit);
-            String key = UsageRecord.key(env, c.subject, c.unit, c.dims) + (c.internal ? INTERNAL_SUFFIX : "") + (c.onBehalfOf == null ? "" : "|for=" + c.onBehalfOf);
-            out.add(new UsageRecord(UsageRecord.id(service, replica, w, key), seqs.next(), em, env, w, c.subject, c.unit, c.dims, sum, c.internal, c.onBehalfOf,
-                    u.billable() ? "billable" : "indicative"));
+            final UsageUnit u = UsageCatalog.get(c.unit);
+            final long seq = seqs.next();
+            final BigDecimal quantity = mode == Mode.COUNTING && !forgotten ? drained.computeIfAbsent(w, x -> new HashMap<>()).merge(k, sum, BigDecimal::add) : sum;
+            out.add(new UsageRecord(UsageRecord.id(service, replica, w, idKey(k, forgotten, seq)), seq, em, env, w, c.subject, c.unit, c.dims, quantity, c.internal,
+                    c.onBehalfOf, u.billable() ? "billable" : "indicative"));
         }
+    }
+
+    /** What the id is computed from besides the service, the replica and the window: the key, plus the start and a late mark in counting mode. */
+    private String idKey(final String key, final boolean forgotten, final long seq) {
+        if (mode == Mode.SHARED) return key;
+        final String counted = key + "|start=" + start;
+        return forgotten ? counted + "|late=" + seq : counted;
     }
 
     /** Records of the closed windows (end <= now), removed from the counters. */
@@ -218,25 +335,54 @@ public final class UsageMeter {
     /**
      * Every window, the current one and any later one included (service shutdown, {@link UsageEmitter#spoolAll(long)}).
      *
-     * @param now the time of the drain, in milliseconds
+     * @param now the time of the drain, in milliseconds (counting mode: the drained sums are kept {@link #RETAINED_MS} after the window's end from then)
      * @return the records of every window
      */
-    List<UsageRecord> drainAll(final long now) {
-
-        return drain(Long.MAX_VALUE);
+    synchronized List<UsageRecord> drainAll(final long now) {
+        return drainUpTo(Long.MAX_VALUE, now);
     }
 
     /** All the windows closed at {@code now}; with {@code now = Long.MAX_VALUE}, the current window too (service shutdown). */
     public synchronized List<UsageRecord> drain(final long now) {
-        List<UsageRecord> out = new ArrayList<>();
-        List<Long> closed = new ArrayList<>();
-        for (Long w : windows.keySet()) if (now == Long.MAX_VALUE || w + UsageRecord.WINDOW_MS <= now) closed.add(w);
-        closed.sort(Long::compare);
-        UsageRecord.Emitter em = new UsageRecord.Emitter(service, replica, node, version, seqs.epoch());
-        for (Long w : closed) {
-            ConcurrentHashMap<String, Cell> cells = windows.remove(w);
-            if (cells != null) records(w, cells, em, out);
+        return drainUpTo(now, now == Long.MAX_VALUE ? clock.getAsLong() : now);
+    }
+
+    /**
+     * Seals and drains the windows that end at or before {@code cutoff} (all of them for {@code Long.MAX_VALUE}), oldest first, then forgets the drained
+     * sums older than {@link #RETAINED_MS} at {@code now}. Called under this meter's monitor.
+     */
+    private List<UsageRecord> drainUpTo(final long cutoff, final long now) {
+        final List<Map.Entry<Long, Window>> closed = new ArrayList<>();
+        for (Map.Entry<Long, Window> e : windows.entrySet()) if (cutoff == Long.MAX_VALUE || e.getKey() + UsageRecord.WINDOW_MS <= cutoff) closed.add(e);
+        closed.sort(Map.Entry.comparingByKey());
+        final UsageRecord.Emitter em = new UsageRecord.Emitter(service, replica, node, version, seqs.epoch());
+        final List<UsageRecord> out = new ArrayList<>();
+        for (Map.Entry<Long, Window> e : closed) {
+            final long w = e.getKey();
+            seal(w, e.getValue());
+            records(w, e.getValue().cells, em, w <= forgottenThrough && !drained.containsKey(w), out);
         }
+        forget(now);
         return out;
+    }
+
+    /** Seals {@code win} and removes it: an add that took it before waits here, an add after it creates a fresh window. */
+    private void seal(final long w, final Window win) {
+        final Lock write = win.lock.writeLock();
+        write.lock();
+        try {
+            win.closed = true;
+            windows.remove(w, win);
+        } finally {
+            write.unlock();
+        }
+    }
+
+    /** Counting mode: drops the sums of the windows that ended more than {@link #RETAINED_MS} before {@code now}. */
+    private void forget(final long now) {
+        final SortedMap<Long, Map<String, BigDecimal>> old = drained.headMap(now - UsageRecord.WINDOW_MS - RETAINED_MS, true);
+        if (old.isEmpty()) return;
+        forgottenThrough = Math.max(forgottenThrough, old.lastKey());
+        old.clear();
     }
 }
