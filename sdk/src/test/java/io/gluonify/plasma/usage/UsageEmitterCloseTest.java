@@ -283,7 +283,7 @@ class UsageEmitterCloseTest {
     }
 
     @Test
-    void anInterruptedServiceDoesNotWaitAndKeepsItsInterruption() throws Exception {
+    void anInterruptedServiceDoesNotWaitAndKeepsItsInterruption() {
 
         final AtomicLong clock = new AtomicLong(T0 + 1_000);
         final UsageSpool spool = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);

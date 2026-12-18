@@ -9,10 +9,12 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -349,6 +351,56 @@ class UsageMeterLateCountsTest {
         assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList());
         assertQuantity(3, out.get(1).quantity());
         assertQuantity(6, new Ledger().take(out).total());
+    }
+
+    @Test
+    void repeatedFullDrainsNeverDateARecordBeyondTheNextWindow() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
+        final List<UsageRecord> out = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            m.add(SHOP, UNIT, STD, 1);
+            out.addAll(m.drainAll(clock.get())); // spoolAll, close, and more, within one minute
+        }
+        assertEquals(6, out.size());
+        assertEquals(Set.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).collect(Collectors.toSet()),
+                "never beyond the window after the current one (the calorimeter refuses a record dated more than five minutes ahead)");
+        assertQuantity(2, new Ledger().take(out.subList(0, 2)).total()); // spoolAll then close: the add between them is counted
+    }
+
+    @Test
+    void aLongDelayedAddMovesOnlyToTheWindowAfterTheDrainedOne() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 59_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
+        m.add(SHOP, UNIT, STD, 3);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLookup(once(() -> {
+            out.addAll(m.drain(T0 + MINUTE));
+            clock.set(T0 + 3 * MINUTE + 1_000); // the adder was held for minutes
+        }));
+        m.add(SHOP, UNIT, STD, 1);
+        m.beforeLookup(null);
+        out.addAll(m.drain(T0 + 4 * MINUTE));
+        assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList(), "the next window, in the past: no limit reached");
+        assertQuantity(4, new Ledger().take(out).total());
+    }
+
+    @Test
+    void withoutAClockAMovedAddHasNoLimit() {
+
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, () -> {
+            throw new IllegalStateException("clock broke");
+        }, UsageMeter.memorySeq(1));
+        final UsageMeter.Attribution billable = new UsageMeter.Attribution(false, null);
+        m.add(T0 + 1_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLock(once(() -> out.addAll(m.drainAll(T0 + 1_000))));
+        m.add(T0 + 2_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        m.beforeLock(null);
+        out.addAll(m.drainAll(T0 + 1_000));
+        assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList());
     }
 
     @Test

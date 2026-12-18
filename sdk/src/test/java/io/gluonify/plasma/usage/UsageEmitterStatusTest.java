@@ -92,7 +92,7 @@ class UsageEmitterStatusTest {
     }
 
     @Test
-    void theFiguresFollowTheMeterTheSpoolAndTheCalorimeter() throws Exception {
+    void theFiguresFollowTheMeterTheSpoolAndTheCalorimeter() {
 
         final AtomicLong clock = new AtomicLong(T0);
         final UsageSpool spool = new UsageSpool(dir, 10_000, 86_400_000L, clock::get);
@@ -178,13 +178,8 @@ class UsageEmitterStatusTest {
     @Test
     void aFailingContributorDropsTheFiguresWithTheShares() {
 
-        final UsageContributor failing = new UsageContributor() {
-
-            @Override
-            public List<UsageReport.AppShare> byApp() {
-
-                throw new IllegalStateException("broken");
-            }
+        final UsageContributor failing = () -> {
+            throw new IllegalStateException("broken");
         };
         assertNull(UsageResourceTest.resource(withEmitter(status(202, 1)), failing).report().emitter());
     }

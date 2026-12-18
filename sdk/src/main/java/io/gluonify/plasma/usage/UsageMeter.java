@@ -31,6 +31,8 @@ public final class UsageMeter {
 
     /** How long a counting meter keeps the sums of a drained window after its end, for a late add (five windows). */
     static final long RETAINED_MS = 5 * UsageRecord.WINDOW_MS;
+    /** The source of the counting meters' start components, created at its first use (see {@link #random()}). */
+    private static final AtomicReference<SecureRandom> SOURCE = new AtomicReference<>();
 
     /**
      * What the meter holds, which decides the record ids and what a late add becomes ({@code metering.md} § 4.1).
@@ -193,11 +195,24 @@ public final class UsageMeter {
      */
     public Mode mode() { return mode; }
 
-    /** 128 random bits in hexadecimal, drawn at run time (never in a static field: native image). */
+    /** 128 random bits in hexadecimal, never logged nor serialized as such (only hashed into the ids). */
     private static String drawStart() {
         final byte[] bits = new byte[16];
-        new SecureRandom().nextBytes(bits);
+        random().nextBytes(bits);
         return HexFormat.of().formatHex(bits);
+    }
+
+    /**
+     * The class's source of random bits, created at its first use (at run time: a {@code SecureRandom} built while the native image is built would
+     * be frozen into it) and shared by every meter ({@code SecureRandom} is thread-safe).
+     *
+     * @return the shared source
+     */
+    private static SecureRandom random() {
+        final SecureRandom known = SOURCE.get();
+        if (known != null) return known;
+        SOURCE.compareAndSet(null, new SecureRandom());
+        return SOURCE.get();
     }
 
     private static final BigDecimal GB_HOUR_BYTE_SECONDS = BigDecimal.valueOf(1L << 30).multiply(BigDecimal.valueOf(3600));
@@ -270,24 +285,38 @@ public final class UsageMeter {
         final long window = at - Math.floorMod(at, UsageRecord.WINDOW_MS);
         final Cell entry = new Cell(subject, unit, new TreeMap<>(dims == null ? Map.of() : dims), internal || u.internal(), onBehalfOf);
         final boolean forward = current && mode == Mode.SHARED;
-        long target = forward && window <= lastSealed.get() ? retarget(window) : window;
-        while (!addTo(target, entry, quantity, forward)) {
+        long target = window;
+        boolean strict = forward;
+        while ((strict && target <= lastSealed.get()) || !addTo(target, entry, quantity, strict)) {
             target = retarget(target);
+            strict = forward && target < aheadLimit();
         }
         return true;
+    }
+
+    /**
+     * The latest window a shared add may move to: the one after the current window (the calorimeter refuses a record dated more than five minutes
+     * ahead). Without a clock, no limit.
+     *
+     * @return the start of that window
+     */
+    private long aheadLimit() {
+        final long now = safeNow();
+        return now == Long.MIN_VALUE ? Long.MAX_VALUE : now - Math.floorMod(now, UsageRecord.WINDOW_MS) + UsageRecord.WINDOW_MS;
     }
 
     /**
      * Where an add goes when a drain sealed its window before the add reached it (a stale add). Counting: the same window, which the drain
      * forgot nothing of: the next drain revises its full sum. Shared: the window after the latest one sealed, so that no record of the drained
      * window's id carries only this add (the calorimeter would take it as a revision and replace the drained sum by it); the count stays, shifted
-     * by at most the add's own delay.
+     * by at most the add's own delay. Never beyond the window after the current one ({@link #aheadLimit()}): after two full drains in the same
+     * minute (a shutdown that drains more than {@code spoolAll} then {@code close}), an add of that minute is again a record of a drained window's id.
      *
      * @param window the window that was sealed
      * @return the window to try next
      */
     private long retarget(final long window) {
-        return mode == Mode.COUNTING ? window : Math.max(window, lastSealed.get()) + UsageRecord.WINDOW_MS;
+        return mode == Mode.COUNTING ? window : Math.min(Math.max(window, lastSealed.get()) + UsageRecord.WINDOW_MS, aheadLimit());
     }
 
     /** The default test seam: nothing. */
