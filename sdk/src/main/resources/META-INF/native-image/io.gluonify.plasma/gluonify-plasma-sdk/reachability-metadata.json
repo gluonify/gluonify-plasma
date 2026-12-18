@@ -271,6 +271,12 @@
       "allDeclaredFields": true
     },
     {
+      "type": "io.gluonify.plasma.usage.UsageEmitter$Status",
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "allDeclaredFields": true
+    },
+    {
       "type": "io.gluonify.plasma.usage.UsageUnit",
       "allDeclaredConstructors": true,
       "allDeclaredMethods": true,

@@ -21,6 +21,8 @@ import java.util.regex.Pattern;
  * the loss is in the customer's favour, and visible to the calorimeter through the {@code seq} gap.
  * <p>Also keeps the emitter's {@code seq} sequence ({@code seq} file: {@code <epoch> <last>}, rewritten at each batch): it survives a restart without a gap.
  * Without a directory ({@code dir == null}), everything stays in memory (lost at restart, same bounds).
+ *
+ * @author David CABILLIC
  */
 public final class UsageSpool implements UsageMeter.SeqSource {
     private static final Pattern NAME = Pattern.compile("b-(\\d+)-(\\d+)-(\\d+)\\.jsonl");
@@ -144,6 +146,37 @@ public final class UsageSpool implements UsageMeter.SeqSource {
         int n = 0;
         for (Batch b : pending()) n += b.lines().size();
         return n;
+    }
+
+    /**
+     * Number of pending records, counted from the batch file names ({@code b-<ms>-<n>-<count>.jsonl}) and the batches in memory, without reading any file:
+     * cheap enough for {@code GET /q/usage}. {@link #size()} reads the files and skips a batch that cannot be read.
+     *
+     * @return the records waiting in the spool
+     */
+    public synchronized long pendingRecords() {
+
+        long n = 0;
+        for (final Batch b : memory) {
+            n += b.lines().size();
+        }
+        if (dir != null) {
+            for (final Path p : batchFiles()) {
+                n += countOf(p);
+            }
+        }
+        return n;
+    }
+
+    /** The record count a batch file name carries; 0 for a name the spool did not write. */
+    private static long countOf(final Path p) {
+
+        final Matcher m = NAME.matcher(p.getFileName().toString());
+        try {
+            return m.matches() ? Long.parseLong(m.group(3)) : 0;
+        } catch (NumberFormatException e) {
+            return 0; // a count beyond a long: not a name this spool wrote
+        }
     }
 
     /** The batch has been acknowledged by the calorimeter. */

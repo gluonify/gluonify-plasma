@@ -7,6 +7,8 @@ import java.util.Collection;
  * What a component can attribute to each application ({@code usage-mcp.md} § 3.3), to be implemented (CDI bean) by the component that can.
  * Without an implementation, {@link UsageResource} answers {@code attribution: none}, a valid state: the contract covers {@code process} and the shape,
  * not an attribution the component cannot provide. Reads counters or cached values only (never a disk walk).
+ *
+ * @author David CABILLIC
  */
 public interface UsageContributor {
     /** The shares per application (cumulative CPU in seconds, memory in bytes); empty if nothing to attribute. */
@@ -26,6 +28,16 @@ public interface UsageContributor {
      * ({@link AppShare#storageBytes()}), whose sum must not exceed this total.
      */
     default Long storageBytes() {
+        return null;
+    }
+
+    /**
+     * The figures of the component's usage emitter ({@link UsageEmitter#status()}), the {@code emitter} object of the report; null (default) when this
+     * contributor has none. The figures of several contributors are summed ({@link UsageEmitter.Status#plus}).
+     *
+     * @return the emitter's figures, or null
+     */
+    default UsageEmitter.Status emitter() {
         return null;
     }
 

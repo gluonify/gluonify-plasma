@@ -68,6 +68,61 @@ public final class UsageEmitter {
     /** Records acknowledged since startup. */
     public long sent() { return sent.get(); }
 
+    /**
+     * The emitter's figures, for a health check or the {@code emitter} object of {@code GET /q/usage} ({@link UsageReport#emitter()}): counts and the last
+     * HTTP status, never an address nor a token. Cheap: the spool's pending records are counted from its file names, never read.
+     *
+     * @return the figures of this emitter now
+     */
+    public Status status() {
+
+        return new Status(lastStatus, sent.get(), spool.dropped(), spool.pendingRecords(), meter.invalid(), meter.overflowed());
+    }
+
+    /**
+     * Figures of a usage emitter ({@link #status()}). Additive in the {@code gluonify-usage/1} contract: a reader ignores it when it does not know it.
+     *
+     * @param lastStatus last HTTP status of the calorimeter: 0 never reached, -1 unreachable
+     * @param sent       records acknowledged since startup
+     * @param dropped    records dropped by the spool since it began (persisted): refused as a whole, or past its bounds
+     * @param pending    records waiting in the spool
+     * @param invalid    measures the meter refused (unit outside the catalogue, unknown dimension, negative quantity)
+     * @param overflowed keys merged into {@code _overflow} beyond the per-window ceiling
+     * @author David CABILLIC
+     */
+    public record Status(int lastStatus, long sent, long dropped, long pending, long invalid, long overflowed) {
+
+        /**
+         * The figures of two emitters of one component (counters and readings): counts summed; the status that tells the most: a failure
+         * (unreachable or not 2xx) before a success, a success before "never reached".
+         *
+         * @param other the other emitter's figures; null: these
+         * @return the sum
+         */
+        public Status plus(final Status other) {
+
+            if (other == null) {
+                return this;
+            }
+            return new Status(telling(lastStatus, other.lastStatus), sent + other.sent, dropped + other.dropped, pending + other.pending,
+                    invalid + other.invalid, overflowed + other.overflowed);
+        }
+
+        private static int telling(final int a, final int b) {
+
+            return rank(b) > rank(a) ? b : a;
+        }
+
+        /** 2 a failure, 1 a success, 0 never reached. */
+        private static int rank(final int status) {
+
+            if (status == 0) {
+                return 0;
+            }
+            return status >= 200 && status < 300 ? 1 : 2;
+        }
+    }
+
     /** Moves the closed windows into the spool, then tries to send. */
     public synchronized void tick() {
         try {

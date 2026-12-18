@@ -2,6 +2,7 @@ package io.gluonify.plasma.usage;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -158,7 +159,7 @@ class UsageEmitterCloseTest {
         e.meter().add(SHOP, UNIT, STD, 1);
         e.closeWithin(Duration.ofMillis(100));
         assertEquals(1, spool.size());
-        assertTrue(spool.pending().get(0).file() == null, "in memory");
+        assertNull(spool.pending().get(0).file(), "in memory");
     }
 
     @Test

@@ -30,6 +30,10 @@ import org.eclipse.microprofile.config.Config;
  * {@code quarkus.index-dependency.plasma-sdk.artifact-id=gluonify-plasma-sdk}, and writes a {@link UsageContributor} bean if it can attribute.
  * Properties: {@code quarkus.application.name} (the component, without the {@code gluonify-} prefix) and {@code quarkus.application.version}, overridable
  * by {@code gluonify.usage.component}; {@code gluonify.usage.instance} and {@code gluonify.usage.node} (optional).
+ * <p>A contributor that holds a {@link UsageEmitter} gives its figures through {@link UsageContributor#emitter()}: the report carries their sum as its
+ * {@code emitter} object (a component without a metrics endpoint then needs no health check for them).
+ *
+ * @author David CABILLIC
  */
 @ApplicationScoped
 @Path(UsageResource.PATH)
@@ -126,9 +130,11 @@ public class UsageResource {
         final List<AppShare> shares = new ArrayList<>();
         String attribution = UsageReport.NONE;
         Long storage = null;
+        UsageEmitter.Status emitter = null;
         final UsageReport.Process process = usage.process();
         try {
             for (final UsageContributor c : contributors.get()) {
+                emitter = emitter == null ? c.emitter() : emitter.plus(c.emitter());
                 final var rows = c.byApp(process);
                 if (rows != null && !rows.isEmpty()) {
                     shares.addAll(rows);
@@ -145,9 +151,10 @@ public class UsageResource {
             shares.clear();
             attribution = UsageReport.NONE;
             storage = null;
+            emitter = null;
         }
         return UsageReport.of(new UsageReport.Identity(component, version, instance, node), new UsageReport.Snapshot(clock.getAsLong(), process, usage.cgroup()), attribution, shares,
-                storage);
+                storage).withEmitter(emitter);
     }
 
     /** The weakest confidence wins: {@code measured} > {@code prorata} > {@code estimated}; {@code none} yields to any attribution. */

@@ -13,10 +13,49 @@ import java.util.List;
  * from its last snapshot), absent when the component stores nothing. A {@code byApp} row may carry its own {@code storageBytes}; the rows' sum is at most this total
  * (the remainder is stored but attributed to nobody, e.g. platform objects without an application). Storage is a quantity of its own: it never enters the CPU or
  * memory split, and it may be reported with {@code attribution: none} (no row).
+ * <p>{@code emitter} (optional, additive since round 65, still {@code gluonify-usage/1}): the figures of the component's usage emitter
+ * ({@link UsageEmitter.Status}: last HTTP status of the calorimeter, records sent, dropped and pending, measures refused and keys merged into
+ * {@code _overflow}), absent when the component sends no usage records or does not report them ({@link UsageContributor#emitter()}).
+ *
+ * @author David CABILLIC
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record UsageReport(String contract, String component, String version, String instance, String node, long at, Process process, Cgroup cgroup,
-        String attribution, List<AppShare> byApp, Share unattributedShare, Long storageBytes) {
+        String attribution, List<AppShare> byApp, Share unattributedShare, Long storageBytes, UsageEmitter.Status emitter) {
+
+    /**
+     * Compatibility constructor (reports without the emitter's figures, before round 65).
+     *
+     * @param contract          the contract identifier
+     * @param component         the component
+     * @param version           its version
+     * @param instance          its instance, or {@code null}
+     * @param node              its node, or {@code null}
+     * @param at                time of the measure (epoch milliseconds)
+     * @param process           measures of the process
+     * @param cgroup            measures of the cgroup, or {@code null}
+     * @param attribution       confidence of the attribution
+     * @param byApp             shares per application
+     * @param unattributedShare what is attributed to no application, or {@code null}
+     * @param storageBytes      bytes stored by the component, or {@code null}
+     */
+    @SuppressWarnings({"java:S107", "gluonify-native:GN13"})
+    public UsageReport(final String contract, final String component, final String version, final String instance, final String node, final long at,
+            final Process process, final Cgroup cgroup, final String attribution, final List<AppShare> byApp, final Share unattributedShare,
+            final Long storageBytes) {
+        this(contract, component, version, instance, node, at, process, cgroup, attribution, byApp, unattributedShare, storageBytes, null);
+    }
+
+    /**
+     * The same report with the figures of the component's usage emitter.
+     *
+     * @param status the emitter's figures; null: none reported
+     * @return a copy of this report carrying {@code status}
+     */
+    public UsageReport withEmitter(final UsageEmitter.Status status) {
+
+        return new UsageReport(contract, component, version, instance, node, at, process, cgroup, attribution, byApp, unattributedShare, storageBytes, status);
+    }
 
     /** Compatibility constructor (reports without storage, before 2026-10-17). */
     public UsageReport(final String contract, final String component, final String version, final String instance, final String node, final long at,
