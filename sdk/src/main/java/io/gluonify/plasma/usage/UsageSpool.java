@@ -137,6 +137,30 @@ public final class UsageSpool implements UsageMeter.SeqSource {
         return defaultDir(System::getenv, fallback);
     }
 
+    /**
+     * Moves the batches left in a service's former spool folder into the folder its spool uses now, so that the records the calorimeter had not
+     * acknowledged before the switch are sent from there instead of staying behind, never sent. <b>Caller rule</b>: a service whose resolved spool
+     * folder ({@link #defaultDir(UnaryOperator, Path)}) differs from its default before round 67 calls
+     * {@code adopt(<former default>, <folder in use>)} once, before it constructs its {@code UsageSpool} on the folder in use (the spool then numbers
+     * its own batches after the adopted ones).
+     * <p>Each batch keeps its lines (ids and {@code seq} unchanged) and its name, unless {@code to} already holds that name (then a fresh number, the
+     * write date and the record count kept); it is copied to {@code <name>.adopting} in {@code to}, renamed there atomically (the spool never reads a
+     * half-written batch), then removed from {@code from}. The other files of {@code from} ({@code seq}, {@code dropped}) stay. Nothing when both name
+     * the same folder or {@code from} holds no batch.
+     * <p>Billing: a stop (or a failed delete) between the copy and the removal leaves the batch in both folders: the next start adopts it again and
+     * sends it a second time under the same ids, which the calorimeter counts once; nothing is lost and nothing counted twice. A batch that cannot be
+     * moved stays in {@code from}, unsent while the service uses {@code to}: one WARN says how many ({@code usage: <n> spooled batches could not be
+     * moved from <from> to <to>; they stay there}); the moved ones are said by one INFO. Never throws.
+     *
+     * @param from the service's former spool folder
+     * @param to   the folder the spool uses now
+     * @return the number of batches moved
+     */
+    public static int adopt(final Path from, final Path to) {
+
+        return SpoolAdoption.adopt(from, to);
+    }
+
     @Override
     public synchronized long epoch() { return epoch; }
 
