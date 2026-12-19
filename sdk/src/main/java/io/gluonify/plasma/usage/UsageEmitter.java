@@ -37,6 +37,12 @@ public final class UsageEmitter {
         int post(String body) throws IOException, InterruptedException;
     }
 
+    /**
+     * The send timeout every service should give its transport: 60 s, above the calorimeter's late wait (15 s by default, about 38 s when two
+     * replicas contend for one late id), so that a late batch is answered rather than sent again while its first request still waits.
+     */
+    public static final Duration SEND_TIMEOUT = Duration.ofSeconds(60);
+
     /** Batches of at most 1,000 (the calorimeter accepts 5,000). */
     public static final int MAX_BATCH = 1000;
     static final long MIN_BACKOFF = 5_000;
@@ -320,6 +326,18 @@ public final class UsageEmitter {
     }
 
     /**
+     * {@link #http(String, Path, Duration)} with {@link #SEND_TIMEOUT}.
+     *
+     * @param url       the calorimeter's address
+     * @param tokenFile the file of the calorimeter service token, re-read on each send (null: no token)
+     * @return the transport
+     */
+    public static Transport http(final String url, final Path tokenFile) {
+
+        return http(url, tokenFile, SEND_TIMEOUT);
+    }
+
+    /**
      * HTTP transport to {@code <url>/v1/usage/records} with the token re-read on each send from {@code tokenFile} (a service token is renewed by
      * the platform without a restart). HTTP client created on the first send (native image: never in a static field). The token is never logged.
      */
@@ -364,6 +382,17 @@ public final class UsageEmitter {
             }
             return cached[0];
         };
+    }
+
+    /**
+     * {@link #fromEnvironment(java.util.function.UnaryOperator, Duration)} with {@link #SEND_TIMEOUT}.
+     *
+     * @param env reads an environment variable
+     * @return the transport supplier
+     */
+    public static Supplier<Transport> fromEnvironment(final java.util.function.UnaryOperator<String> env) {
+
+        return fromEnvironment(env, SEND_TIMEOUT);
     }
 
     /** For tests: the body of a batch. */
