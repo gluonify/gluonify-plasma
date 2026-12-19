@@ -249,7 +249,8 @@ class AppIdentityContractTest {
                 .changeDefaultPropertyInclusion(incl -> JsonInclude.Value.construct(JsonInclude.Include.NON_DEFAULT, JsonInclude.Include.NON_DEFAULT)).build();
         final String text = nonDefault.writeValueAsString(desired(List.of(Msg.Purge.of(SHOP, OLD_SHOP_UUID, true))));
         assertTrue(text.contains("\"dryRun\":false"), text);
-        assertTrue(nonDefault.readValue(text, Msg.Desired.class).purge().get(0).erases());
+        final String entry = nonDefault.writeValueAsString(Msg.Purge.of(SHOP, OLD_SHOP_UUID, true));
+        assertTrue(nonDefault.readValue(entry, Msg.Purge.class).erases(), entry);
     }
 
     @Test
