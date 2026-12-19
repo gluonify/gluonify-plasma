@@ -276,7 +276,7 @@ public sealed interface Msg {
          * @param startups startup times per instance; {@code null} reads as empty
          * @param pins image digests per application; {@code null} reads as empty
          * @param held held instances and their cause code; {@code null} reads as empty
-         * @param purged identities purged from the node; {@code null} reads as empty
+         * @param purged identities purged from the node; {@code null} reads as empty; never validated (an unreadable heartbeat would make the node look down)
          */
         public State {
 
@@ -690,13 +690,15 @@ public sealed interface Msg {
         }
 
         /**
-         * Whether the agent may act on this entry: its application name is a DNS label (the agent builds paths from it) and its identity is well-formed.
+         * Whether the agent may act on this entry: its application name is a DNS label (the agent builds paths from it) and its identity is well-formed and not
+         * a platform identity ({@link io.gluonify.plasma.Instance#PLATFORM_PREFIX}: platform state is never purged).
          *
          * @return true when the entry may be acted on; false: the agent skips it with a warning
          */
         public boolean valid() {
 
-            return app != null && APP_NAME.matcher(app).matches() && io.gluonify.plasma.Instance.isStateIdentity(identity);
+            return app != null && APP_NAME.matcher(app).matches() && io.gluonify.plasma.Instance.isStateIdentity(identity)
+                    && !identity.startsWith(io.gluonify.plasma.Instance.PLATFORM_PREFIX);
         }
 
         /**

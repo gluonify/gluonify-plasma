@@ -119,10 +119,28 @@ class AppIdentityContractTest {
         assertEquals(64, Instance.STATE_IDENTITY_MAX_LENGTH);
         assertEquals("x".repeat(64), plain.withIdentity("x".repeat(64), false).stateIdentity());
         assertEquals(PLATFORM_GDOWN, plain.withIdentity(PLATFORM_GDOWN, false).stateIdentity());
-        assertEquals("A-z_0.9:", plain.withIdentity("A-z_0.9:", false).stateIdentity());
+        assertEquals("a-z_0.9:", plain.withIdentity("a-z_0.9:", false).stateIdentity());
         assertFalse(Instance.isStateIdentity(null));
         assertFalse(Instance.isStateIdentity(""));
         assertFalse(Instance.isStateIdentity("é"));
+    }
+
+    @Test
+    void theAgentsOwnMarksAndPathShapesAreNotIdentities() {
+
+        assertEquals("legacy", Instance.LEGACY_MARK);
+        assertEquals("platform:", Instance.PLATFORM_PREFIX);
+        assertFalse(Instance.isStateIdentity(Instance.LEGACY_MARK), "the mark of pre-upgrade state");
+        assertFalse(Instance.isStateIdentity("legacy-1734600000"), "the name of a retired pre-upgrade uid");
+        assertTrue(Instance.isStateIdentity("legacyx"), "only the mark and legacy-*");
+        assertFalse(Instance.isStateIdentity("Shop"), "lowercase only (case-insensitive host file systems)");
+        assertFalse(Instance.isStateIdentity(".."));
+        assertFalse(Instance.isStateIdentity("."));
+        assertFalse(Instance.isStateIdentity("-x"), "starts with a letter or a digit");
+        assertTrue(Instance.isStateIdentity(Instance.PLATFORM_PREFIX + "gdown"));
+        final Instance plain = replica();
+        assertThrows(IllegalArgumentException.class, () -> plain.withIdentity(Instance.LEGACY_MARK, false));
+        assertFalse(json.readValue(json.writeValueAsString(plain).replaceFirst("}$", ",\"stateIdentity\":\"legacy\"}"), Instance.class).identityValid());
     }
 
     @Test
@@ -233,6 +251,9 @@ class AppIdentityContractTest {
         assertFalse(new Msg.Purge(SHOP, " ", true).valid());
         assertFalse(new Msg.Purge(SHOP, "a/b", false).valid());
         assertTrue(new Msg.Purge(SHOP, OLD_SHOP_UUID, false).valid());
+        assertFalse(new Msg.Purge("gdown", PLATFORM_GDOWN, false).valid(), "platform state is never purged");
+        assertFalse(new Msg.Purge(SHOP, "legacy-1734600000", false).valid(), "pre-upgrade state is never purged");
+        assertThrows(IllegalArgumentException.class, () -> Msg.Purge.of("gdown", PLATFORM_GDOWN, false));
         assertThrows(IllegalArgumentException.class, () -> Msg.Purge.of("../etc", OLD_SHOP_UUID, true));
         assertThrows(IllegalArgumentException.class, () -> Msg.Purge.of(SHOP, "a/b", true));
         assertEquals(new Msg.Purge(SHOP, OLD_SHOP_UUID, false), Msg.Purge.of(SHOP, OLD_SHOP_UUID, true), "of(erase = true) is dryRun false");
@@ -309,6 +330,13 @@ class AppIdentityContractTest {
         final Msg.State old = new Msg.State(List.of(), List.of(), Map.of(), Map.of(), Map.of(), null, Map.of(), Map.of(), Map.of());
         assertTrue(old.purged().isEmpty(), "the constructor of nine components is kept");
         assertEquals(state(null), old);
+    }
+
+    @Test
+    void thePurgedIdentitiesAreNotValidated() {
+
+        final Msg.State read = assertInstanceOf(Msg.State.class, json.readValue("{\"t\":\"state\",\"running\":[],\"ready\":[],\"purged\":[\"Bad/Id\",\"legacy\"]}", Msg.class));
+        assertEquals(List.of("Bad/Id", Instance.LEGACY_MARK), read.purged(), "the heartbeat stays readable");
     }
 
     @Test

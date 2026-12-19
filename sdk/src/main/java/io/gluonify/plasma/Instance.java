@@ -40,10 +40,20 @@ public record Instance(@Schema(description = "Application name", example = "shop
     public static final int STATE_IDENTITY_MAX_LENGTH = 64;
 
     /**
-     * Shape of a {@link #stateIdentity()}: letters, digits, {@code :}, {@code .}, {@code _} and {@code -}, at most {@link #STATE_IDENTITY_MAX_LENGTH} characters.
-     * The agent writes it in files and uses it in file names, so nothing else is accepted.
+     * The agent's own mark for state it found before its upgrade: never an identity, nor is {@code legacy-<anything>} (the name of a retired pre-upgrade uid).
      */
-    private static final java.util.regex.Pattern STATE_IDENTITY = java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1," + STATE_IDENTITY_MAX_LENGTH + "}");
+    public static final String LEGACY_MARK = "legacy";
+
+    /**
+     * Prefix of a platform application's state identity, {@code platform:<name>}: stable across a delete and a recreation, never purged.
+     */
+    public static final String PLATFORM_PREFIX = "platform:";
+
+    /**
+     * Shape of a {@link #stateIdentity()}: a lowercase letter or digit, then lowercase letters, digits, {@code :}, {@code .}, {@code _} and {@code -}, at most
+     * {@link #STATE_IDENTITY_MAX_LENGTH} characters. The agent writes it in files and uses it in file names, so nothing else is accepted.
+     */
+    private static final java.util.regex.Pattern STATE_IDENTITY = java.util.regex.Pattern.compile("[a-z0-9][a-z0-9:._-]{0," + (STATE_IDENTITY_MAX_LENGTH - 1) + "}");
 
     /**
      * Compatibility: a replica without application identity (an older control-plane, or one that sends it to an agent which does not announce
@@ -202,11 +212,12 @@ public record Instance(@Schema(description = "Application name", example = "shop
      * Whether a value is a well-formed state identity: what {@link #stateIdentity()} and {@link io.gluonify.plasma.ws.Msg.Purge#identity()} accept.
      *
      * @param identity the value, or null
-     * @return true for at most {@link #STATE_IDENTITY_MAX_LENGTH} letters, digits, {@code :}, {@code .}, {@code _} or {@code -}
+     * @return true for at most {@link #STATE_IDENTITY_MAX_LENGTH} lowercase letters, digits, {@code :}, {@code .}, {@code _} or {@code -}, starting with a
+     *         letter or a digit, other than {@link #LEGACY_MARK} and {@code legacy-*}
      */
     public static boolean isStateIdentity(final String identity) {
 
-        return identity != null && STATE_IDENTITY.matcher(identity).matches();
+        return identity != null && STATE_IDENTITY.matcher(identity).matches() && !identity.equals(LEGACY_MARK) && !identity.startsWith(LEGACY_MARK + "-");
     }
 
     /**
@@ -231,7 +242,8 @@ public record Instance(@Schema(description = "Application name", example = "shop
     static String requireStateIdentity(final String identity) {
 
         if (!isStateIdentity(identity)) {
-            throw new IllegalArgumentException("invalid state identity: at most " + STATE_IDENTITY_MAX_LENGTH + " characters among A-Z, a-z, 0-9, ':', '.', '_' and '-'");
+            throw new IllegalArgumentException("invalid state identity: at most " + STATE_IDENTITY_MAX_LENGTH
+                    + " characters among a-z, 0-9, ':', '.', '_' and '-', starting with a-z or 0-9, other than legacy and legacy-*");
         }
         return identity;
     }
