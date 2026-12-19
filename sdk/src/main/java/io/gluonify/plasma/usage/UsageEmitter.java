@@ -1,5 +1,6 @@
 package io.gluonify.plasma.usage;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -126,6 +127,8 @@ public final class UsageEmitter {
     private long backoff;
     /** Consecutive {@link #LATE_BOOKING_CONFLICT} answers for the head batch; any other answer resets it. */
     private int conflicts;
+    /** The head batch answered "later", watched for the hourly WARN (guarded by this emitter's monitor, like the send passes). */
+    private final HeldBatch held = new HeldBatch();
     private volatile int lastStatus;
     private final AtomicLong sent = new AtomicLong();
     /** Set once a bounded close gave up: no send pass of this emitter posts again, what is left waits in the spool for the next start. */
@@ -192,7 +195,26 @@ public final class UsageEmitter {
      */
     public Status status() {
 
-        return new Status(lastStatus, sent.get(), spool.dropped(), spool.pendingRecords(), meter.invalid(), meter.overflowed());
+        return new Status(lastStatus, sent.get(), spool.dropped(), spool.pendingRecords(), meter.invalid(), meter.overflowed(),
+                ageOf(spool.oldestPendingAt()));
+    }
+
+    /**
+     * The age of a pending batch by the emitter's clock.
+     *
+     * @param at the batch's write date, or a negative value for none
+     * @return its age in milliseconds (never negative), or null without a batch or when the clock fails
+     */
+    private Long ageOf(final long at) {
+
+        if (at < 0) {
+            return null;
+        }
+        try {
+            return Math.max(0, clock.getAsLong() - at);
+        } catch (RuntimeException e) {
+            return null; // a failing clock: no age rather than a made-up one
+        }
     }
 
     /**
@@ -204,13 +226,32 @@ public final class UsageEmitter {
      * @param pending    records waiting in the spool
      * @param invalid    measures the meter refused (unit outside the catalogue, unknown dimension, negative quantity)
      * @param overflowed keys merged into {@code _overflow} beyond the per-window ceiling
+     * @param oldestPendingAgeMs age in milliseconds of the oldest batch waiting in the spool (since round 68: batches go oldest first, so a batch
+     *                   the calorimeter keeps answering "later" holds the newer ones and this age grows), or null when nothing waits, the clock
+     *                   fails or the figures come from an emitter before round 68 (left out of the JSON)
      * @author David CABILLIC
      */
-    public record Status(int lastStatus, long sent, long dropped, long pending, long invalid, long overflowed) {
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public record Status(int lastStatus, long sent, long dropped, long pending, long invalid, long overflowed, Long oldestPendingAgeMs) {
+
+        /**
+         * Figures without the age of the oldest pending batch (the form before round 68).
+         *
+         * @param lastStatus last HTTP status of the calorimeter: 0 never reached, -1 unreachable
+         * @param sent       records acknowledged since startup
+         * @param dropped    records dropped by the spool since it began
+         * @param pending    records waiting in the spool
+         * @param invalid    measures the meter refused
+         * @param overflowed keys merged into {@code _overflow}
+         */
+        public Status(final int lastStatus, final long sent, final long dropped, final long pending, final long invalid, final long overflowed) {
+
+            this(lastStatus, sent, dropped, pending, invalid, overflowed, null);
+        }
 
         /**
          * The figures of two emitters of one component (counters and readings): counts summed; the status that tells the most: a failure
-         * (unreachable or not 2xx) before a success, a success before "never reached".
+         * (unreachable or not 2xx) before a success, a success before "never reached"; the older of the two oldest pending batches.
          *
          * @param other the other emitter's figures; null: these
          * @return the sum
@@ -221,7 +262,16 @@ public final class UsageEmitter {
                 return this;
             }
             return new Status(telling(lastStatus, other.lastStatus), sent + other.sent, dropped + other.dropped, pending + other.pending,
-                    invalid + other.invalid, overflowed + other.overflowed);
+                    invalid + other.invalid, overflowed + other.overflowed, older(oldestPendingAgeMs, other.oldestPendingAgeMs));
+        }
+
+        /** The larger of two ages, either of which may be absent. */
+        private static Long older(final Long a, final Long b) {
+
+            if (a == null) {
+                return b;
+            }
+            return b == null ? a : Long.valueOf(Math.max(a, b));
         }
 
         private static int telling(final int a, final int b) {
@@ -415,9 +465,12 @@ public final class UsageEmitter {
             }
             lastStatus = reply.status();
             if (!settle(b, reply.status())) {
-                nextTry = after(now) + jittered(retryWait(reply), asked(reply));
+                final long answered = after(now);
+                held.refused(b, reply, answered);
+                nextTry = answered + jittered(retryWait(reply), asked(reply));
                 return;
             }
+            held.passed(b);
         }
     }
 

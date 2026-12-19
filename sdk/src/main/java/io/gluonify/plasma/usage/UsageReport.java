@@ -15,7 +15,7 @@ import java.util.List;
  * memory split, and it may be reported with {@code attribution: none} (no row).
  * <p>{@code emitter} (optional, additive since round 65, still {@code gluonify-usage/1}): the figures of the component's usage emitter
  * ({@link UsageEmitter.Status}: last HTTP status of the calorimeter, records sent, dropped and pending, measures refused and keys merged into
- * {@code _overflow}), absent when the component sends no usage records or does not report them ({@link UsageContributor#emitter()}).
+ * {@code _overflow}; since round 68 the age of the oldest pending batch, left out when absent), absent when the component sends no usage records or does not report them ({@link UsageContributor#emitter()}).
  *
  * @author David CABILLIC
  */

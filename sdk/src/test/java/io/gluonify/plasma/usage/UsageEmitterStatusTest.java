@@ -106,10 +106,12 @@ class UsageEmitterStatusTest {
         m.add(SHOP, "rup.nothing", STD, 1);
         clock.set(T0 + 60_000);
         e.tick();
-        assertEquals(new UsageEmitter.Status(503, 0, 0, 2, 1, 1), e.status(), "refused for now: both records wait");
+        assertEquals(new UsageEmitter.Status(503, 0, 0, 2, 1, 1, 0L), e.status(), "refused for now: both records wait, written just now");
+        clock.addAndGet(1_000);
+        assertEquals(1_000L, e.status().oldestPendingAgeMs(), "the age of the batch waiting");
 
         answer[0] = 202;
-        clock.addAndGet(UsageEmitter.MAX_BACKOFF);
+        clock.addAndGet(UsageEmitter.MAX_BACKOFF - 1_000);
         e.tick();
         assertEquals(new UsageEmitter.Status(202, 2, 0, 0, 1, 1), e.status());
 

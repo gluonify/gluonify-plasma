@@ -58,6 +58,8 @@ public final class UsageSpool implements UsageMeter.SeqSource {
     private long seq;
     /** The records of the batch files at the last listing, or {@code -1} when the spool changed since (guarded by this spool's monitor). */
     private long filed = -1;
+    /** The write date of the oldest batch file at the last listing, {@code Long.MAX_VALUE} for none; meaningful while {@code filed >= 0}. */
+    private long filedOldest = Long.MAX_VALUE;
 
     /** A pending batch: its JSON lines, its write date, and its file (null in memory). */
     public record Batch(long at, List<String> lines, Path file) {}
@@ -258,22 +260,52 @@ public final class UsageSpool implements UsageMeter.SeqSource {
             n += b.lines().size();
         }
         if (dir != null) {
-            if (filed < 0) {
-                filed = filedRecords();
-            }
+            listFiled();
             n = saturated(n, filed);
         }
         return n;
     }
 
-    /** The records the batch file names of the folder carry, saturated at {@code Long.MAX_VALUE}. */
-    private long filedRecords() {
+    /**
+     * The write date of the oldest pending batch, read like {@link #pendingRecords()} from the batch file names and the batches in memory, without
+     * reading any file (the folder is listed again only after a change of this spool).
+     *
+     * @return the write date in milliseconds of the oldest pending batch, or {@code -1} when the spool is empty
+     */
+    synchronized long oldestPendingAt() {
 
+        long oldest = Long.MAX_VALUE;
+        for (final Batch b : memory) {
+            oldest = Math.min(oldest, b.at());
+        }
+        if (dir != null) {
+            listFiled();
+            oldest = Math.min(oldest, filedOldest);
+        }
+        return oldest == Long.MAX_VALUE ? -1 : oldest;
+    }
+
+    /** Lists the batch files again when the spool changed since the last listing: their record count (saturated) and oldest write date. */
+    private void listFiled() {
+
+        if (filed >= 0) {
+            return;
+        }
         long n = 0;
+        long oldest = Long.MAX_VALUE;
         for (final Path p : batchFiles()) {
             n = saturated(n, countOf(p));
+            oldest = Math.min(oldest, atOf(p));
         }
-        return n;
+        filedOldest = oldest;
+        filed = n;
+    }
+
+    /** The write date a batch file name carries (a name that matched {@link #NAME}: at most 18 digits, it fits a long). */
+    private static long atOf(final Path p) {
+
+        final String name = p.getFileName().toString();
+        return Long.parseLong(name.substring(2, name.indexOf('-', 2))); // after "b-", up to the next dash
     }
 
     /** {@code a + b} for two counts, or {@code Long.MAX_VALUE} beyond. */
