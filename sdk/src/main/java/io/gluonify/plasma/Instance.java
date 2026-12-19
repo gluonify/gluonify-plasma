@@ -1,6 +1,7 @@
 package io.gluonify.plasma;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import java.util.regex.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 /**
@@ -53,7 +54,7 @@ public record Instance(@Schema(description = "Application name", example = "shop
      * Shape of a {@link #stateIdentity()}: a lowercase letter or digit, then lowercase letters, digits, {@code :}, {@code .}, {@code _} and {@code -}, at most
      * {@link #STATE_IDENTITY_MAX_LENGTH} characters. The agent writes it in files and uses it in file names, so nothing else is accepted.
      */
-    private static final java.util.regex.Pattern STATE_IDENTITY = java.util.regex.Pattern.compile("[a-z0-9][a-z0-9:._-]{0," + (STATE_IDENTITY_MAX_LENGTH - 1) + "}");
+    private static final Pattern STATE_IDENTITY = Pattern.compile("[a-z0-9][a-z0-9:._-]{0," + (STATE_IDENTITY_MAX_LENGTH - 1) + "}");
 
     /**
      * Compatibility: a replica without application identity (an older control-plane, or one that sends it to an agent which does not announce

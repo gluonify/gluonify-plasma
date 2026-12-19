@@ -1,5 +1,6 @@
 package io.gluonify.plasma.ws;
 
+import io.gluonify.plasma.AppSpec;
 import io.gluonify.plasma.AppTokensResponse;
 import io.gluonify.plasma.Instance;
 import io.gluonify.plasma.ServiceToken;
@@ -695,8 +696,8 @@ public sealed interface Msg {
          */
         public boolean valid() {
 
-            return io.gluonify.plasma.AppSpec.isName(app) && io.gluonify.plasma.Instance.isStateIdentity(identity)
-                    && !identity.startsWith(io.gluonify.plasma.Instance.PLATFORM_PREFIX);
+            return AppSpec.isName(app) && Instance.isStateIdentity(identity)
+                    && !identity.startsWith(Instance.PLATFORM_PREFIX);
         }
 
         /**
