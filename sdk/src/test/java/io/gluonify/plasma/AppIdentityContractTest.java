@@ -369,6 +369,20 @@ class AppIdentityContractTest {
         assertThrows(IllegalArgumentException.class, () -> spec.withUuid("not-a-uuid"));
     }
 
+    @Test
+    void anApplicationNameIsADnsLabel() {
+
+        assertTrue(AppSpec.isName(SHOP));
+        assertTrue(AppSpec.isName("a-" + "b".repeat(40)), "42 characters");
+        assertFalse(AppSpec.isName("a" + "b".repeat(42)), "43 characters");
+        assertFalse(AppSpec.isName(null));
+        assertFalse(AppSpec.isName("-shop"));
+        assertFalse(AppSpec.isName("shop-"));
+        assertFalse(AppSpec.isName("../etc"));
+        assertTrue(AppSpec.isName("api"), "the shape only: a specification refuses the reserved names");
+        assertThrows(IllegalArgumentException.class, () -> new AppSpec("api", "registry.example.org/api:1.0", 1, 8080, 64, null));
+    }
+
     /**
      * A replica as an agent built before the identity reads it.
      *

@@ -282,6 +282,9 @@ public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as th
     /** Variables the PaaS provides itself: an application cannot impose them. */
     public static final Set<String> RESERVED_ENV = Set.of("QUARKUS_HTTP_PORT", "QUARKUS_HTTP_HOST", "GLUONIFY_ENVIRONMENT", "GLUONIFY_REPLICA", "GLUONIFY_SELF_URL", "GLUONIFY_NODE_ADDRESS");
     public static final int DEFAULT_SCRATCH_MB = 64;
+
+    /** Shape of an application name: a DNS label of at most 42 characters. */
+    private static final Pattern NAME = Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
     public static final int MAX_SCRATCH_MB = 2048;
 
     private static final Pattern SERVICE_NAME = Pattern.compile("\\??[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
@@ -355,11 +358,23 @@ public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as th
     }
 
     /**
+     * Whether a value has the shape of an application name: a DNS label of at most 42 characters ({@code a-z}, {@code 0-9}, {@code -}, neither first nor last).
+     * The reserved names ({@code api}, {@code ns1} to {@code ns99}) have that shape too: a specification refuses them, a reference to a name need not.
+     *
+     * @param name the value, or null
+     * @return true for a DNS label
+     */
+    public static boolean isName(final String name) {
+
+        return name != null && NAME.matcher(name).matches();
+    }
+
+    /**
      * A DNS label, neither {@code api} nor a short name server label ({@code ns1} to {@code ns99}). Only those are refused here, since every stored specification is
      * checked again when it is read back; Higgs refuses the longer {@code ns<digits>} names for a new application only.
      */
     private static void requireName(final String name) {
-        if (name == null || !name.matches("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?")) {
+        if (!isName(name)) {
             throw new IllegalArgumentException("invalid application name (DNS label expected)");
         }
         if (name.equals("api") || name.matches("ns\\d{1,2}")) {

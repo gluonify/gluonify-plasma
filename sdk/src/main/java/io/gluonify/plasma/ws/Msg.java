@@ -656,9 +656,6 @@ public sealed interface Msg {
      */
     record Purge(String app, String identity, @JsonInclude(JsonInclude.Include.ALWAYS) Boolean dryRun) {
 
-        /** An application name: a DNS label, as {@link io.gluonify.plasma.AppSpec} accepts it (the agent builds paths from it). */
-        private static final java.util.regex.Pattern APP_NAME = java.util.regex.Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
-
         /**
          * A purge entry as received, whose {@code dryRun} is never null. It never refuses: one malformed entry must not make the whole desired state unreadable.
          * The agent skips an entry for which {@link #valid()} is false (skipping erases nothing); writers use {@link #of(String, String, boolean)}.
@@ -698,7 +695,7 @@ public sealed interface Msg {
          */
         public boolean valid() {
 
-            return app != null && APP_NAME.matcher(app).matches() && io.gluonify.plasma.Instance.isStateIdentity(identity)
+            return io.gluonify.plasma.AppSpec.isName(app) && io.gluonify.plasma.Instance.isStateIdentity(identity)
                     && !identity.startsWith(io.gluonify.plasma.Instance.PLATFORM_PREFIX);
         }
 
