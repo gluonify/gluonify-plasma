@@ -44,11 +44,15 @@ public final class UsageMeter {
         /**
          * Readings, and the default: {@code id = sha256(service|replica|window|key)}, the same in every process that reads the same quantity under the same
          * (logical) replica, so that the calorimeter counts it once. A late add is drained as a record of its own with the same id, which replaces the
-         * first one when it comes from the same emitter sequence (a re-read replaces a reading). An add that a drain overtakes moves to the window after
-         * the latest sealed one, so that it never becomes a record of the drained window's id (the calorimeter would take that record as a revision
-         * and replace the drained sum by the add alone): an add of the current time (the overloads without a time) whose window was drained since
-         * the clock was read, and any add that found its window at the moment a drain sealed it. An add at an explicit past time whose window was
-         * drained earlier is still a record of that window's id: a re-read that replaces the reading.
+         * first one when it comes from the same emitter sequence (a re-read replaces a reading). An add of the current time (the overloads without a
+         * time) that a drain overtakes (its window drained since the clock was read, or sealed at the moment the add reached it) moves to the window
+         * after the latest sealed one, so that it never becomes a record of the drained window's id (the calorimeter would take that record as a
+         * revision and replace the drained sum by the add alone). An add at an explicit time always stays in its window, drained or sealed under it
+         * (since round 68): it is drained as a record of that window's id with the emitter's next {@code seq}, so that a reading of the same slot by
+         * another emitter sequence (a failover, a restart) has the same id and is counted once; before round 68 an explicit-time add that a seal
+         * overtook moved to the next window, a second id for the same slot. An explicit-time caller therefore adds one reading per key and window
+         * (a later one of the same sequence replaces it): several explicit-time adds of one key in one window are summed only while the window is
+         * open; use {@link #COUNTING} for counts.
          */
         SHARED,
 
@@ -288,7 +292,7 @@ public final class UsageMeter {
         long target = window;
         boolean strict = forward;
         while ((strict && target <= lastSealed.get()) || !addTo(target, entry, quantity, strict)) {
-            target = retarget(target);
+            target = retarget(target, forward);
             strict = forward && target < aheadLimit();
         }
         return true;
@@ -307,16 +311,19 @@ public final class UsageMeter {
 
     /**
      * Where an add goes when a drain sealed its window before the add reached it (a stale add). Counting: the same window, which the drain
-     * forgot nothing of: the next drain revises its full sum. Shared: the window after the latest one sealed, so that no record of the drained
-     * window's id carries only this add (the calorimeter would take it as a revision and replace the drained sum by it); the count stays, shifted
-     * by at most the add's own delay. Never beyond the window after the current one ({@link #aheadLimit()}): after two full drains in the same
-     * minute (a shutdown that drains more than {@code spoolAll} then {@code close}), an add of that minute is again a record of a drained window's id.
+     * forgot nothing of: the next drain revises its full sum. Shared, at an explicit time: the same window (a fresh one, the sealed one was
+     * removed), drained as a record of that window's id, the id any other reader of the same slot gives (since round 68). Shared, at the current
+     * time: the window after the latest one sealed, so that no record of the drained window's id carries only this add (the calorimeter would
+     * take it as a revision and replace the drained sum by it); the count stays, shifted by at most the add's own delay. Never beyond the window
+     * after the current one ({@link #aheadLimit()}): after two full drains in the same minute (a shutdown that drains more than {@code spoolAll}
+     * then {@code close}), an add of that minute is again a record of a drained window's id.
      *
-     * @param window the window that was sealed
+     * @param window  the window that was sealed
+     * @param forward true for a shared add of the current time
      * @return the window to try next
      */
-    private long retarget(final long window) {
-        return mode == Mode.COUNTING ? window : Math.min(Math.max(window, lastSealed.get()) + UsageRecord.WINDOW_MS, aheadLimit());
+    private long retarget(final long window, final boolean forward) {
+        return forward ? Math.min(Math.max(window, lastSealed.get()) + UsageRecord.WINDOW_MS, aheadLimit()) : window;
     }
 
     /** The default test seam: nothing. */

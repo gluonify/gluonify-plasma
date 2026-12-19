@@ -305,18 +305,51 @@ class UsageMeterLateCountsTest {
     }
 
     @Test
-    void aSharedAddThatADrainSealsUnderItGoesToTheNextWindow() {
+    void aSharedAddOfTheCurrentTimeThatADrainSealsUnderItGoesToTheNextWindow() {
 
-        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final AtomicLong clock = new AtomicLong(T0 + 59_000);
         final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
         m.add(SHOP, UNIT, STD, 3);
         final List<UsageRecord> out = new ArrayList<>();
         m.beforeLock(once(() -> out.addAll(m.drain(T0 + MINUTE)))); // the drain seals the window the add holds, before its lock
-        m.add(T0 + 59_999, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), new UsageMeter.Attribution(false, null));
+        m.add(SHOP, UNIT, STD, 1);
         m.beforeLock(null);
         out.addAll(m.drain(T0 + 2 * MINUTE));
         assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList(), "no second record of the drained window");
         assertQuantity(4, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aSharedAddAtAnExplicitTimeThatADrainSealsUnderItStaysInItsWindow() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter m = meter(clock, UsageMeter.Mode.SHARED);
+        final List<UsageRecord> out = new ArrayList<>();
+        m.beforeLock(once(() -> out.addAll(m.drain(T0 + MINUTE))));
+        m.add(T0, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), new UsageMeter.Attribution(false, null));
+        m.beforeLock(null);
+        out.addAll(m.drain(T0 + 2 * MINUTE));
+        assertEquals(List.of(keyOf(T0)), out.stream().map(UsageRecord::id).toList(), "the slot's own id, drained at the next pass");
+        assertQuantity(1, new Ledger().take(out).total());
+    }
+
+    @Test
+    void aReadingThatASealOvertakesIsCountedOnceWhenAnotherSequenceReadsTheSameSlot() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageMeter.Measure reading = new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE);
+        final UsageMeter.Attribution own = new UsageMeter.Attribution(false, null);
+        final UsageMeter a = meter(clock, "n1", UsageMeter.memorySeq(1), UsageMeter.Mode.SHARED);
+        final List<UsageRecord> out = new ArrayList<>();
+        a.beforeLock(once(() -> out.addAll(a.drainAll(T0 + 1_000)))); // the stop's full drain seals the slot under the reading
+        a.add(T0, SHOP, reading, own);
+        a.beforeLock(null);
+        out.addAll(a.drainAll(T0 + 1_000));
+        final UsageMeter b = meter(clock, "n2", UsageMeter.memorySeq(2), UsageMeter.Mode.SHARED); // the next leader, or the restart
+        b.add(T0, SHOP, reading, own);
+        out.addAll(b.drain(T0 + 2 * MINUTE));
+        assertEquals(List.of(keyOf(T0), keyOf(T0)), out.stream().map(UsageRecord::id).toList(), "both readings under the slot's id");
+        assertQuantity(1, new Ledger().take(out).total());
     }
 
     @Test
@@ -390,14 +423,21 @@ class UsageMeterLateCountsTest {
     @Test
     void withoutAClockAMovedAddHasNoLimit() {
 
+        final AtomicBoolean broken = new AtomicBoolean();
         final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, () -> {
-            throw new IllegalStateException("clock broke");
+            if (broken.get()) {
+                throw new IllegalStateException("clock broke");
+            }
+            return T0 + 2_000;
         }, UsageMeter.memorySeq(1));
         final UsageMeter.Attribution billable = new UsageMeter.Attribution(false, null);
         m.add(T0 + 1_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
         final List<UsageRecord> out = new ArrayList<>();
-        m.beforeLock(once(() -> out.addAll(m.drainAll(T0 + 1_000))));
-        m.add(T0 + 2_000, SHOP, new UsageMeter.Measure(UNIT, STD, BigDecimal.ONE), billable);
+        m.beforeLock(once(() -> {
+            broken.set(true); // the clock fails after the add of the current time read it
+            out.addAll(m.drainAll(T0 + 1_000));
+        }));
+        m.add(SHOP, UNIT, STD, 1);
         m.beforeLock(null);
         out.addAll(m.drainAll(T0 + 1_000));
         assertEquals(List.of(keyOf(T0), keyOf(T0 + MINUTE)), out.stream().map(UsageRecord::id).toList());
