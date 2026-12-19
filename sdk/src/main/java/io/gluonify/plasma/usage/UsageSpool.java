@@ -5,12 +5,14 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -25,6 +27,13 @@ import java.util.regex.Pattern;
  * @author David CABILLIC
  */
 public final class UsageSpool implements UsageMeter.SeqSource {
+
+    /**
+     * The variable that names a durable spool folder for the whole instance: an absolute folder, kept across restarts and redeploys, private to the
+     * instance, set by Strange's process runtime for an instance that holds a calorimeter service token ({@link #defaultDir(UnaryOperator, Path)}).
+     */
+    public static final String DIR_VARIABLE = "GLUONIFY_USAGE_SPOOL_DIR";
+
     /** A batch file name: {@code b-<ms>-<n>-<count>.jsonl}, each number at most 18 digits (it always fits a long). */
     private static final Pattern NAME = Pattern.compile("b-(\\d{1,18})-(\\d{1,18})-(\\d{1,18})\\.jsonl");
 
@@ -67,6 +76,41 @@ public final class UsageSpool implements UsageMeter.SeqSource {
                 seq = 0;
             }
         }
+    }
+
+    /**
+     * The spool folder a service uses when its own spool property is not set: the folder of {@link #DIR_VARIABLE} when the variable holds an
+     * absolute path, otherwise {@code fallback} (the service's current default). A blank, relative or malformed value is ignored without an
+     * exception; the SDK logs nothing, so the caller logs the folder it uses at start. A service with several spools puts them in subfolders of
+     * the folder returned here, with the names it uses today.
+     *
+     * @param env      reads an environment variable ({@code System::getenv} in a service)
+     * @param fallback the service's current default folder, returned when the variable does not name an absolute folder
+     * @return the folder of the variable, or {@code fallback}
+     */
+    public static Path defaultDir(final UnaryOperator<String> env, final Path fallback) {
+
+        final String value = env.apply(DIR_VARIABLE);
+        if (value == null || value.isBlank()) {
+            return fallback;
+        }
+        try {
+            final Path dir = Path.of(value);
+            return dir.isAbsolute() ? dir : fallback;
+        } catch (InvalidPathException e) {
+            return fallback;
+        }
+    }
+
+    /**
+     * {@link #defaultDir(UnaryOperator, Path)} read from the process environment.
+     *
+     * @param fallback the service's current default folder
+     * @return the folder of {@link #DIR_VARIABLE}, or {@code fallback}
+     */
+    public static Path defaultDir(final Path fallback) {
+
+        return defaultDir(System::getenv, fallback);
     }
 
     @Override
