@@ -285,6 +285,38 @@ class UsageEmitterReplyTest {
     }
 
     @Test
+    void aClockThatFailsAfterThePostCountsTheWaitFromTheStartOfThePass() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final java.util.concurrent.atomic.AtomicBoolean broken = new java.util.concurrent.atomic.AtomicBoolean();
+        final java.util.function.LongSupplier failing = () -> {
+            if (broken.get()) {
+                throw new IllegalStateException("clock broke");
+            }
+            return clock.get();
+        };
+        final UsageSpool spool = new UsageSpool(null, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, clock::get, spool);
+        m.add(SHOP, UNIT, Map.of("kind", "std"), 1);
+        final int[] posts = {0};
+        final UsageEmitter.Transport t = body -> {
+            posts[0]++;
+            broken.set(true);
+            return 500;
+        };
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> t, failing, () -> 0);
+        clock.set(T0 + 60_000);
+        e.tick();
+        broken.set(false);
+        clock.addAndGet(MIN - 1);
+        e.tick();
+        assertEquals(1, posts[0], "the floor still holds");
+        clock.addAndGet(1);
+        e.tick();
+        assertEquals(2, posts[0]);
+    }
+
+    @Test
     void aRefusalStillDropsTheBatchWhateverItsCode() {
 
         final Scripted t = new Scripted().then(422, 5_000, "invalid-batch", 1);

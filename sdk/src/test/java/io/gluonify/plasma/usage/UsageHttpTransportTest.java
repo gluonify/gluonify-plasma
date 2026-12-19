@@ -180,6 +180,31 @@ class UsageHttpTransportTest {
     }
 
     @Test
+    void anErrorBodyThatNeverEndsIsBoundedByTheTimeout() throws Exception {
+
+        server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.setExecutor(handlers);
+        server.createContext("/", ex -> {
+            ex.getRequestBody().readAllBytes();
+            ex.sendResponseHeaders(503, 100);
+            final OutputStream out = ex.getResponseBody();
+            out.write("{\"code\":".getBytes(StandardCharsets.UTF_8));
+            out.flush();
+            try {
+                release.await(); // the rest of the body never comes
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ex.close();
+        });
+        server.start();
+        final UsageEmitter.Transport t = UsageEmitter.http("http://127.0.0.1:" + server.getAddress().getPort(), null, Duration.ofMillis(500));
+        final long started = System.nanoTime();
+        assertThrows(HttpTimeoutException.class, () -> t.send("{}"), "the headers came in time, the body did not");
+        assertTrue(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started) < 5_000);
+    }
+
+    @Test
     void anUnreachableCalorimeterThrows() {
 
         assertThrows(IOException.class, () -> UsageEmitter.http("http://127.0.0.1:1", null, Duration.ofSeconds(2)).send("{}"));

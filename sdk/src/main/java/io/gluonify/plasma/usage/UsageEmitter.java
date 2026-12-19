@@ -110,7 +110,7 @@ public final class UsageEmitter {
     private final Supplier<Transport> transport;
     private final LongSupplier clock;
     /** The random share of each wait, in {@code [0, 1)}. */
-    private final DoubleSupplier jitter;
+    private final DoubleSupplier shares;
     private long nextTry;
     private long backoff;
     private volatile int lastStatus;
@@ -138,21 +138,21 @@ public final class UsageEmitter {
     }
 
     /**
-     * An emitter whose waits take their random share from {@code jitter} (tests).
+     * An emitter whose waits take their random share from {@code shares} (tests).
      *
      * @param meter     the meter
      * @param spool     the spool
      * @param transport the transport supplier (null or a null transport: nothing is sent)
      * @param clock     the clock, in milliseconds
-     * @param jitter    the random share of each wait, in {@code [0, 1)} (any other value counts as 0)
+     * @param shares    the random share of each wait, in {@code [0, 1)} (any other value counts as 0)
      */
-    UsageEmitter(final UsageMeter meter, final UsageSpool spool, final Supplier<Transport> transport, final LongSupplier clock, final DoubleSupplier jitter) {
+    UsageEmitter(final UsageMeter meter, final UsageSpool spool, final Supplier<Transport> transport, final LongSupplier clock, final DoubleSupplier shares) {
 
         this.meter = meter;
         this.spool = spool;
         this.transport = transport;
         this.clock = clock;
-        this.jitter = jitter;
+        this.shares = shares;
     }
 
     /** A random share in {@code [0, 1)} from the usage package's shared source (never a new generator per call). */
@@ -554,7 +554,7 @@ public final class UsageEmitter {
      */
     private long jittered(final long wait) {
 
-        final double drawn = jitter.getAsDouble();
+        final double drawn = shares.getAsDouble();
         final double share = drawn >= 0 && drawn < 1 ? drawn : 0;
         return Math.min(MAX_BACKOFF, wait + (long) (wait * JITTER * share));
     }
