@@ -223,13 +223,16 @@ public class FermionClient {
         }
     }
 
-    /** Calls an application callback; what it throws is logged, never propagated to the connection. */
+    /**
+     * Calls an application callback; whatever it throws (a checked exception thrown sneakily included, as {@code fireWorkflowError} caught before
+     * the message callbacks) is logged, never propagated to the connection.
+     */
     private static void deliver(final String sinkName, final String correlationId, final Runnable call) {
 
         try {
             call.run();
         }
-        catch (final RuntimeException e) {
+        catch (final Exception e) {
             Log.errorv(e, "fermion-client={0} correlationId={1} error={2}", sinkName, correlationId, e.getMessage());
         }
     }

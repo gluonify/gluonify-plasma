@@ -304,6 +304,22 @@ class FermionClientPlainGapsTest {
         assertTrue(seen.isEmpty(), "a failing message callback is contained and a removed one is not called");
     }
 
+    @Test
+    void aCheckedExceptionThrownSneakilyByACallbackIsContained() {
+        final FermionClient c = active();
+        c.onWorkflowError((id, message) -> sneaky(new java.io.IOException("checked, thrown sneakily")));
+        c.onWorkflowDoneMessage(done -> sneaky(new java.io.IOException("checked, thrown sneakily")));
+        final FermionMsg.Error error = new FermionMsg.Error("c1", "abandoned");
+        final FermionMsg.Done done = new FermionMsg.Done("c2", null, "w", Map.of());
+        assertDoesNotThrow(() -> c.fireWorkflowError(error));
+        assertDoesNotThrow(() -> c.fireWorkflowDone(done));
+    }
+
+    @SuppressWarnings("unchecked")
+    private static <E extends Exception> void sneaky(final Exception e) throws E {
+        throw (E) e;
+    }
+
     // --- losing and probing the connection ---
 
     @Test
