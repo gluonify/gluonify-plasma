@@ -148,6 +148,20 @@ class SpoolAdoptionTest {
     }
 
     @Test
+    void twoAdoptionsIntoOneFolderNeverOverwriteABatch() throws IOException {
+
+        final Path first = tmp.resolve("first");
+        final Path second = tmp.resolve("second");
+        final Path node = tmp.resolve("node");
+        write(first.resolve(NAME_1), LINE_1);
+        write(second.resolve(NAME_1), LINE_2);
+        assertEquals(1, UsageSpool.adopt(first, node));
+        assertEquals(1, UsageSpool.adopt(second, node), "the name is taken: a fresh number, never a replacement");
+        assertEquals(List.of(NAME_1, "b-" + AT + "-1-1.jsonl"), names(node), "no temporary copy left");
+        assertEquals(List.of(LINE_1, LINE_2), pending(node), "both batches kept");
+    }
+
+    @Test
     void theSpoolOpenedAfterTheAdoptionNumbersItsBatchesAfterTheAdoptedOnes() throws IOException {
 
         final Path own = tmp.resolve("own");

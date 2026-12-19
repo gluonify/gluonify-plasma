@@ -3,12 +3,14 @@ package io.gluonify.plasma.usage;
 import java.io.IOException;
 import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 
@@ -56,15 +58,10 @@ final class SpoolAdoption {
         if (batches.isEmpty()) {
             return 0;
         }
-        long next = Math.max(highestNumber(batches), highestNumber(batches(to))) + 1;
+        final AtomicLong next = new AtomicLong(Math.max(highestNumber(batches), highestNumber(batches(to))) + 1);
         int moved = 0;
         for (final Path batch : batches) {
-            final String name = batch.getFileName().toString();
-            Path target = to.resolve(name);
-            if (Files.exists(target)) {
-                target = to.resolve(renumbered(name, next++));
-            }
-            if (move(batch, target)) {
+            if (move(batch, to, next)) {
                 moved++;
             }
         }
@@ -91,31 +88,82 @@ final class SpoolAdoption {
     }
 
     /**
-     * Copies {@code batch} to a temporary name beside {@code target}, writes it to the disk, renames it to {@code target}, writes the folder's entry
-     * to the disk, then removes {@code batch}: after a power loss the target is either absent (the source is still there) or whole, never an empty
-     * file named as a batch while the source is gone.
+     * Copies {@code batch} to a temporary name in {@code to}, writes it to the disk, gives it its batch name without ever replacing a batch
+     * {@code to} holds (a name taken gets a fresh number from {@code next}), writes the folder's entry to the disk, then removes {@code batch}: after
+     * a power loss the target is either absent (the source is still there) or whole, never an empty file named as a batch while the source is gone.
      *
      * @return false if not moved
      */
-    private static boolean move(final Path batch, final Path target) {
+    private static boolean move(final Path batch, final Path to, final AtomicLong next) {
 
-        final Path part = target.resolveSibling(target.getFileName() + PART);
+        final String name = batch.getFileName().toString();
+        final Path part = to.resolve(name + PART);
         try {
-            Files.createDirectories(target.getParent());
+            Files.createDirectories(to);
             Files.copy(batch, part, StandardCopyOption.REPLACE_EXISTING);
             force(part);
-            Files.move(part, target, StandardCopyOption.ATOMIC_MOVE);
+            Path target = to.resolve(name);
+            while (!placed(part, target)) {
+                target = to.resolve(renumbered(name, next.getAndIncrement()));
+            }
         } catch (IOException e) {
-            // not moved: the batch stays in the old folder, counted in the WARN of adopt
+            deleteQuietly(part);
+            return false; // not moved: the batch stays in the old folder, counted in the WARN of adopt
+        }
+        forceFolder(to);
+        deleteQuietly(batch); // if it stays, the next start moves it again and sends the same ids, which the calorimeter counts once
+        return true;
+    }
+
+    /**
+     * Gives the complete copy {@code part} the name {@code target} unless that name exists: a hard link, which never replaces a file (two adoptions
+     * into one folder cannot overwrite each other's batch), then the temporary name removed; where hard links are not available, a move without
+     * {@code REPLACE_EXISTING}.
+     *
+     * @param part   the complete copy
+     * @param target the batch name wanted
+     * @return false when {@code target} exists (nothing done)
+     * @throws IOException the copy could not be named
+     */
+    private static boolean placed(final Path part, final Path target) throws IOException {
+
+        try {
+            Files.createLink(target, part);
+        } catch (FileAlreadyExistsException e) {
+            return false;
+        } catch (IOException | UnsupportedOperationException e) {
+            return movedWithoutReplacing(part, target); // no hard link on this file system
+        }
+        deleteQuietly(part);
+        return true;
+    }
+
+    /**
+     * Renames {@code part} to {@code target} unless that name exists (a move without {@code REPLACE_EXISTING}).
+     *
+     * @param part   the complete copy
+     * @param target the batch name wanted
+     * @return false when {@code target} exists (nothing done)
+     * @throws IOException the copy could not be renamed
+     */
+    private static boolean movedWithoutReplacing(final Path part, final Path target) throws IOException {
+
+        try {
+            Files.move(part, target);
+            return true;
+        } catch (FileAlreadyExistsException e) {
             return false;
         }
-        forceFolder(target.getParent());
+    }
+
+    /** Removes {@code file} if it exists, best effort. */
+    private static void deleteQuietly(final Path file) {
+
         try {
-            Files.delete(batch);
+            Files.deleteIfExists(file);
         } catch (IOException e) {
-            // moved, but left behind too: the next start moves it again and sends the same ids, which the calorimeter counts once
+            // left there: a temporary copy is removed by the next adoption, a source batch is adopted again (same ids, counted once)
         }
-        return true;
     }
 
     /** Writes the content of {@code file} to the disk. */
