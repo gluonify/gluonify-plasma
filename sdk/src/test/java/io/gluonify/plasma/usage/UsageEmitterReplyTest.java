@@ -250,6 +250,41 @@ class UsageEmitterReplyTest {
     }
 
     @Test
+    void theWaitCountsFromTheAnswerNotFromTheStartOfTheSend() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(null, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, clock::get, spool);
+        m.add(SHOP, UNIT, Map.of("kind", "std"), 1);
+        final int[] posts = {0};
+        final UsageEmitter.Transport slow = new UsageEmitter.Transport() {
+
+            @Override
+            public int post(final String body) {
+
+                throw new AssertionError("the emitter calls send");
+            }
+
+            @Override
+            public UsageEmitter.Reply send(final String body) {
+
+                posts[0]++;
+                clock.addAndGet(38_000); // the calorimeter's contended late wait
+                return new UsageEmitter.Reply(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT);
+            }
+        };
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> slow, clock::get, () -> 0);
+        clock.set(T0 + 60_000);
+        e.tick(); // answered at T0 + 98 s
+        clock.set(T0 + 98_000 + 4_999);
+        e.tick();
+        assertEquals(1, posts[0], "the Retry-After counts from the answer");
+        clock.set(T0 + 98_000 + 5_000);
+        e.tick();
+        assertEquals(2, posts[0]);
+    }
+
+    @Test
     void aRefusalStillDropsTheBatchWhateverItsCode() {
 
         final Scripted t = new Scripted().then(422, 5_000, "invalid-batch", 1);

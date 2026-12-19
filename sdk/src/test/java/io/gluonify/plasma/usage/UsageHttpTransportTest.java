@@ -222,7 +222,7 @@ class UsageHttpTransportTest {
     }
 
     @Test
-    void codeOfReadsTheTopCodeFieldOnly() {
+    void codeOfReadsAPlainCodeFieldOutsideStrings() {
 
         assertEquals("late-batch-partial", UsageHttpTransport.codeOf("{ \"code\" : \"late-batch-partial\" }".getBytes(StandardCharsets.UTF_8)));
         for (final String body : new String[]{"{\"error\":\"x\"}", "{\"code\":\"two words\"}", "{\"code\":42}",
@@ -282,6 +282,19 @@ class UsageHttpTransportTest {
         capped.onNext(List.of(bytes("cd"), bytes("ef")));
         assertTrue(s.cancelled);
         assertArrayEquals("abcd".getBytes(StandardCharsets.UTF_8), capped.getBody().toCompletableFuture().get());
+    }
+
+    @Test
+    void aSecondSubscriptionIsCancelled() {
+
+        final UsageHttpTransport.Capped capped = new UsageHttpTransport.Capped(4);
+        final Counting first = new Counting();
+        final Counting second = new Counting();
+        capped.onSubscribe(first);
+        capped.onSubscribe(second);
+        assertTrue(second.cancelled);
+        assertEquals(0, second.requested);
+        assertFalse(first.cancelled);
     }
 
     @Test

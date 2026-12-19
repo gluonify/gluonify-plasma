@@ -33,7 +33,10 @@ import java.util.regex.Pattern;
  */
 final class UsageHttpTransport implements UsageEmitter.Transport {
 
-    /** The {@code code} field of a JSON error body: a short name of letters, digits, dots, dashes or underscores (possessive: bounded). */
+    /**
+     * The {@code code} field of a JSON error body: a short name of letters, digits, dots, dashes or underscores (possessive: bounded). The first
+     * {@code "code"} key at any depth outside a string: the calorimeter's error body is flat.
+     */
     private static final Pattern CODE = Pattern.compile("\"code\"\\s*+:\\s*+\"([A-Za-z0-9._-]{1,64}+)\"");
 
     /** The most digits of a {@code Retry-After} in seconds that is read (beyond, the value is ignored: no overflow). */
@@ -214,6 +217,10 @@ final class UsageHttpTransport implements UsageEmitter.Transport {
         @Override
         public void onSubscribe(final Flow.Subscription s) {
 
+            if (subscription != null) {
+                s.cancel(); // one subscription only (Flow rule 2.5)
+                return;
+            }
             subscription = s;
             s.request(1);
         }

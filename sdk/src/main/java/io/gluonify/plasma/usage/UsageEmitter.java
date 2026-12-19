@@ -286,7 +286,8 @@ public final class UsageEmitter {
      * it still gets is applied). A batch whose request was cut stays in the spool and is sent by the next emitter on the same folder: if the
      * calorimeter had taken it, the resend is a duplicate by id, counted once; a kill during the send gives the same. Never throws; returns within
      * {@code budget} plus the spool's disk write. A null, zero or negative budget spools, sends nothing and cuts at once; a failing clock spools and
-     * sends nothing (the send reads the clock).
+     * sends nothing (the send reads the clock). A service's own interrupt that reaches the thread after the cut's and before its post returns is
+     * cleared with it (unavoidable without the thread's cooperation; harmless for an executor being shut down, whose worker checks its state).
      *
      * @param budget the longest wait for the last send, a tick that is sending included
      */
@@ -398,9 +399,24 @@ public final class UsageEmitter {
             }
             lastStatus = reply.status();
             if (!settle(b, reply.status())) {
-                nextTry = now + jittered(retryWait(reply));
+                nextTry = after(now) + jittered(retryWait(reply));
                 return;
             }
+        }
+    }
+
+    /**
+     * The time a post ended, from which the wait before the next try counts (a post may take up to the send timeout).
+     *
+     * @param before the time the pass started
+     * @return the clock now, never before {@code before}; {@code before} if the clock fails
+     */
+    private long after(final long before) {
+
+        try {
+            return Math.max(before, clock.getAsLong());
+        } catch (RuntimeException e) {
+            return before;
         }
     }
 
@@ -409,7 +425,8 @@ public final class UsageEmitter {
      *
      * @param t the transport
      * @param b the batch
-     * @return the answer ({@link #UNREACHABLE} on a failure), or null if the emitter was cut or the thread interrupted (an interrupt that does not
+     * @return the answer ({@link #UNREACHABLE} on a failure), or null if the emitter was cut (before the post, or during it without an answer:
+     *         a transport that turns the interrupt into an exception is not "unreachable") or the thread interrupted (an interrupt that does not
      *         come from a cut is kept)
      */
     private Reply post(final Transport t, final UsageSpool.Batch b) {
@@ -417,6 +434,25 @@ public final class UsageEmitter {
         if (!enter()) {
             return null;
         }
+        final Reply reply;
+        final boolean cutDuring;
+        try {
+            reply = attempt(t, b);
+        } finally {
+            cutDuring = leave();
+        }
+        return cutDuring && (reply == null || reply.status() < 0) ? null : reply;
+    }
+
+    /**
+     * One call of the transport.
+     *
+     * @param t the transport
+     * @param b the batch
+     * @return the answer, {@link #UNREACHABLE} on a failure, or null if the thread was interrupted (the flag is restored)
+     */
+    private static Reply attempt(final Transport t, final UsageSpool.Batch b) {
+
         try {
             final Reply reply = t.send(body(b.lines()));
             return reply == null ? UNREACHABLE : reply;
@@ -425,8 +461,6 @@ public final class UsageEmitter {
             return null;
         } catch (IOException | RuntimeException e) {
             return UNREACHABLE;
-        } finally {
-            leave();
         }
     }
 
@@ -446,15 +480,21 @@ public final class UsageEmitter {
         }
     }
 
-    /** The current thread has left the transport: the interrupt a cut gave it, if any, is cleared (a cut post returns null by then). */
-    private void leave() {
+    /**
+     * The current thread has left the transport: the interrupt a cut gave it, if any, is cleared.
+     *
+     * @return true if a cut interrupted this post
+     */
+    private boolean leave() {
 
         synchronized (postGuard) {
             poster = null;
-            if (cancelled) {
-                cancelled = false;
-                Thread.interrupted(); // the cut's own interrupt: the service's thread leaves as it came
+            if (!cancelled) {
+                return false;
             }
+            cancelled = false;
+            Thread.interrupted(); // the cut's own interrupt: the service's thread leaves as it came
+            return true;
         }
     }
 

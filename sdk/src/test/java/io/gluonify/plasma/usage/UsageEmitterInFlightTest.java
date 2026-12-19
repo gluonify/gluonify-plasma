@@ -238,6 +238,26 @@ class UsageEmitterInFlightTest {
     }
 
     @Test
+    void aCutThatTheTransportTurnsIntoAnExceptionIsNotAnUnreachableCalorimeter() throws Exception {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = spool(clock);
+        final UsageMeter m = closedWindow(clock, spool);
+        final AtomicReference<UsageEmitter> self = new AtomicReference<>();
+        final UsageEmitter.Transport relay = body -> {
+            self.get().closeWithin(Duration.ZERO); // as Strange's relay: the interrupt ends its wait with an IOException
+            throw new java.io.IOException("interrupted");
+        };
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> relay, clock::get);
+        self.set(e);
+        final Ticking tick = new Ticking(e);
+        assertTrue(tick.endsBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
+        assertFalse(tick.interruptedAfter.get());
+        assertEquals(0, e.lastStatus(), "cut by the emitter, not unreachable");
+        assertEquals(1, spool.size(), "the batch waits for the next start");
+    }
+
+    @Test
     void afterACutNoPassPosts() {
 
         final AtomicLong clock = new AtomicLong(T0 + 1_000);
