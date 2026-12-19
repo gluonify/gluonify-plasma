@@ -1,7 +1,6 @@
 package io.gluonify.plasma.usage;
 
 import java.io.IOException;
-import java.net.URI;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -621,7 +620,10 @@ public final class UsageEmitter {
      * the platform without a restart). HTTP client created on the first send (native image: never in a static field). The token is never logged.
      * {@link Transport#send(String)} reads a 2xx answer's status only; of any other answer it reads the {@code Retry-After} (a number of seconds:
      * an HTTP-date or anything else is ignored) and at most {@link #MAX_ERROR_BODY} bytes of the body for its JSON {@code code} field, never
-     * logged. The whole exchange, body included, is bounded by {@code timeout}; an interrupted send cancels its request.
+     * logged. The whole exchange, body included, is bounded by {@code timeout}; an interrupted send cancels its request. A malformed address
+     * (not an absolute {@code http} or {@code https} URL with a host) never throws here: every send of the transport returned then fails with an
+     * {@code IOException} whose fixed message names the setting, never the address. A token that is not visible ASCII (an inner line break, a
+     * control or non-ASCII character) fails the send with a fixed message, never the token.
      *
      * @param url       the calorimeter's address
      * @param tokenFile the file of the calorimeter service token (null: no token)
@@ -630,7 +632,7 @@ public final class UsageEmitter {
      */
     public static Transport http(final String url, final Path tokenFile, final Duration timeout) {
 
-        return new UsageHttpTransport(URI.create(stripTrailingSlashes(url) + "/v1/usage/records"), tokenFile, timeout);
+        return UsageHttpTransport.of(url == null ? null : stripTrailingSlashes(url) + "/v1/usage/records", tokenFile, timeout);
     }
 
     /**

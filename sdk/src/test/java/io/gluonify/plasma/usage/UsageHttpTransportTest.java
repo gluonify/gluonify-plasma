@@ -68,6 +68,8 @@ class UsageHttpTransportTest {
 
     final AtomicBoolean hang = new AtomicBoolean();
 
+    final java.util.concurrent.atomic.AtomicInteger requests = new java.util.concurrent.atomic.AtomicInteger();
+
     @AfterEach
     void stop() {
 
@@ -89,6 +91,7 @@ class UsageHttpTransportTest {
 
     private void handle(final HttpExchange ex) throws IOException {
 
+        requests.incrementAndGet();
         ex.getRequestBody().readAllBytes();
         if (hang.get()) {
             try {
@@ -233,6 +236,60 @@ class UsageHttpTransportTest {
         e.tick();
         assertEquals(202, e.lastStatus());
         assertEquals(0, spool.size());
+    }
+
+    @Test
+    void aMalformedAddressNeverThrowsAtStartAndNeverShowsTheAddress() {
+
+        for (final String address : new String[]{"http://user:s3cret@bad host", "not a url", "ftp://calorimeter", "http:///v1", "/relative", ""}) {
+            final UsageEmitter.Transport t = UsageEmitter.http(address, null);
+            final IOException e = assertThrows(IOException.class, () -> t.send("{}"), address);
+            assertEquals(UsageHttpTransport.INVALID_ADDRESS, e.getMessage());
+            assertThrows(IOException.class, () -> t.post("{}"), address);
+        }
+        assertThrows(IOException.class, () -> UsageEmitter.http(null, null).send("{}"));
+    }
+
+    @Test
+    void anEmitterOnAMalformedAddressKeepsItsBatches() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(null, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, clock::get, spool);
+        m.add(new UsageRecord.Subject("acme", "shop", null, "service"), "rup.vfs.stored_bytes", Map.of("kind", "std"), 1);
+        final UsageEmitter.Transport t = UsageEmitter.http("http://bad host", null);
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> t, clock::get);
+        clock.set(T0 + 60_000);
+        e.tick();
+        assertEquals(-1, e.lastStatus());
+        assertEquals(1, spool.size());
+    }
+
+    @Test
+    void aTokenThatIsNotVisibleAsciiFailsWithoutShowingIt(@org.junit.jupiter.api.io.TempDir final java.nio.file.Path dir) throws Exception {
+
+        final String base = start();
+        final String secret = "tok-" + java.util.UUID.randomUUID();
+        final java.nio.file.Path file = dir.resolve("token");
+        final List<byte[]> contents = List.of((secret + "\nsecond-line").getBytes(StandardCharsets.UTF_8),
+                (secret + "\u0007x").getBytes(StandardCharsets.UTF_8), (secret + "\u00e9").getBytes(StandardCharsets.UTF_8),
+                (secret + " x").getBytes(StandardCharsets.UTF_8), concat(secret.getBytes(StandardCharsets.UTF_8), new byte[]{(byte) 0xff}));
+        for (final byte[] content : contents) {
+            java.nio.file.Files.write(file, content);
+            final IOException e = assertThrows(IOException.class, () -> UsageEmitter.http(base, file).send("{}"));
+            assertEquals(UsageHttpTransport.INVALID_TOKEN, e.getMessage());
+            for (Throwable c = e; c != null; c = c.getCause()) {
+                assertFalse(String.valueOf(c.getMessage()).contains(secret), "no message of the chain holds the token");
+            }
+        }
+        assertEquals(0, requests.get(), "nothing was sent");
+    }
+
+    static byte[] concat(final byte[] a, final byte[] b) {
+
+        final byte[] out = java.util.Arrays.copyOf(a, a.length + b.length);
+        System.arraycopy(b, 0, out, a.length, b.length);
+        return out;
     }
 
     @Test

@@ -4,11 +4,13 @@ import io.gluonify.plasma.services.GluonifyTls;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
+import java.net.URISyntaxException;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -42,6 +44,12 @@ final class UsageHttpTransport implements UsageEmitter.Transport {
     /** The most digits of a {@code Retry-After} in seconds that is read (beyond, the value is ignored: no overflow). */
     private static final int MAX_RETRY_DIGITS = 9;
 
+    /** The message of every send through a malformed address: the setting is named, never the address (it may hold credentials). */
+    static final String INVALID_ADDRESS = "invalid calorimeter address: check GLUONIFY_SERVICE_CALORIMETER_URL or the service's calorimeter URL property";
+
+    /** The message of a send whose token file holds no valid token: never the token. */
+    static final String INVALID_TOKEN = "the calorimeter token file does not hold a valid token (visible ASCII on one line)";
+
     /** The body of a 2xx answer, never read. */
     private static final byte[] NO_BODY = new byte[0];
 
@@ -66,6 +74,41 @@ final class UsageHttpTransport implements UsageEmitter.Transport {
         this.target = target;
         this.tokenFile = tokenFile;
         this.timeout = timeout;
+    }
+
+    /**
+     * The transport to {@code address}, or one whose every send fails with {@link #INVALID_ADDRESS} when the address is not an absolute
+     * {@code http} or {@code https} URL with a host (a service that reads a bad address at start keeps starting: its batches wait in the spool).
+     *
+     * @param address   the records route, or null
+     * @param tokenFile the file of the calorimeter service token (null: no token)
+     * @param timeout   the bound of one exchange
+     * @return the transport
+     */
+    static UsageEmitter.Transport of(final String address, final Path tokenFile, final Duration timeout) {
+
+        final URI target = target(address);
+        if (target == null) {
+            return body -> {
+                throw new IOException(INVALID_ADDRESS);
+            };
+        }
+        return new UsageHttpTransport(target, tokenFile, timeout);
+    }
+
+    /** The address as an absolute {@code http} or {@code https} URI with a host, or null. */
+    private static URI target(final String address) {
+
+        if (address == null) {
+            return null;
+        }
+        try {
+            final URI uri = new URI(address);
+            final boolean web = "http".equalsIgnoreCase(uri.getScheme()) || "https".equalsIgnoreCase(uri.getScheme());
+            return web && uri.getHost() != null ? uri : null;
+        } catch (URISyntaxException e) {
+            return null;
+        }
     }
 
     @Override
@@ -97,12 +140,47 @@ final class UsageHttpTransport implements UsageEmitter.Transport {
         final HttpRequest.Builder r = HttpRequest.newBuilder(target).timeout(timeout).header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
         if (tokenFile != null && Files.isReadable(tokenFile)) {
-            final String token = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
+            final String token = tokenOf(tokenFile);
             if (!token.isEmpty()) {
-                r.header("Authorization", "Bearer " + token);
+                r.header("Authorization", "Bearer " + visible(token));
             }
         }
         return r.build();
+    }
+
+    /**
+     * The trimmed content of the token file.
+     *
+     * @param file the token file
+     * @return the token, possibly empty
+     * @throws IOException the file cannot be read, or is not UTF-8 (a fixed message, never its bytes)
+     */
+    private static String tokenOf(final Path file) throws IOException {
+
+        try {
+            return Files.readString(file, StandardCharsets.UTF_8).trim();
+        } catch (CharacterCodingException e) {
+            throw new IOException(INVALID_TOKEN);
+        }
+    }
+
+    /**
+     * The token when every character is visible ASCII ({@code 0x21} to {@code 0x7e}); otherwise an exception with a fixed message (the HTTP client's
+     * own refusal of a header value would carry the token).
+     *
+     * @param token the trimmed token
+     * @return the token
+     * @throws IOException the token holds another character
+     */
+    static String visible(final String token) throws IOException {
+
+        for (int i = 0; i < token.length(); i++) {
+            final char c = token.charAt(i);
+            if (c < 0x21 || c > 0x7e) {
+                throw new IOException(INVALID_TOKEN);
+            }
+        }
+        return token;
     }
 
     /**
