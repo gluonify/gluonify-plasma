@@ -1,10 +1,12 @@
 package io.gluonify.plasma.usage;
 
 import java.io.IOException;
+import java.nio.channels.FileChannel;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.logging.Logger;
@@ -88,24 +90,50 @@ final class SpoolAdoption {
         return "b" + DASH + parts[1] + DASH + number + DASH + parts[3];
     }
 
-    /** Copies {@code batch} to a temporary name beside {@code target}, renames it to {@code target}, then removes {@code batch}; false if not moved. */
+    /**
+     * Copies {@code batch} to a temporary name beside {@code target}, writes it to the disk, renames it to {@code target}, writes the folder's entry
+     * to the disk, then removes {@code batch}: after a power loss the target is either absent (the source is still there) or whole, never an empty
+     * file named as a batch while the source is gone.
+     *
+     * @return false if not moved
+     */
     private static boolean move(final Path batch, final Path target) {
 
         final Path part = target.resolveSibling(target.getFileName() + PART);
         try {
             Files.createDirectories(target.getParent());
             Files.copy(batch, part, StandardCopyOption.REPLACE_EXISTING);
+            force(part);
             Files.move(part, target, StandardCopyOption.ATOMIC_MOVE);
         } catch (IOException e) {
             // not moved: the batch stays in the old folder, counted in the WARN of adopt
             return false;
         }
+        forceFolder(target.getParent());
         try {
             Files.delete(batch);
         } catch (IOException e) {
             // moved, but left behind too: the next start moves it again and sends the same ids, which the calorimeter counts once
         }
         return true;
+    }
+
+    /** Writes the content of {@code file} to the disk. */
+    private static void force(final Path file) throws IOException {
+
+        try (FileChannel channel = FileChannel.open(file, StandardOpenOption.WRITE)) {
+            channel.force(true);
+        }
+    }
+
+    /** Writes the entries of {@code dir} to the disk, best effort (a platform that cannot open a folder, such as Windows, skips it). */
+    private static void forceFolder(final Path dir) {
+
+        try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
+            channel.force(true);
+        } catch (IOException | RuntimeException e) {
+            // best effort: the rename is still atomic, only its durability across a power loss is not ensured here
+        }
     }
 
     /** The batch files directly in {@code dir}, sorted by name; empty if the folder is missing or cannot be listed. */
