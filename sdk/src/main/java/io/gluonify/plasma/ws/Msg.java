@@ -708,7 +708,7 @@ public sealed interface Msg {
          */
         public boolean erases() {
 
-            return !dryRun;
+            return Boolean.FALSE.equals(dryRun);
         }
     }
 
