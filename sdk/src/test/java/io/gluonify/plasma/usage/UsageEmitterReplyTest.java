@@ -355,6 +355,34 @@ class UsageEmitterReplyTest {
     }
 
     @Test
+    void aTickPassStopsAfterItsBudgetAndTheNextTickGoesOn() {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = new UsageSpool(null, 10_000, 86_400_000L, clock::get);
+        final UsageMeter m = new UsageMeter(new UsageMeter.Identity("rup", "fs", "n1", "1.0", "PRD"), 100, clock::get, spool);
+        for (int w = 0; w < 5; w++) {
+            m.add(SHOP, UNIT, Map.of("kind", "std"), 1);
+            clock.addAndGet(60_000);
+            spool.append(m.drain());
+        }
+        assertEquals(5, spool.pending().size(), "five batches");
+        final int[] posts = {0};
+        final UsageEmitter.Transport slow = body -> {
+            posts[0]++;
+            clock.addAndGet(25_000); // a slow answer
+            return 202;
+        };
+        final UsageEmitter e = new UsageEmitter(m, spool, () -> slow, clock::get, () -> 0);
+        e.tick();
+        assertEquals(3, posts[0], "sent at 0, 25 and 50 s; stopped at 75 s, past the 60 s budget");
+        assertEquals(2, spool.pending().size());
+        e.tick();
+        assertEquals(5, posts[0], "the next tick goes on");
+        assertEquals(0, spool.size());
+        assertEquals(5, e.sent());
+    }
+
+    @Test
     void aRefusalStillDropsTheBatchWhateverItsCode() {
 
         final Scripted t = new Scripted().then(422, 5_000, "invalid-batch", 1);

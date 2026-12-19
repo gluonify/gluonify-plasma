@@ -87,6 +87,12 @@ public final class UsageEmitter {
      */
     public static final Duration SEND_TIMEOUT = Duration.ofSeconds(60);
 
+    /**
+     * The time a {@link #tick()} pass may spend sending before it stops at its next batch (the next tick resumes): a calorimeter that answers
+     * slowly (late waits of 15 to 38 s per batch) never holds the service's scheduler thread longer than this plus one send.
+     */
+    static final long PASS_BUDGET_MS = SEND_TIMEOUT.toMillis();
+
     /** Batches of at most 1,000 (the calorimeter accepts 5,000). */
     public static final int MAX_BATCH = 1000;
     static final long MIN_BACKOFF = 5_000;
@@ -234,17 +240,20 @@ public final class UsageEmitter {
     }
 
     /**
-     * Moves the closed windows into the spool, then tries to send. A send in progress is cut by {@link #closeWithin(Duration)} once its budget has
-     * passed; after that cut, a tick still spools but posts nothing.
+     * Moves the closed windows into the spool, then tries to send. A pass stops before its next batch once it has spent {@link #PASS_BUDGET_MS}
+     * (60 s) by the emitter's clock: the service's scheduler is held at most that plus one send, and the next tick goes on from the oldest batch
+     * left. A send in progress is cut by {@link #closeWithin(Duration)} once its budget has passed; after that cut, a tick still spools but posts
+     * nothing.
      */
     public synchronized void tick() {
 
         try {
-            final List<UsageRecord> closed = meter.drain(clock.getAsLong());
+            final long started = clock.getAsLong();
+            final List<UsageRecord> closed = meter.drain(started);
             for (int i = 0; i < closed.size(); i += MAX_BATCH) {
                 spool.append(closed.subList(i, Math.min(closed.size(), i + MAX_BATCH)));
             }
-            send(this::stopped);
+            send(() -> stopped() || after(started) - started >= PASS_BUDGET_MS);
         } catch (RuntimeException e) {
             // never an exception towards the service
         }
