@@ -7,6 +7,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import io.gluonify.plasma.ws.Msg;
@@ -239,6 +240,16 @@ class AppIdentityContractTest {
         final Msg.Purge nulled = json.readValue("{\"app\":\"shop\",\"identity\":\"" + OLD_SHOP_UUID + "\",\"dryRun\":null}", Msg.Purge.class);
         assertFalse(nulled.erases());
         assertFalse(json.writeValueAsString(nulled).contains("erases"), "the helper is not on the wire");
+    }
+
+    @Test
+    void anExplicitFalseIsWrittenWhateverTheDefaultInclusion() {
+
+        final JsonMapper nonDefault = JsonMapper.builder()
+                .changeDefaultPropertyInclusion(incl -> JsonInclude.Value.construct(JsonInclude.Include.NON_DEFAULT, JsonInclude.Include.NON_DEFAULT)).build();
+        final String text = nonDefault.writeValueAsString(desired(List.of(Msg.Purge.of(SHOP, OLD_SHOP_UUID, true))));
+        assertTrue(text.contains("\"dryRun\":false"), text);
+        assertTrue(nonDefault.readValue(text, Msg.Desired.class).purge().get(0).erases());
     }
 
     @Test

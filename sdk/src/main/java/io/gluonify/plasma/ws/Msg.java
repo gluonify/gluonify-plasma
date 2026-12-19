@@ -646,14 +646,15 @@ public sealed interface Msg {
      * identity still present in its desired state or running. It answers in {@link State#purged()} once nothing marked with the identity remains.
      *
      * <p>{@code dryRun}: only an explicit {@code false} erases; {@code true}, absent or {@code null} reads as a dry run (the agent lists what it would erase and
-     * erases nothing), so a reader that loses the field never erases.
+     * erases nothing), so a reader that loses the field never erases. It is always written, whatever a mapper's default inclusion: a global {@code NON_DEFAULT}
+     * dropping {@code false} would turn every real purge into a dry run.
      *
      * @param app name of the deleted application
      * @param identity state identity of the deleted application (its uuid); see {@link #valid()}
      * @param dryRun false: erase; true or null: list only
      * @author David CABILLIC
      */
-    record Purge(String app, String identity, Boolean dryRun) {
+    record Purge(String app, String identity, @JsonInclude(JsonInclude.Include.ALWAYS) Boolean dryRun) {
 
         /** An application name: a DNS label, as {@link io.gluonify.plasma.AppSpec} accepts it (the agent builds paths from it). */
         private static final java.util.regex.Pattern APP_NAME = java.util.regex.Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
