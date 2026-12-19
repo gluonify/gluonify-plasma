@@ -204,11 +204,11 @@ public final class UsageMeter {
 
     /**
      * The class's source of random bits, created at its first use (at run time: a {@code SecureRandom} built while the native image is built would
-     * be frozen into it) and shared by every meter ({@code SecureRandom} is thread-safe).
+     * be frozen into it) and shared by every meter and by the emitters' jitter ({@code SecureRandom} is thread-safe).
      *
      * @return the shared source
      */
-    private static SecureRandom random() {
+    static SecureRandom random() {
         final SecureRandom known = SOURCE.get();
         if (known != null) return known;
         SOURCE.compareAndSet(null, new SecureRandom());

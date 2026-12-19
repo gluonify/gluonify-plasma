@@ -1,13 +1,7 @@
 package io.gluonify.plasma.usage;
 
-import io.gluonify.plasma.services.GluonifyTls;
 import java.io.IOException;
 import java.net.URI;
-import java.net.http.HttpClient;
-import java.net.http.HttpRequest;
-import java.net.http.HttpResponse;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -15,15 +9,17 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BooleanSupplier;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 
 /**
  * Usage emitter of a service ({@code metering.md} § 4.2): {@link UsageMeter} to {@link UsageSpool} to the calorimeter's {@code POST /v1/usage/records}.
  * The service calls {@link #tick()} every few seconds from ITS scheduler (no scheduler thread is created here): closed windows go into the spool,
- * then pending batches are sent from the oldest to the newest, with an increasing delay after a failure (5 s, doubled up to 5 min). Never throws, never blocks
- * beyond the timeout of a request; without a {@link Transport}, the spool keeps everything within its bounds. The only thread it starts is the last send of
- * {@link #closeWithin(Duration)}.
+ * then pending batches are sent from the oldest to the newest, with an increasing delay after a failure (5 s, doubled up to 5 min, each wait with up
+ * to 20 % added at random; the calorimeter's {@code Retry-After} and its late-booking codes are honoured, see {@link Transport#send(String)}). Never
+ * throws, never blocks beyond the timeout of a request; without a {@link Transport}, the spool keeps everything within its bounds. The only thread
+ * it starts is the last send of {@link #closeWithin(Duration)}.
  *
  * @author David CABILLIC
  */
@@ -34,7 +30,56 @@ public final class UsageEmitter {
      * @author David CABILLIC
      */
     public interface Transport {
+
+        /**
+         * Posts a batch.
+         *
+         * @param body the {@code {"records":[…]}} body
+         * @return the HTTP status
+         * @throws IOException          the calorimeter is unreachable or the request timed out
+         * @throws InterruptedException the thread was interrupted
+         */
         int post(String body) throws IOException, InterruptedException;
+
+        /**
+         * Posts a batch and returns the calorimeter's whole answer: its status, its {@code Retry-After} and the {@code code} of its error body. The
+         * emitter calls this method; the default wraps {@link #post(String)} (no {@code Retry-After}, no code), so a transport written before it
+         * keeps working unchanged.
+         *
+         * @param body the {@code {"records":[…]}} body
+         * @return the answer (null is taken as unreachable)
+         * @throws IOException          the calorimeter is unreachable or the request timed out
+         * @throws InterruptedException the thread was interrupted
+         */
+        default Reply send(final String body) throws IOException, InterruptedException {
+
+            return Reply.of(post(body));
+        }
+    }
+
+    /**
+     * The calorimeter's answer to a batch ({@link Transport#send(String)}).
+     *
+     * @param status       the HTTP status
+     * @param retryAfterMs the {@code Retry-After} in milliseconds when the answer gave a number of seconds, {@link #NO_RETRY_AFTER} otherwise
+     * @param code         the {@code code} field of the answer's JSON error body ({@code {"code":…,"error":…}}), or null
+     * @author David CABILLIC
+     */
+    public record Reply(int status, long retryAfterMs, String code) {
+
+        /** {@link #retryAfterMs()} of an answer without a usable {@code Retry-After} (absent, an HTTP-date, or not a number). */
+        public static final long NO_RETRY_AFTER = -1;
+
+        /**
+         * An answer that carries only a status.
+         *
+         * @param status the HTTP status
+         * @return the answer, without {@code Retry-After} nor code
+         */
+        public static Reply of(final int status) {
+
+            return new Reply(status, NO_RETRY_AFTER, null);
+        }
     }
 
     /**
@@ -46,9 +91,17 @@ public final class UsageEmitter {
     /** Batches of at most 1,000 (the calorimeter accepts 5,000). */
     public static final int MAX_BATCH = 1000;
     static final long MIN_BACKOFF = 5_000;
-    /** Answer of {@link #post} when the thread was interrupted (no HTTP status has this value). */
-    private static final int INTERRUPTED = Integer.MIN_VALUE;
     static final long MAX_BACKOFF = 300_000;
+    /** The calorimeter's 503 code when another replica books the same late ids: tried again after its {@code Retry-After}, without doubling. */
+    static final String LATE_BOOKING_CONFLICT = "late-booking-conflict";
+    /** The calorimeter's 503 code when part of a late batch was booked: progress was made, the backoff starts again from its floor. */
+    static final String LATE_BATCH_PARTIAL = "late-batch-partial";
+    /** The largest random share added to a wait (20 %): emitters that failed together do not try again together. */
+    static final double JITTER = 0.2;
+    /** The most of an error body read for its code, in bytes. */
+    static final int MAX_ERROR_BODY = 4096;
+    /** The answer of an unreachable calorimeter. */
+    private static final Reply UNREACHABLE = Reply.of(-1);
     /** The longest budget {@link #closeWithin(Duration)} can wait in milliseconds; a longer one waits that long. */
     private static final Duration LONGEST = Duration.ofMillis(Long.MAX_VALUE);
 
@@ -56,16 +109,48 @@ public final class UsageEmitter {
     private final UsageSpool spool;
     private final Supplier<Transport> transport;
     private final LongSupplier clock;
+    /** The random share of each wait, in {@code [0, 1)}. */
+    private final DoubleSupplier jitter;
     private long nextTry;
     private long backoff;
     private volatile int lastStatus;
     private final AtomicLong sent = new AtomicLong();
 
+    /**
+     * An emitter.
+     *
+     * @param meter     the meter
+     * @param spool     the spool
+     * @param transport the transport supplier, read on each send (null, or a null transport: nothing is sent, the spool keeps everything)
+     * @param clock     the clock, in milliseconds
+     */
     public UsageEmitter(final UsageMeter meter, final UsageSpool spool, final Supplier<Transport> transport, final LongSupplier clock) {
+
+        this(meter, spool, transport, clock, UsageEmitter::draw);
+    }
+
+    /**
+     * An emitter whose waits take their random share from {@code jitter} (tests).
+     *
+     * @param meter     the meter
+     * @param spool     the spool
+     * @param transport the transport supplier (null or a null transport: nothing is sent)
+     * @param clock     the clock, in milliseconds
+     * @param jitter    the random share of each wait, in {@code [0, 1)} (any other value counts as 0)
+     */
+    UsageEmitter(final UsageMeter meter, final UsageSpool spool, final Supplier<Transport> transport, final LongSupplier clock, final DoubleSupplier jitter) {
+
         this.meter = meter;
         this.spool = spool;
         this.transport = transport;
         this.clock = clock;
+        this.jitter = jitter;
+    }
+
+    /** A random share in {@code [0, 1)} from the usage package's shared source (never a new generator per call). */
+    private static double draw() {
+
+        return UsageMeter.random().nextDouble();
     }
 
     public UsageMeter meter() { return meter; }
@@ -264,37 +349,55 @@ public final class UsageEmitter {
      * @param stop true when the pass must end before its next batch
      */
     private void send(final BooleanSupplier stop) {
-        long now = clock.getAsLong();
+
+        final long now = clock.getAsLong();
         spool.trim(now);
-        if (now < nextTry) return;
-        Transport t = transport == null ? null : transport.get();
-        if (t == null) return;
-        for (UsageSpool.Batch b : spool.pending()) {
-            if (stop.getAsBoolean()) return;
-            final int status = post(t, b);
-            if (status == INTERRUPTED) return;
-            lastStatus = status;
-            if (!settle(b, status)) {
-                nextTry = now + backoff;
+        if (now < nextTry) {
+            return;
+        }
+        final Transport t = transport == null ? null : transport.get();
+        if (t == null) {
+            return;
+        }
+        for (final UsageSpool.Batch b : spool.pending()) {
+            if (stop.getAsBoolean()) {
+                return;
+            }
+            final Reply reply = post(t, b);
+            if (reply == null) {
+                return;
+            }
+            lastStatus = reply.status();
+            if (!settle(b, reply.status())) {
+                nextTry = now + jittered(retryWait(reply));
                 return;
             }
         }
     }
 
-    /** Status of the post, {@code -1} if it failed, {@link #INTERRUPTED} if the thread was interrupted (the flag is restored). */
-    private static int post(final Transport t, final UsageSpool.Batch b) {
+    /**
+     * Posts a batch.
+     *
+     * @param t the transport
+     * @param b the batch
+     * @return the answer ({@link #UNREACHABLE} on a failure), or null if the thread was interrupted (the flag is restored)
+     */
+    private static Reply post(final Transport t, final UsageSpool.Batch b) {
+
         try {
-            return t.post(body(b.lines()));
+            final Reply reply = t.send(body(b.lines()));
+            return reply == null ? UNREACHABLE : reply;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            return INTERRUPTED;
+            return null;
         } catch (IOException | RuntimeException e) {
-            return -1;
+            return UNREACHABLE;
         }
     }
 
     /** Applies the answer to the batch: {@code true} if the batch is done with (sent or dropped), {@code false} if the sending must wait. */
     private boolean settle(final UsageSpool.Batch b, final int status) {
+
         if (status >= 200 && status < 300) {
             spool.remove(b);
             sent.addAndGet(b.lines().size());
@@ -305,8 +408,52 @@ public final class UsageEmitter {
             spool.drop(b);
             return true;
         }
-        backoff = backoff == 0 ? MIN_BACKOFF : Math.min(MAX_BACKOFF, backoff * 2); // 401, 403, 5xx, unreachable: retry later
-        return false;
+        return false; // 401, 403, 429, 5xx, unreachable: tried again later
+    }
+
+    /**
+     * The wait before the next try after an answer that means "later" ({@link #settle} false), before its random share; updates the doubling backoff.
+     * A {@code Retry-After} is honoured within {@code [MIN_BACKOFF, MAX_BACKOFF]}. A 503 {@link #LATE_BOOKING_CONFLICT} (another replica books the
+     * same late ids) waits the {@code Retry-After} (or {@code MIN_BACKOFF}) and leaves the backoff as it is; a 503 {@link #LATE_BATCH_PARTIAL}
+     * (part of the batch was booked) does the same and resets the backoff; any other answer doubles it, from {@code MIN_BACKOFF} to
+     * {@code MAX_BACKOFF}, and waits at least the {@code Retry-After}.
+     *
+     * @param reply the answer
+     * @return the wait in milliseconds, in {@code [MIN_BACKOFF, MAX_BACKOFF]}
+     */
+    private long retryWait(final Reply reply) {
+
+        final long asked = asked(reply);
+        if (reply.status() == 503 && LATE_BOOKING_CONFLICT.equals(reply.code())) {
+            return asked;
+        }
+        if (reply.status() == 503 && LATE_BATCH_PARTIAL.equals(reply.code())) {
+            backoff = 0;
+            return asked;
+        }
+        backoff = Math.max(asked, backoff == 0 ? MIN_BACKOFF : Math.min(MAX_BACKOFF, backoff * 2));
+        return backoff;
+    }
+
+    /** The answer's {@code Retry-After} within {@code [MIN_BACKOFF, MAX_BACKOFF]}, or {@code MIN_BACKOFF} without one. */
+    private static long asked(final Reply reply) {
+
+        final long retryAfter = reply.retryAfterMs();
+        return retryAfter < 0 ? MIN_BACKOFF : Math.max(MIN_BACKOFF, Math.min(MAX_BACKOFF, retryAfter));
+    }
+
+    /**
+     * A wait with its random share: up to {@link #JITTER} of it added, never above {@code MAX_BACKOFF} (the floor and the {@code Retry-After} are
+     * kept: the share is never taken off).
+     *
+     * @param wait the wait, in {@code [MIN_BACKOFF, MAX_BACKOFF]}
+     * @return the wait to apply
+     */
+    private long jittered(final long wait) {
+
+        final double drawn = jitter.getAsDouble();
+        final double share = drawn >= 0 && drawn < 1 ? drawn : 0;
+        return Math.min(MAX_BACKOFF, wait + (long) (wait * JITTER * share));
     }
 
     /** {@code s} without its trailing slashes (a loop, not a regular expression anchored at the end). */
@@ -340,24 +487,18 @@ public final class UsageEmitter {
     /**
      * HTTP transport to {@code <url>/v1/usage/records} with the token re-read on each send from {@code tokenFile} (a service token is renewed by
      * the platform without a restart). HTTP client created on the first send (native image: never in a static field). The token is never logged.
+     * {@link Transport#send(String)} reads a 2xx answer's status only; of any other answer it reads the {@code Retry-After} (a number of seconds:
+     * an HTTP-date or anything else is ignored) and at most {@link #MAX_ERROR_BODY} bytes of the body for its JSON {@code code} field, never
+     * logged. The whole exchange, body included, is bounded by {@code timeout}; an interrupted send cancels its request.
+     *
+     * @param url       the calorimeter's address
+     * @param tokenFile the file of the calorimeter service token (null: no token)
+     * @param timeout   the timeout of a send ({@link #SEND_TIMEOUT} recommended)
+     * @return the transport
      */
     public static Transport http(final String url, final Path tokenFile, final Duration timeout) {
-        String target = stripTrailingSlashes(url) + "/v1/usage/records";
-        return new Transport() {
-            private HttpClient client;
 
-            @Override
-            public synchronized int post(final String body) throws IOException, InterruptedException {
-                if (client == null) client = GluonifyTls.builder(timeout, HttpClient.Redirect.NEVER).build();
-                HttpRequest.Builder r = HttpRequest.newBuilder(URI.create(target)).timeout(timeout).header("Content-Type", "application/json")
-                        .POST(HttpRequest.BodyPublishers.ofString(body, StandardCharsets.UTF_8));
-                if (tokenFile != null && Files.isReadable(tokenFile)) {
-                    String tok = Files.readString(tokenFile, StandardCharsets.UTF_8).trim();
-                    if (!tok.isEmpty()) r.header("Authorization", "Bearer " + tok);
-                }
-                return client.send(r.build(), HttpResponse.BodyHandlers.discarding()).statusCode();
-            }
-        };
+        return new UsageHttpTransport(URI.create(stripTrailingSlashes(url) + "/v1/usage/records"), tokenFile, timeout);
     }
 
     /**
