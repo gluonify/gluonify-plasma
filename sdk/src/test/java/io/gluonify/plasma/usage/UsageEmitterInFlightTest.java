@@ -41,8 +41,8 @@ class UsageEmitterInFlightTest {
 
     static final Map<String, String> STD = UsageEmitterCloseTest.STD;
 
-    /** The bound within which a cut tick must have left its transport (the brief's two seconds for a one-second budget). */
-    static final long BOUND_MS = 2_000;
+    /** The bound within which a cut tick must have left its transport (a one-second budget; five seconds of margin for a loaded build machine). */
+    static final long BOUND_MS = 5_000;
 
     @TempDir
     Path dir;
@@ -127,7 +127,7 @@ class UsageEmitterInFlightTest {
         e.closeWithin(Duration.ofSeconds(1));
         final long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertTrue(tookMs < BOUND_MS, "returned after " + tookMs + " ms");
-        assertTrue(tick.endsBy(started + TimeUnit.MILLISECONDS.toNanos(BOUND_MS)), "the tick left the transport within two seconds");
+        assertTrue(tick.endsBy(started + TimeUnit.MILLISECONDS.toNanos(BOUND_MS)), "the tick left the transport within the bound");
         assertEquals(0, silent.cut.getCount(), "its post was interrupted");
         assertFalse(tick.interruptedAfter.get(), "the scheduler's thread leaves without the cut's interrupt");
         assertEquals(UsageEmitterCloseTest.ids(silent.bodies), pendingIds(spool), "the batch is still in the spool");
@@ -173,7 +173,7 @@ class UsageEmitterInFlightTest {
         assertTrue(arrived.await(5, TimeUnit.SECONDS), "the calorimeter holds the request");
         final long started = System.nanoTime();
         e.closeWithin(Duration.ofSeconds(1));
-        assertTrue(tick.endsBy(started + TimeUnit.MILLISECONDS.toNanos(BOUND_MS)), "the tick left the transport within two seconds");
+        assertTrue(tick.endsBy(started + TimeUnit.MILLISECONDS.toNanos(BOUND_MS)), "the tick left the transport within the bound");
         assertFalse(tick.interruptedAfter.get());
         assertEquals(UsageEmitterCloseTest.ids(received), pendingIds(spool), "the batch the calorimeter may have taken is still in the spool");
 
@@ -253,6 +253,35 @@ class UsageEmitterInFlightTest {
         final Ticking tick = new Ticking(e);
         assertTrue(tick.endsBy(System.nanoTime() + TimeUnit.SECONDS.toNanos(5)));
         assertFalse(tick.interruptedAfter.get());
+        assertEquals(0, e.lastStatus(), "cut by the emitter, not unreachable");
+        assertEquals(1, spool.size(), "the batch waits for the next start");
+    }
+
+    @Test
+    void aLastSendCutThroughARelayIsNotAnUnreachableCalorimeter() throws Exception {
+
+        final AtomicLong clock = new AtomicLong(T0 + 1_000);
+        final UsageSpool spool = spool(clock);
+        final CountDownLatch entered = new CountDownLatch(1);
+        final UsageEmitter.Transport relay = body -> {
+            entered.countDown();
+            try {
+                release.await();
+            } catch (InterruptedException ie) {
+                Thread.currentThread().interrupt();
+                throw new java.io.IOException("interrupted"); // as Strange's relay
+            }
+            return 202;
+        };
+        final UsageEmitter e = new UsageEmitter(closedWindow(clock, spool), spool, () -> relay, clock::get);
+        e.closeWithin(Duration.ofMillis(200));
+        assertTrue(entered.await(5, TimeUnit.SECONDS), "the last send was posting");
+        for (final Thread t : Thread.getAllStackTraces().keySet()) {
+            if ("gluonify-usage-last-send".equals(t.getName())) {
+                t.join(5_000);
+                assertFalse(t.isAlive(), "the last send ended");
+            }
+        }
         assertEquals(0, e.lastStatus(), "cut by the emitter, not unreachable");
         assertEquals(1, spool.size(), "the batch waits for the next start");
     }

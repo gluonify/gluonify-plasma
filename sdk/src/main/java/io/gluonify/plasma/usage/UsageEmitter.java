@@ -446,7 +446,7 @@ public final class UsageEmitter {
         try {
             reply = attempt(t, b);
         } finally {
-            cutDuring = leave();
+            cutDuring = leave() || shut.get(); // the last send's own cut: interrupted before the guard, so not marked
         }
         return cutDuring && (reply == null || reply.status() < 0) ? null : reply;
     }
