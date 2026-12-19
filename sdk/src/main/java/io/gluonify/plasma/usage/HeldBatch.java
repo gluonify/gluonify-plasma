@@ -28,7 +28,7 @@ final class HeldBatch {
     /** What the WARN says of an answer without a code or {@code Retry-After}. */
     private static final String NONE = "none";
 
-    private static final Logger LOG = Logger.getLogger(UsageEmitter.class.getName());
+    private static final Logger LOG = Logger.getLogger(HeldBatch.class.getName());
 
     /** The file of the batch held, or null for a batch in memory. */
     private Path file;

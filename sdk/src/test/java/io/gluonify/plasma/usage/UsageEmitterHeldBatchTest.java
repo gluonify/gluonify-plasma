@@ -58,7 +58,7 @@ class UsageEmitterHeldBatchTest {
     };
 
     /** Held here so that the logger, and the handler on it, is not collected during a test. */
-    private final Logger log = Logger.getLogger(UsageEmitter.class.getName());
+    private final Logger log = Logger.getLogger(HeldBatch.class.getName());
 
     @BeforeEach
     void attach() {
