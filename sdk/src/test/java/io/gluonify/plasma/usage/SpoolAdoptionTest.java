@@ -162,6 +162,20 @@ class SpoolAdoptionTest {
     }
 
     @Test
+    void copiesLeftByACutAdoptionAreRemovedAtTheNextOne() throws IOException {
+
+        final Path own = tmp.resolve("own");
+        final Path node = tmp.resolve("node");
+        write(own.resolve(NAME_1), LINE_1);
+        write(node.resolve(NAME_1), LINE_2);
+        write(node.resolve("b-" + AT + "-7-1.jsonl" + SpoolAdoption.PART), "half"); // a renumbered copy cut by a stop
+        write(node.resolve("seq.adopting"), "not a batch copy");
+        assertEquals(1, UsageSpool.adopt(own, node));
+        assertEquals(List.of(NAME_1, "b-" + AT + "-1-1.jsonl", "seq.adopting"), names(node), "the orphan copy removed, nothing else");
+        assertEquals(List.of(LINE_2, LINE_1), pending(node));
+    }
+
+    @Test
     void theSpoolOpenedAfterTheAdoptionNumbersItsBatchesAfterTheAdoptedOnes() throws IOException {
 
         final Path own = tmp.resolve("own");

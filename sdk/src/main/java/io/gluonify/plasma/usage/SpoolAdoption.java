@@ -28,6 +28,9 @@ final class SpoolAdoption {
     /** A batch file of the spool, {@code b-<ms>-<n>-<count>.jsonl} (as {@link UsageSpool} names it). */
     private static final Pattern BATCH = Pattern.compile("b-(\\d{1,18})-(\\d{1,18})-(\\d{1,18})\\.jsonl");
 
+    /** The batch files of a folder, as a glob (each name is then checked against {@link #BATCH}). */
+    private static final String GLOB = "b-*.jsonl";
+
     /** Separator of the parts of a batch name. */
     private static final String DASH = "-";
 
@@ -54,6 +57,7 @@ final class SpoolAdoption {
         if (from.toAbsolutePath().normalize().equals(to.toAbsolutePath().normalize())) {
             return 0;
         }
+        removeOrphans(to);
         final List<Path> batches = batches(from);
         if (batches.isEmpty()) {
             return 0;
@@ -67,6 +71,26 @@ final class SpoolAdoption {
         }
         report(from, to, moved, batches.size());
         return moved;
+    }
+
+    /**
+     * Removes the temporary copies ({@code b-*.jsonl.adopting}) an adoption cut by a stop or a crash left in {@code to}: never read by the spool, and
+     * never renamed when the next attempt takes a fresh number; their source is still in the former folder.
+     *
+     * @param to the folder the spool uses now
+     */
+    private static void removeOrphans(final Path to) {
+
+        if (!Files.isDirectory(to)) {
+            return;
+        }
+        try (DirectoryStream<Path> s = Files.newDirectoryStream(to, GLOB + PART)) {
+            for (final Path p : s) {
+                deleteQuietly(p);
+            }
+        } catch (IOException e) {
+            // an unreadable folder: the orphans stay, harmless (the spool never reads them)
+        }
     }
 
     /** One INFO with the batches moved, one WARN with those left behind. */
@@ -180,7 +204,7 @@ final class SpoolAdoption {
         try (FileChannel channel = FileChannel.open(dir, StandardOpenOption.READ)) {
             channel.force(true);
         } catch (IOException | RuntimeException e) {
-            // best effort: the rename is still atomic, only its durability across a power loss is not ensured here
+            // best effort: the naming is still done in one step, only its durability across a power loss is not ensured here
         }
     }
 
@@ -191,7 +215,7 @@ final class SpoolAdoption {
         if (!Files.isDirectory(dir)) {
             return out;
         }
-        try (DirectoryStream<Path> s = Files.newDirectoryStream(dir, "b-*.jsonl")) {
+        try (DirectoryStream<Path> s = Files.newDirectoryStream(dir, GLOB)) {
             for (final Path p : s) {
                 if (BATCH.matcher(p.getFileName().toString()).matches() && Files.isRegularFile(p)) {
                     out.add(p);
