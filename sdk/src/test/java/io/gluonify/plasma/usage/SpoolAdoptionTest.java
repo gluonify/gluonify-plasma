@@ -209,6 +209,22 @@ class SpoolAdoptionTest {
     }
 
     @Test
+    void aLinkToTheSameFolderMovesNothing() throws IOException {
+
+        final Path own = tmp.resolve("own");
+        write(own.resolve(NAME_1), LINE_1);
+        final Path alias = tmp.resolve("alias");
+        try {
+            Files.createSymbolicLink(alias, own);
+        } catch (UnsupportedOperationException | IOException e) {
+            assumeTrue(false, "symbolic links");
+        }
+        assertEquals(0, UsageSpool.adopt(own, alias), "one folder under two names");
+        assertEquals(List.of(NAME_1), names(own), "no batch renumbered in place");
+        assertTrue(infos.isEmpty());
+    }
+
+    @Test
     void aBatchThatCannotBeMovedStaysWithOneWarn() throws IOException {
 
         final Path own = tmp.resolve("own");

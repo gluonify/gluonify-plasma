@@ -54,7 +54,7 @@ final class SpoolAdoption {
      */
     static int adopt(final Path from, final Path to) {
 
-        if (from.toAbsolutePath().normalize().equals(to.toAbsolutePath().normalize())) {
+        if (sameFolder(from, to)) {
             return 0;
         }
         removeOrphans(to);
@@ -71,6 +71,26 @@ final class SpoolAdoption {
         }
         report(from, to, moved, batches.size());
         return moved;
+    }
+
+    /**
+     * Whether both paths name one folder: the same path once absolute and normalised, or, when both exist, the same file (a symbolic link to the
+     * other, a bind mount), which would otherwise renumber every batch in place.
+     *
+     * @param from the former folder
+     * @param to   the folder in use
+     * @return true for one folder
+     */
+    private static boolean sameFolder(final Path from, final Path to) {
+
+        if (from.toAbsolutePath().normalize().equals(to.toAbsolutePath().normalize())) {
+            return true;
+        }
+        try {
+            return Files.exists(from) && Files.exists(to) && Files.isSameFile(from, to);
+        } catch (IOException e) {
+            return false; // not comparable: listed as two folders, as before
+        }
     }
 
     /**
