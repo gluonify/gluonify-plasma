@@ -8,7 +8,6 @@ import com.sun.net.httpserver.HttpServer;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
-import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -55,7 +54,7 @@ class UsageEmitterSendTimeoutTest {
     @Test
     void theSendTimeoutIsSixtySeconds() {
 
-        assertEquals(Duration.ofSeconds(60), UsageEmitter.SEND_TIMEOUT);
+        assertEquals(60, UsageEmitter.SEND_TIMEOUT.toSeconds());
     }
 
     @Test

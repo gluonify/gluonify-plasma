@@ -23,7 +23,7 @@ class UsageSpoolDirTest {
     @Test
     void theVariableIsTheContractName() {
 
-        assertEquals("GLUONIFY_USAGE_SPOOL_DIR", UsageSpool.DIR_VARIABLE);
+        assertEquals(DURABLE, UsageSpool.defaultDir(Map.of("GLUONIFY_USAGE_SPOOL_DIR", DURABLE.toString())::get, FALLBACK));
     }
 
     @Test
