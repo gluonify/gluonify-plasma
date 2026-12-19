@@ -31,6 +31,8 @@ import tools.jackson.databind.json.JsonMapper;
 class FermionContractTest {
 
     private static final String RUN = "AGENT_RUN_L0_EDGE";
+    private static final String TASK_ID = "5f0c9a52-3d7e-4b1e-9a43-2b8c1d0e7f61";
+    private static final String EXECUTION_ID = "0b6f2c1e-8d44-4c7a-b1f9-6a2e5d3c9b80";
 
     private final JsonMapper json = JsonMapper.builder().build();
 
@@ -43,7 +45,7 @@ class FermionContractTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"auth", "hello", "hello-plain", "start", "command", "result", "result-interrupted", "progress", "progress-heartbeat",
-            "done", "cancel", "error"})
+            "done", "cancel", "error", "command-task-id", "done-execution-id", "error-execution-id"})
     void everyFixtureIsWrittenBackByteForByte(final String name) throws IOException {
 
         final String text = fixture(name);
@@ -60,6 +62,53 @@ class FermionContractTest {
         assertEquals("8080", done.payload().get("answer"));
         assertTrue(new FermionMsg.Done("c", null, "w", null).payload().isEmpty());
         assertFalse(json.writeValueAsString(new FermionMsg.Done("c", null, "w", null)).contains("globalTransactionId"));
+    }
+
+    @Test
+    void commandCarriesTheTaskEntryWhenFermionSendsIt() throws IOException {
+
+        final FermionMsg.Command command = assertInstanceOf(FermionMsg.Command.class, json.readValue(fixture("command-task-id"), FermionMsg.class));
+        assertEquals(TASK_ID, command.taskId());
+        assertEquals("Task_Run", command.stepId());
+        assertEquals(command, json.readValue(json.writeValueAsString(command), FermionMsg.class), "round trip");
+    }
+
+    @Test
+    void commandWithoutTaskEntryReadsAsNullAndWritesItsFormerJson() throws IOException {
+
+        final FermionMsg.Command old = assertInstanceOf(FermionMsg.Command.class, json.readValue(fixture("command"), FermionMsg.class));
+        assertNull(old.taskId(), "a fermion before taskId sends none");
+        assertEquals(old, new FermionMsg.Command("c-1", "run-7", RUN, old.payload(), "Task_Run"), "the five-argument constructor");
+        assertNull(new FermionMsg.Command("c", null, RUN, null).taskId(), "the four-argument constructor");
+        assertTrue(new FermionMsg.Command("c", null, RUN, null).payload().isEmpty());
+        assertEquals("{\"t\":\"command\",\"correlationId\":\"c\",\"action\":\"" + RUN + "\",\"payload\":{},\"stepId\":\"s\"}",
+                json.writeValueAsString(new FermionMsg.Command("c", null, RUN, Map.of(), "s", null)), "a null taskId is left out");
+    }
+
+    @Test
+    void theEndOfAWorkflowCarriesItsRunWhenFermionSendsIt() throws IOException {
+
+        final FermionMsg.Done done = assertInstanceOf(FermionMsg.Done.class, json.readValue(fixture("done-execution-id"), FermionMsg.class));
+        assertEquals(EXECUTION_ID, done.executionId());
+        assertEquals("8080", done.payload().get("answer"));
+        final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(fixture("error-execution-id"), FermionMsg.class));
+        assertEquals(EXECUTION_ID, error.executionId());
+        assertEquals("workflow inactive", error.message());
+    }
+
+    @Test
+    void theEndOfAWorkflowWithoutRunReadsAsNullAndWritesItsFormerJson() throws IOException {
+
+        final FermionMsg.Done done = assertInstanceOf(FermionMsg.Done.class, json.readValue(fixture("done"), FermionMsg.class));
+        assertNull(done.executionId(), "a fermion before executionId sends none");
+        assertEquals(done, new FermionMsg.Done("q-1", "run-7", "ask-question", done.payload()), "the four-argument constructor");
+        final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(fixture("error"), FermionMsg.class));
+        assertNull(error.executionId());
+        assertEquals(error, new FermionMsg.Error("q-1", "workflow inactive"), "the two-argument constructor");
+        assertEquals("{\"t\":\"done\",\"correlationId\":\"c\",\"workflow\":\"w\",\"payload\":{}}",
+                json.writeValueAsString(new FermionMsg.Done("c", null, "w", null, null)), "a null executionId is left out");
+        assertEquals("{\"t\":\"error\",\"message\":\"bad token\"}", json.writeValueAsString(new FermionMsg.Error(null, "bad token", null)),
+                "a connection refusal names no run");
     }
 
     @Test
@@ -142,13 +191,16 @@ class FermionContractTest {
         assertEquals("gate", assertInstanceOf(EarlierMsg.Progress.class, progress).message());
         final EarlierMsg hello = json.readValue(fixture("hello"), EarlierMsg.class);
         assertEquals("superposition", assertInstanceOf(EarlierMsg.Hello.class, hello).appId());
+        final EarlierMsg command = json.readValue(fixture("command-task-id"), EarlierMsg.class);
+        assertEquals("Task_Run", assertInstanceOf(EarlierMsg.Command.class, command).stepId(), "a node before taskId ignores it");
         final String done = fixture("done");
         assertThrows(JacksonException.class, () -> json.readValue(done, EarlierMsg.class), "an earlier node logs a read error and goes on");
     }
 
     /** The protocol as a node built before E1 to E4 reads it. */
     @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "t")
-    @JsonSubTypes({@JsonSubTypes.Type(value = EarlierMsg.Hello.class, name = "hello"), @JsonSubTypes.Type(value = EarlierMsg.Progress.class, name = "progress")})
+    @JsonSubTypes({@JsonSubTypes.Type(value = EarlierMsg.Hello.class, name = "hello"), @JsonSubTypes.Type(value = EarlierMsg.Progress.class, name = "progress"),
+            @JsonSubTypes.Type(value = EarlierMsg.Command.class, name = "command")})
     sealed interface EarlierMsg {
 
         /**
@@ -169,6 +221,16 @@ class FermionContractTest {
          */
         @JsonIgnoreProperties(ignoreUnknown = true)
         record Progress(String correlationId, String message) implements EarlierMsg {
+        }
+
+        /**
+         * The order to run a task as a node built before {@code taskId} reads it.
+         *
+         * @param correlationId instance
+         * @param stepId        step
+         */
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Command(String correlationId, String stepId) implements EarlierMsg {
         }
     }
 

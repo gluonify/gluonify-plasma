@@ -64,6 +64,15 @@ class TaskContextTest {
     }
 
     @Test
+    void theTaskEntryIsKeptAcrossAStepCopyAndAbsentFromTheFormerConstructors() {
+        final TaskContext c = new TaskContext("g", "c", "ACT", Map.of(), mapper, "Task_A", null, "task-1");
+        assertEquals("task-1", c.taskId());
+        assertEquals("task-1", c.withStepId("Task_B").taskId());
+        assertNull(new TaskContext("g", "c", "ACT", Map.of(), mapper, "Task_A", null).taskId());
+        assertNull(ctx(Map.of()).taskId());
+    }
+
+    @Test
     void progressWithoutSinkGoesNowhere() {
         final TaskContext c = new TaskContext("g", "c", "ACT", Map.of(), mapper).withStepId("Task_A");
         c.progress(Map.of("phase", "build"));

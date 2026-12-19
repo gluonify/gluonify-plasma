@@ -19,7 +19,8 @@ import java.util.Map;
  * {@code globalTransactionId} anchors an entire business transaction across a fan-out (a submission that becomes N documents, each with its own
  * {@code correlationId}): set at {@link Start} (by default the first {@code correlationId}) and inherited as is by all the branches.
  * <p>
- * {@link Done}, {@link Cancel}, {@link Progress#data()}, {@link Hello#capacity()}, {@link Hello#matrix()} and {@link SkillDescriptor#requires()} were added without
+ * {@link Done}, {@link Cancel}, {@link Progress#data()}, {@link Hello#capacity()}, {@link Hello#matrix()}, {@link SkillDescriptor#requires()}, {@link Command#taskId()},
+ * {@link Done#executionId()} and {@link Error#executionId()} were added without
  * changing {@link #PROTOCOL}: every record ignores unknown fields, and a node that does not know a frame type logs a read error and goes on.
  *
  * @author David CABILLIC
@@ -143,18 +144,67 @@ public sealed interface FermionMsg {
     /**
      * Order to run a task: {@code action} is the skill name, {@code stepId} the identifier of the step in the workflow (id of the
      * BPMN node; optional). The same skill may appear several times in a workflow ({@code BUP_DEPLOY} in SBX then in QUA): the node
-     * returns {@code stepId} as is in its {@link Result}, and may use it with {@code correlationId} as an idempotency key (fermion
-     * resends the task in progress to a node that reconnects).
+     * returns {@code stepId} as is in its {@link Result}. {@code taskId} (optional, opaque) names one entry of the engine into a step:
+     * fermion keeps it across every resend of that entry (result deadline, a node that reconnects, a stuck task dispatched again, the
+     * automatic retries of the same entry) and mints a new one when the engine enters a step again (advance, loop iteration, fork branch,
+     * call activity, multi-instance item) and when an operator resumes a failed execution. A node that must not repeat a side effect
+     * keys it on {@code taskId}, never on {@code correlationId} with {@code stepId}: a loop enters the same step of the same instance
+     * again under the same pair. {@code taskId} is {@code null} from a fermion that does not send it: the node then behaves as before.
+     *
+     * @param correlationId       instance of the workflow
+     * @param globalTransactionId business transaction, or {@code null}
+     * @param action              skill of the task
+     * @param payload             input variables (never {@code null})
+     * @param stepId              step of the task, or {@code null}
+     * @param taskId              entry of the engine into the step, or {@code null}
+     * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Command(String correlationId, String globalTransactionId, String action, Map<String, Object> payload, String stepId) implements FermionMsg {
+    record Command(String correlationId, String globalTransactionId, String action, Map<String, Object> payload, String stepId,
+                   String taskId) implements FermionMsg {
+
+        /**
+         * Normalises a {@code null} payload to empty.
+         *
+         * @param correlationId       instance of the workflow
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param payload             input variables
+         * @param stepId              step of the task, or {@code null}
+         * @param taskId              entry of the engine into the step, or {@code null}
+         */
         public Command {
+
             payload = payload == null ? Map.of() : payload;
         }
 
+        /**
+         * Order without a task entry (the form of the fermions before {@code taskId}).
+         *
+         * @param correlationId       instance of the workflow
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param payload             input variables
+         * @param stepId              step of the task, or {@code null}
+         */
+        public Command(final String correlationId, final String globalTransactionId, final String action, final Map<String, Object> payload,
+                       final String stepId) {
+
+            this(correlationId, globalTransactionId, action, payload, stepId, null);
+        }
+
+        /**
+         * Order without step nor task entry.
+         *
+         * @param correlationId       instance of the workflow
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param payload             input variables
+         */
         public Command(final String correlationId, final String globalTransactionId, final String action, final Map<String, Object> payload) {
-            this(correlationId, globalTransactionId, action, payload, null);
+
+            this(correlationId, globalTransactionId, action, payload, null, null);
         }
     }
 
@@ -268,17 +318,20 @@ public sealed interface FermionMsg {
 
     /**
      * Successful end of a workflow (fermion -> the node that submitted it with {@link Start}, when it is online; extension E1): the symmetric of
-     * the {@link Error} sent on an abandon. {@code payload} is the final state of the instance.
+     * the {@link Error} sent on an abandon. {@code payload} is the final state of the instance. {@code executionId} (optional, opaque) names
+     * one run of the execution: fermion mints it at the execution's start and at every resume, and sends the same value in every report of
+     * that run, so that a repeated report can be told from the end of a resumed run; {@code null} from a fermion that does not send it.
      *
      * @param correlationId       the instance, as given in {@link Start}
      * @param globalTransactionId business transaction, or {@code null}
      * @param workflow            the workflow that ended
      * @param payload             final variables of the instance (never {@code null})
+     * @param executionId         run of the execution, or {@code null}
      * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Done(String correlationId, String globalTransactionId, String workflow, Map<String, Object> payload) implements FermionMsg {
+    record Done(String correlationId, String globalTransactionId, String workflow, Map<String, Object> payload, String executionId) implements FermionMsg {
 
         /**
          * Normalises a {@code null} payload to empty.
@@ -287,10 +340,24 @@ public sealed interface FermionMsg {
          * @param globalTransactionId business transaction, or {@code null}
          * @param workflow            the workflow that ended
          * @param payload             final variables of the instance
+         * @param executionId         run of the execution, or {@code null}
          */
         public Done {
 
             payload = payload == null ? Map.of() : payload;
+        }
+
+        /**
+         * End without a run identifier (the form of the fermions before {@code executionId}).
+         *
+         * @param correlationId       the instance
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param workflow            the workflow that ended
+         * @param payload             final variables of the instance
+         */
+        public Done(final String correlationId, final String globalTransactionId, final String workflow, final Map<String, Object> payload) {
+
+            this(correlationId, globalTransactionId, workflow, payload, null);
         }
     }
 
@@ -315,8 +382,29 @@ public sealed interface FermionMsg {
         public static final String INTERRUPTED = "interrupted";
     }
 
-    /** Refusal: connection (invalid token, unknown protocol) or workflow (missing, inactive). {@code correlationId} is empty for a connection refusal. */
+    /**
+     * Refusal: connection (invalid token, unknown protocol) or workflow (missing, inactive, abandoned). {@code correlationId} is empty for a
+     * connection refusal. {@code executionId} (optional) names the run of the execution the report belongs to, as in {@link Done}; {@code null}
+     * for a connection refusal and from a fermion that does not send it.
+     *
+     * @param correlationId the instance, or {@code null} for a connection refusal
+     * @param message       why (readable)
+     * @param executionId   run of the execution, or {@code null}
+     * @author David CABILLIC
+     */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Error(String correlationId, String message) implements FermionMsg {}
+    record Error(String correlationId, String message, String executionId) implements FermionMsg {
+
+        /**
+         * Refusal without a run identifier (the form of the fermions before {@code executionId}).
+         *
+         * @param correlationId the instance, or {@code null} for a connection refusal
+         * @param message       why (readable)
+         */
+        public Error(final String correlationId, final String message) {
+
+            this(correlationId, message, null);
+        }
+    }
 }

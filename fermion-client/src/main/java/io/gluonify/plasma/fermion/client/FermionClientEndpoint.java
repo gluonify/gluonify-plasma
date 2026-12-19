@@ -75,7 +75,7 @@ public class FermionClientEndpoint {
         }
         return switch (msg) {
             case final FermionMsg.Error error -> {
-                client.fireWorkflowError(error.correlationId(), error.message());
+                client.fireWorkflowError(error);
                 yield null;
             }
             case final FermionMsg.Done done -> {
@@ -177,7 +177,7 @@ public class FermionClientEndpoint {
             return failure(command, "No handler for action " + command.action(), "NO_HANDLER");
         }
         final TaskContext context = new TaskContext(command.globalTransactionId(), command.correlationId(), command.action(), command.payload(), mapper,
-                command.stepId(), data -> sendEvent(command, data, connection));
+                command.stepId(), data -> sendEvent(command, data, connection), command.taskId());
         final String key = key(command.correlationId(), command.stepId());
         running.put(key, new Running(handler, context));
         try {

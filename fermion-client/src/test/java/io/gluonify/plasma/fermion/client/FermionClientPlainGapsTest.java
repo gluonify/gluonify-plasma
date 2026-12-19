@@ -254,12 +254,12 @@ class FermionClientPlainGapsTest {
     @Test
     void workflowCallbacksAreCalledAndTheirFailuresContained() {
         final FermionClient c = active();
-        c.fireWorkflowError("c1", "nobody listens");
+        c.fireWorkflowError(new FermionMsg.Error("c1", "nobody listens"));
         c.fireWorkflowDone(new FermionMsg.Done("c1", null, "w", Map.of()));
         final List<String> seen = new CopyOnWriteArrayList<>();
         c.onWorkflowError((id, message) -> seen.add(id + ":" + message));
         c.onWorkflowDone((id, payload) -> seen.add(id + "=" + payload));
-        c.fireWorkflowError("c2", "refused");
+        c.fireWorkflowError(new FermionMsg.Error("c2", "refused"));
         c.fireWorkflowDone(new FermionMsg.Done("c3", null, "w", Map.of("k", 1)));
         assertEquals(List.of("c2:refused", "c3={k=1}"), seen);
         c.onWorkflowError((id, message) -> {
@@ -268,10 +268,40 @@ class FermionClientPlainGapsTest {
         c.onWorkflowDone((id, payload) -> {
             throw new IllegalStateException("sink broke");
         });
-        c.fireWorkflowError("c4", "x");
+        c.fireWorkflowError(new FermionMsg.Error("c4", "x"));
         c.fireWorkflowDone(new FermionMsg.Done("c4", null, "w", Map.of()));
         c.onWorkflowDone(null);
         c.fireWorkflowDone(new FermionMsg.Done("c5", null, "w", Map.of()));
+    }
+
+    @Test
+    void theMessageCallbacksHandTheRunOfTheExecutionBesideTheFormerOnes() {
+        final FermionClient c = active();
+        final List<String> seen = new CopyOnWriteArrayList<>();
+        c.onWorkflowError((id, message) -> seen.add("error " + id));
+        c.onWorkflowDone((id, payload) -> seen.add("done " + id));
+        c.onWorkflowErrorMessage(error -> seen.add("error-message " + error.correlationId() + " " + error.executionId()));
+        c.onWorkflowDoneMessage(done -> seen.add("done-message " + done.correlationId() + " " + done.executionId()));
+        c.fireWorkflowError(new FermionMsg.Error("c1", "abandoned", "run-a"));
+        c.fireWorkflowDone(new FermionMsg.Done("c2", null, "w", Map.of(), "run-b"));
+        c.fireWorkflowDone(new FermionMsg.Done("c3", null, "w", Map.of()));
+        assertEquals(List.of("error c1", "error-message c1 run-a", "done c2", "done-message c2 run-b", "done c3", "done-message c3 null"), seen);
+        seen.clear();
+        c.onWorkflowError(null);
+        c.onWorkflowDone(null);
+        c.onWorkflowErrorMessage(error -> {
+            throw new IllegalStateException("sink broke");
+        });
+        c.onWorkflowDoneMessage(done -> {
+            throw new IllegalStateException("sink broke");
+        });
+        c.fireWorkflowError(new FermionMsg.Error("c4", "x", "run-c"));
+        c.fireWorkflowDone(new FermionMsg.Done("c4", null, "w", Map.of(), "run-c"));
+        c.onWorkflowErrorMessage(null);
+        c.onWorkflowDoneMessage(null);
+        c.fireWorkflowError(new FermionMsg.Error("c5", "x"));
+        c.fireWorkflowDone(new FermionMsg.Done("c5", null, "w", Map.of()));
+        assertTrue(seen.isEmpty(), "a failing message callback is contained and a removed one is not called");
     }
 
     // --- losing and probing the connection ---

@@ -27,6 +27,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -39,6 +40,8 @@ public class FermionClient {
 
     private static final Duration PING_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    private static final String ERROR_SINK = "workflow-error-sink";
+    private static final String DONE_SINK = "workflow-done-sink";
 
     @Inject
     FermionClientConfig config;
@@ -74,6 +77,8 @@ public class FermionClient {
     private final AtomicReference<WebSocketClientConnection> connection = new AtomicReference<>();
     private final AtomicReference<BiConsumer<String, String>> errorSink = new AtomicReference<>();
     private final AtomicReference<BiConsumer<String, Map<String, Object>>> doneSink = new AtomicReference<>();
+    private final AtomicReference<Consumer<FermionMsg.Error>> errorMessageSink = new AtomicReference<>();
+    private final AtomicReference<Consumer<FermionMsg.Done>> doneMessageSink = new AtomicReference<>();
     private final AtomicInteger connectorsCreated = new AtomicInteger();
     private final AtomicReference<Optional<String>> resolvedUrl = new AtomicReference<>();
     private final Object matrixLock = new Object();
@@ -154,16 +159,30 @@ public class FermionClient {
         errorSink.set(sink);
     }
 
-    void fireWorkflowError(final String correlationId, final String message) {
+    /**
+     * Callback invoked with fermion's whole {@code Error} frame when it refuses or abandons a submitted workflow: unlike
+     * {@link #onWorkflowError(BiConsumer)} it hands {@link FermionMsg.Error#executionId()}, the run of the execution the report belongs to
+     * ({@code null} from a fermion that does not send it). Only one: the last replaces the previous; independent of
+     * {@link #onWorkflowError(BiConsumer)}, both are called when both are set.
+     *
+     * @param sink the callback, or {@code null} to remove it
+     */
+    public void onWorkflowErrorMessage(final Consumer<FermionMsg.Error> sink) {
+
+        errorMessageSink.set(sink);
+    }
+
+    void fireWorkflowError(final FermionMsg.Error error) {
+
         final BiConsumer<String, String> sink = errorSink.get();
-        Log.warnv("fermion-client=workflow-error correlationId={0} message={1} handled={2}", correlationId, message, sink != null);
+        final Consumer<FermionMsg.Error> messageSink = errorMessageSink.get();
+        Log.warnv("fermion-client=workflow-error correlationId={0} message={1} handled={2} executionId={3}", error.correlationId(), error.message(),
+                sink != null || messageSink != null, error.executionId());
         if (sink != null) {
-            try {
-                sink.accept(correlationId, message);
-            }
-            catch (final Exception e) {
-                Log.errorv(e, "fermion-client=workflow-error-sink correlationId={0} error={1}", correlationId, e.getMessage());
-            }
+            deliver(ERROR_SINK, error.correlationId(), () -> sink.accept(error.correlationId(), error.message()));
+        }
+        if (messageSink != null) {
+            deliver(ERROR_SINK, error.correlationId(), () -> messageSink.accept(error));
         }
     }
 
@@ -177,16 +196,41 @@ public class FermionClient {
         doneSink.set(sink);
     }
 
+    /**
+     * Callback invoked with fermion's whole {@code Done} frame when a workflow this node submitted ends successfully: unlike
+     * {@link #onWorkflowDone(BiConsumer)} it hands {@link FermionMsg.Done#executionId()}, the run of the execution the report belongs to, so that
+     * a repeated report can be told from the end of a resumed run ({@code null} from a fermion that does not send it). Only one: the last
+     * replaces the previous; independent of {@link #onWorkflowDone(BiConsumer)}, both are called when both are set.
+     *
+     * @param sink the callback, or {@code null} to remove it
+     */
+    public void onWorkflowDoneMessage(final Consumer<FermionMsg.Done> sink) {
+
+        doneMessageSink.set(sink);
+    }
+
     void fireWorkflowDone(final FermionMsg.Done done) {
+
         final BiConsumer<String, Map<String, Object>> sink = doneSink.get();
-        Log.infov("fermion-client=workflow-done correlationId={0} workflow={1} handled={2}", done.correlationId(), done.workflow(), sink != null);
+        final Consumer<FermionMsg.Done> messageSink = doneMessageSink.get();
+        Log.infov("fermion-client=workflow-done correlationId={0} workflow={1} handled={2} executionId={3}", done.correlationId(), done.workflow(),
+                sink != null || messageSink != null, done.executionId());
         if (sink != null) {
-            try {
-                sink.accept(done.correlationId(), done.payload());
-            }
-            catch (final RuntimeException e) {
-                Log.errorv(e, "fermion-client=workflow-done-sink correlationId={0} error={1}", done.correlationId(), e.getMessage());
-            }
+            deliver(DONE_SINK, done.correlationId(), () -> sink.accept(done.correlationId(), done.payload()));
+        }
+        if (messageSink != null) {
+            deliver(DONE_SINK, done.correlationId(), () -> messageSink.accept(done));
+        }
+    }
+
+    /** Calls an application callback; what it throws is logged, never propagated to the connection. */
+    private static void deliver(final String sinkName, final String correlationId, final Runnable call) {
+
+        try {
+            call.run();
+        }
+        catch (final RuntimeException e) {
+            Log.errorv(e, "fermion-client={0} correlationId={1} error={2}", sinkName, correlationId, e.getMessage());
         }
     }
 

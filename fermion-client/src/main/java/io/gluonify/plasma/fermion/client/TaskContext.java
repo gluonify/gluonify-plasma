@@ -9,7 +9,9 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * What a {@link SkillHandler} receives. Payload values come from JSON: the typed getters convert through Jackson. A missing parameter
  * or one of another type throws a clear {@link SkillFailureException} (errorKind {@code MISSING_PARAMETER} or {@code INVALID_PARAMETER});
- * {@link #optional} returns an {@link Optional}. {@link #progress(Map)} sends a structured progress event to fermion.
+ * {@link #optional} returns an {@link Optional}. {@link #progress(Map)} sends a structured progress event to fermion. {@link #taskId()} names the
+ * engine's entry into the step (fermion keeps it across resends of that entry and mints a new one when the step is entered again): the key of a
+ * side effect that must happen once per entry ({@code null} from a fermion that does not send it).
  *
  * @param globalTransactionId business transaction, or {@code null}
  * @param correlationId       instance of the task
@@ -18,10 +20,11 @@ import tools.jackson.databind.ObjectMapper;
  * @param mapper              JSON mapper for the conversions
  * @param stepId              step of the task, or {@code null}
  * @param events              where {@link #progress(Map)} sends the events (never {@code null})
+ * @param taskId              entry of the engine into the step, or {@code null}
  * @author David CABILLIC
  */
 public record TaskContext(String globalTransactionId, String correlationId, String action, Map<String, Object> payload, ObjectMapper mapper, String stepId,
-                          Consumer<Map<String, Object>> events) {
+                          Consumer<Map<String, Object>> events, String taskId) {
 
     private static final Consumer<Map<String, Object>> NO_EVENTS = _ -> {
         // Outside a connection (tests, a handler called directly): events go nowhere.
@@ -37,10 +40,28 @@ public record TaskContext(String globalTransactionId, String correlationId, Stri
      * @param mapper              JSON mapper
      * @param stepId              step of the task, or {@code null}
      * @param events              event sink, or {@code null}
+     * @param taskId              entry of the engine into the step, or {@code null}
      */
     public TaskContext {
         payload = payload == null ? Map.of() : payload;
         events = events == null ? NO_EVENTS : events;
+    }
+
+    /**
+     * Context without a task entry (the form before {@code taskId}).
+     *
+     * @param globalTransactionId business transaction, or {@code null}
+     * @param correlationId       instance of the task
+     * @param action              skill of the task
+     * @param payload             input variables
+     * @param mapper              JSON mapper
+     * @param stepId              step of the task, or {@code null}
+     * @param events              event sink, or {@code null}
+     */
+    public TaskContext(final String globalTransactionId, final String correlationId, final String action, final Map<String, Object> payload,
+                       final ObjectMapper mapper, final String stepId, final Consumer<Map<String, Object>> events) {
+
+        this(globalTransactionId, correlationId, action, payload, mapper, stepId, events, null);
     }
 
     /**
@@ -53,18 +74,18 @@ public record TaskContext(String globalTransactionId, String correlationId, Stri
      * @param mapper              JSON mapper
      */
     public TaskContext(final String globalTransactionId, final String correlationId, final String action, final Map<String, Object> payload, final ObjectMapper mapper) {
-        this(globalTransactionId, correlationId, action, payload, mapper, null, null);
+        this(globalTransactionId, correlationId, action, payload, mapper, null, null, null);
     }
 
     /**
      * The same context for another step.
      *
      * @param step step of the task, or {@code null}
-     * @return a copy of this context whose {@link #stepId()} is {@code step}
+     * @return a copy of this context whose {@link #stepId()} is {@code step} (the same {@link #taskId()})
      */
     public TaskContext withStepId(final String step) {
 
-        return new TaskContext(globalTransactionId, correlationId, action, payload, mapper, step, events);
+        return new TaskContext(globalTransactionId, correlationId, action, payload, mapper, step, events, taskId);
     }
 
     /**

@@ -85,6 +85,17 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
+    void theRunOfTheExecutionReachesTheMessageCallbacks() throws Exception {
+        final FermionClientEndpoint e = endpoint(Duration.ZERO);
+        final List<String> seen = new CopyOnWriteArrayList<>();
+        client.onWorkflowErrorMessage(error -> seen.add("error " + error.correlationId() + " " + error.executionId()));
+        client.onWorkflowDoneMessage(done -> seen.add("done " + done.correlationId() + " " + done.executionId()));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Error("c-9", "abandoned", "run-1")), link.connection()));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Done("c-9", null, "w", Map.of(), "run-2")), link.connection()));
+        assertEquals(List.of("error c-9 run-1", "done c-9 run-2"), seen);
+    }
+
+    @Test
     void framesThatOnlyANodeSendsAreIgnored() throws Exception {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
         for (final FermionMsg unexpected : List.<FermionMsg>of(new FermionMsg.Auth("t"), new FermionMsg.Start("w", "c", null, Map.of(), null),
@@ -102,6 +113,19 @@ class FermionClientEndpointPlainGapsTest {
         assertTrue(r.success());
         assertEquals(Map.of("echo", "v"), r.payload());
         assertEquals("Task_1", r.stepId());
+    }
+
+    @Test
+    void theTaskEntryOfACommandReachesTheHandler() throws Exception {
+        final List<String> entries = new CopyOnWriteArrayList<>();
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("ECHO", c -> {
+            entries.add(String.valueOf(c.taskId()));
+            return Map.of();
+        }));
+        final String withEntry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_1", "task-1"));
+        assertTrue(answer(e.onMessage(withEntry, link.connection())).success());
+        assertTrue(answer(e.onMessage(command("ECHO", "Task_1"), link.connection())).success());
+        assertEquals(List.of("task-1", "null"), entries, "a fermion before taskId gives none");
     }
 
     @Test
