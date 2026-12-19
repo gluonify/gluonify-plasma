@@ -153,7 +153,8 @@ public final class UsageSpool implements UsageMeter.SeqSource {
      * <p>Billing: a stop (or a failed delete) between the copy and the removal leaves the batch in both folders: the next start adopts it again and
      * sends it a second time under the same ids, which the calorimeter counts once; nothing is lost and nothing counted twice. A batch that cannot be
      * moved stays in {@code from}, unsent while the service uses {@code to}: one WARN says how many ({@code usage: <n> spooled batches could not be
-     * moved from <from> to <to>; they stay there}); the moved ones are said by one INFO. Never throws.
+     * moved from <from> to <to>; they stay there}); the moved ones are said by one INFO. Adopted batches keep their write date: those older than the
+     * spool's age bound are dropped at its first trim, counted in {@link #dropped()} (a {@code seq} gap for the calorimeter). Never throws.
      *
      * @param from the service's former spool folder
      * @param to   the folder the spool uses now
