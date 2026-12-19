@@ -115,6 +115,14 @@ public final class UsageEmitter {
     private long backoff;
     private volatile int lastStatus;
     private final AtomicLong sent = new AtomicLong();
+    /** Set once a bounded close gave up: no send pass of this emitter posts again, what is left waits in the spool for the next start. */
+    private final AtomicBoolean shut = new AtomicBoolean();
+    /** Guards {@link #poster} and {@link #cancelled}: a cut never interrupts a thread that has left the transport. */
+    private final Object postGuard = new Object();
+    /** The thread inside the transport now, or null (guarded by {@link #postGuard}). */
+    private Thread poster;
+    /** True when a cut interrupted {@link #poster} (guarded by {@link #postGuard}): that interrupt is cleared when its post returns. */
+    private boolean cancelled;
 
     /**
      * An emitter.
@@ -218,12 +226,18 @@ public final class UsageEmitter {
         }
     }
 
-    /** Moves the closed windows into the spool, then tries to send. */
+    /**
+     * Moves the closed windows into the spool, then tries to send. A send in progress is cut by {@link #closeWithin(Duration)} once its budget has
+     * passed; after that cut, a tick still spools but posts nothing.
+     */
     public synchronized void tick() {
+
         try {
-            List<UsageRecord> closed = meter.drain(clock.getAsLong());
-            for (int i = 0; i < closed.size(); i += MAX_BATCH) spool.append(closed.subList(i, Math.min(closed.size(), i + MAX_BATCH)));
-            send(UsageEmitter::cutOff);
+            final List<UsageRecord> closed = meter.drain(clock.getAsLong());
+            for (int i = 0; i < closed.size(); i += MAX_BATCH) {
+                spool.append(closed.subList(i, Math.min(closed.size(), i + MAX_BATCH)));
+            }
+            send(this::stopped);
         } catch (RuntimeException e) {
             // never an exception towards the service
         }
@@ -233,13 +247,14 @@ public final class UsageEmitter {
      * On service shutdown: the current window too (incomplete, but counted), then one last send of every pending batch, each bounded only by the
      * transport's own request timeout, after a {@link #tick()} that is sending. Kept as it was for the services that want everything flushed before they
      * stop (a replica that may never start again leaves nothing behind when the calorimeter answers); {@link #closeWithin(Duration)} bounds the wait.
-     * A failing clock still spools every window (nothing is sent: the send reads the clock).
+     * A failing clock still spools every window (nothing is sent: the send reads the clock); after a bounded close that gave up, nothing is sent.
      */
     public synchronized void close() {
+
         try {
             spoolAll(nowOrFloor());
             nextTry = 0;
-            send(UsageEmitter::cutOff);
+            send(this::stopped);
         } catch (RuntimeException e) {
             // shut down anyway
         }
@@ -264,30 +279,55 @@ public final class UsageEmitter {
     }
 
     /**
-     * Bounded shutdown: {@link #spoolAll(long)}, then at most one send pass of the pending batches, on a daemon thread, interrupted once
-     * {@code budget} has passed (its HTTP request ends at once and its batch stays in the spool, sent by the next emitter on the same folder: the
-     * calorimeter keeps the first record of an id, so a batch sent twice is counted once). Never waits for a {@link #tick()} that is sending: the
-     * last send then waits for it on its own thread, and gives up once cut: it posts no further batch, even through a transport that ignores
-     * interrupts. Never throws; returns within {@code budget} plus the spool's disk write. A null, zero or negative budget spools and sends nothing;
-     * a failing clock spools and sends nothing (the send reads the clock). Bounds only the closing thread: a {@link #tick()} that is sending on the
-     * service's scheduler keeps its request up to the transport's timeout.
+     * Bounded shutdown: {@link #spoolAll(long)}, then at most one send pass of the pending batches, on a daemon thread. Once {@code budget} has
+     * passed, the emitter is cut: the last send is interrupted, and so is a {@link #tick()} that is sending on the service's scheduler (its request
+     * is cancelled, the interrupt this causes is cleared when its post returns, so the scheduler's thread leaves as it came); no send pass of this
+     * emitter posts again, even through a transport that ignores interrupts (its post in progress ends when the transport returns, and an answer
+     * it still gets is applied). A batch whose request was cut stays in the spool and is sent by the next emitter on the same folder: if the
+     * calorimeter had taken it, the resend is a duplicate by id, counted once; a kill during the send gives the same. Never throws; returns within
+     * {@code budget} plus the spool's disk write. A null, zero or negative budget spools, sends nothing and cuts at once; a failing clock spools and
+     * sends nothing (the send reads the clock).
      *
-     * @param budget the longest wait for the last send
+     * @param budget the longest wait for the last send, a tick that is sending included
      */
     public void closeWithin(final Duration budget) {
 
         spoolAll(nowOrFloor());
         if (budget == null || budget.isZero() || budget.isNegative()) {
+            cut(null);
             return;
         }
-        final AtomicBoolean cut = new AtomicBoolean();
-        final Thread last = new Thread(() -> lastSend(cut), "gluonify-usage-last-send");
+        final Thread last = new Thread(this::lastSend, "gluonify-usage-last-send");
         last.setDaemon(true);
         last.start();
         if (!joined(last, budget)) {
-            cut.set(true);
+            cut(last);
+        }
+    }
+
+    /**
+     * Gives up sending: no pass posts again; the last send and the post in progress, a tick's included, are interrupted.
+     *
+     * @param last the thread of the last send, or null
+     */
+    private void cut(final Thread last) {
+
+        shut.set(true);
+        if (last != null) {
             last.interrupt();
         }
+        synchronized (postGuard) {
+            if (poster != null && !poster.isInterrupted()) {
+                cancelled = true;
+                poster.interrupt();
+            }
+        }
+    }
+
+    /** True when the current pass must end before its next batch: the emitter was cut, or the current thread was interrupted. */
+    private boolean stopped() {
+
+        return shut.get() || Thread.currentThread().isInterrupted();
     }
 
     /** The clock, or {@code Long.MIN_VALUE} when it fails: a shutdown still spools every window. */
@@ -298,12 +338,6 @@ public final class UsageEmitter {
         } catch (RuntimeException e) {
             return Long.MIN_VALUE;
         }
-    }
-
-    /** True when the current thread was interrupted (a send stops before its next batch). */
-    private static boolean cutOff() {
-
-        return Thread.currentThread().isInterrupted();
     }
 
     /**
@@ -324,20 +358,15 @@ public final class UsageEmitter {
         }
     }
 
-    /**
-     * The last send pass of {@link #closeWithin(Duration)}: skipped, or stopped before its next batch, once the closing service gave up waiting.
-     *
-     * @param cut set when the budget has passed
-     */
-    private synchronized void lastSend(final AtomicBoolean cut) {
+    /** The last send pass of {@link #closeWithin(Duration)}: skipped, or stopped before its next batch, once the closing service gave up waiting. */
+    private synchronized void lastSend() {
 
-        final BooleanSupplier stop = () -> cut.get() || cutOff();
-        if (stop.getAsBoolean()) {
+        if (stopped()) {
             return;
         }
         try {
             nextTry = 0;
-            send(stop);
+            send(this::stopped);
         } catch (RuntimeException e) {
             // shut down anyway: the spool keeps what it holds
         }
@@ -376,14 +405,18 @@ public final class UsageEmitter {
     }
 
     /**
-     * Posts a batch.
+     * Posts a batch, unless the emitter was cut; a cut during the post interrupts it.
      *
      * @param t the transport
      * @param b the batch
-     * @return the answer ({@link #UNREACHABLE} on a failure), or null if the thread was interrupted (the flag is restored)
+     * @return the answer ({@link #UNREACHABLE} on a failure), or null if the emitter was cut or the thread interrupted (an interrupt that does not
+     *         come from a cut is kept)
      */
-    private static Reply post(final Transport t, final UsageSpool.Batch b) {
+    private Reply post(final Transport t, final UsageSpool.Batch b) {
 
+        if (!enter()) {
+            return null;
+        }
         try {
             final Reply reply = t.send(body(b.lines()));
             return reply == null ? UNREACHABLE : reply;
@@ -392,6 +425,36 @@ public final class UsageEmitter {
             return null;
         } catch (IOException | RuntimeException e) {
             return UNREACHABLE;
+        } finally {
+            leave();
+        }
+    }
+
+    /**
+     * Registers the current thread as the one inside the transport, unless the emitter was cut.
+     *
+     * @return false when the emitter was cut: nothing is posted
+     */
+    private boolean enter() {
+
+        synchronized (postGuard) {
+            if (shut.get()) {
+                return false;
+            }
+            poster = Thread.currentThread();
+            return true;
+        }
+    }
+
+    /** The current thread has left the transport: the interrupt a cut gave it, if any, is cleared (a cut post returns null by then). */
+    private void leave() {
+
+        synchronized (postGuard) {
+            poster = null;
+            if (cancelled) {
+                cancelled = false;
+                Thread.interrupted(); // the cut's own interrupt: the service's thread leaves as it came
+            }
         }
     }
 

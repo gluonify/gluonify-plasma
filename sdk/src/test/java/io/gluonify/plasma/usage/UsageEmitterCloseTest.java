@@ -229,12 +229,11 @@ class UsageEmitterCloseTest {
         e.closeWithin(Duration.ofMillis(100));
         final long tookMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started);
         assertTrue(tookMs < 100 + MARGIN_MS, "returned after " + tookMs + " ms");
-        assertEquals(2, spool.size(), "the closed and the current windows wait in the spool");
-        silent.release.countDown();
+        assertTrue(silent.cut.await(5, TimeUnit.SECONDS), "the tick's post was cut");
         tick.join(5_000);
         assertFalse(tick.isAlive());
         assertEquals(1, silent.bodies.size(), "the last send gave up: it never posted after the tick");
-        assertEquals(1, spool.size(), "the current window stays for the next start");
+        assertEquals(2, spool.size(), "the closed and the current windows wait in the spool for the next start");
     }
 
     @Test
