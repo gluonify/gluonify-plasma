@@ -3,6 +3,7 @@ package io.gluonify.plasma.ws;
 import io.gluonify.plasma.AppTokensResponse;
 import io.gluonify.plasma.Instance;
 import io.gluonify.plasma.ServiceToken;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonSubTypes;
 import com.fasterxml.jackson.annotation.JsonTypeInfo;
 import java.util.List;
@@ -17,6 +18,8 @@ import java.util.Map;
  *   <li>CP -> node: {@link Welcome} or {@link Enrolled}, then {@link Desired} (desired state) whenever it changes, {@link Tokens} and {@link ServiceTokens} as replies,
  *       {@link InstanceReportRequest} and {@link UsageRequest} on demand (report and usage, never waking an application), and {@link Error} (followed by the close) on refusal.</li>
  * </ul>
+ *
+ * @author David CABILLIC
  */
 @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "t")
 @JsonSubTypes({
@@ -88,6 +91,14 @@ public sealed interface Msg {
      * member under a new identity).
      */
     String AGENT_FEATURE_FRESH_STATE = "fresh-state-folders";
+
+    /**
+     * Optional function of the agent, announced in {@link Hello#features()} (and {@link Enroll#features()}): it reads
+     * {@link io.gluonify.plasma.Instance#stateIdentity()} and {@link io.gluonify.plasma.Instance#nameReused()}, marks the state it keeps for a replica with that
+     * identity, sets aside (renamed, never deleted at that time) state marked with another identity instead of handing it over, keeps a uid per identity, and
+     * executes {@link Desired#purge()}, answering in {@link State#purged()}. A control-plane sends those fields only to an agent that announces it.
+     */
+    String AGENT_FEATURE_APP_IDENTITY = "app-identity";
 
     /**
      * Cause of a held instance in {@link State#held()}: its process exited with status 78 ({@code EX_CONFIG}, a configuration the application refuses), so the
@@ -246,10 +257,12 @@ public sealed interface Msg {
      * @param startups startup times per instance; {@code null} reads as empty
      * @param pins image digests resolved by this node, per application; {@code null} reads as empty
      * @param held held instances and their cause code; {@code null} reads as empty
+     * @param purged identities of the last {@link Desired#purge()} list of which nothing marked remains on the node (an agent that announces
+     *               {@link #AGENT_FEATURE_APP_IDENTITY}); {@code null} reads as empty, and an empty list is not written
      * @author David CABILLIC
      */
     record State(List<String> running, List<String> ready, Map<String, Long> generations, Map<String, Double> metrics, Map<String, String> failures, Host host, Map<String, Startup> startups,
-                 Map<String, ImagePin> pins, Map<String, String> held) implements Msg {
+                 Map<String, ImagePin> pins, Map<String, String> held, @JsonInclude(JsonInclude.Include.NON_EMPTY) List<String> purged) implements Msg {
 
         /**
          * A state whose maps are never null; {@code held} cannot be changed.
@@ -263,6 +276,7 @@ public sealed interface Msg {
          * @param startups startup times per instance; {@code null} reads as empty
          * @param pins image digests per application; {@code null} reads as empty
          * @param held held instances and their cause code; {@code null} reads as empty
+         * @param purged identities purged from the node; {@code null} reads as empty
          */
         public State {
 
@@ -271,6 +285,26 @@ public sealed interface Msg {
             startups = startups == null ? Map.of() : startups;
             pins = pins == null ? Map.of() : pins;
             held = held == null ? Map.of() : Map.copyOf(held);
+            purged = purged == null ? List.of() : List.copyOf(purged);
+        }
+
+        /**
+         * Compatibility: state without purged identities (an agent that purged nothing, or an older one).
+         *
+         * @param running instances whose process runs
+         * @param ready running instances whose readiness probe answers 200
+         * @param generations generation with which each instance started
+         * @param metrics measurements; {@code null} reads as empty
+         * @param failures last failure text per instance; {@code null} reads as empty
+         * @param host description of the host; {@code null} for an old agent
+         * @param startups startup times per instance; {@code null} reads as empty
+         * @param pins image digests per application; {@code null} reads as empty
+         * @param held held instances and their cause code; {@code null} reads as empty
+         */
+        public State(final List<String> running, final List<String> ready, final Map<String, Long> generations, final Map<String, Double> metrics, final Map<String, String> failures, final Host host, final Map<String, Startup> startups,
+                     final Map<String, ImagePin> pins, final Map<String, String> held) {
+
+            this(running, ready, generations, metrics, failures, host, startups, pins, held, null);
         }
 
         /**
@@ -517,10 +551,42 @@ public sealed interface Msg {
     /** {@code sleeping}: desired sleep state of THIS node's instances (instance -> "frozen" or "stopped"; an absent instance is active): the agent freezes or stops, never restarts a "stopped" instance, and thaws or starts it when it becomes active again. Sleep mode: see gluonify-codex/ARCHITECTURE.md.
      * Desired state of the node, API URLs of the member control-planes (for failover), cluster environment (GLUONIFY_ENVIRONMENT) and address of a ready instance of each application (services: app -> http://host:port, for GLUONIFY_SERVICE_<APP>_URL), address of this node (GLUONIFY_SELF_URL), addresses of all live nodes (peers of the additional ports), WireGuard mesh (wireguard) and addresses of the control-planes in the mesh (overlayControlPlanes: the agent reconnects there, the secrets travel through it) and startup secrets requested by THIS node's instances (name -> value; held by the control-plane, never written in the Raft state). */
     record Desired(List<Instance> desired, List<String> controlPlanes, String envName, Map<String, String> services, Map<String, String> secrets, String nodeAddress, List<String> nodes, Wg wireguard, List<String> overlayControlPlanes, Store store, Map<String, String> sleeping,
-                   Map<String, ImagePin> pins, String tokenPolicy) implements Msg {
+                   Map<String, ImagePin> pins, String tokenPolicy, @JsonInclude(JsonInclude.Include.NON_EMPTY) List<Purge> purge) implements Msg {
+
+        /**
+         * A desired state whose sleep states, pins and purge list are never null; the purge list cannot be changed.
+         *
+         * <p>{@code purge}: data of deleted applications the agent erases from the node (see {@link Purge}); sent only to an agent that announces
+         * {@link #AGENT_FEATURE_APP_IDENTITY}; {@code null} reads as empty, and an empty list is not written.
+         */
         public Desired {
+
             sleeping = sleeping == null ? Map.of() : sleeping;
             pins = pins == null ? Map.of() : pins;
+            purge = purge == null ? List.of() : List.copyOf(purge);
+        }
+
+        /**
+         * Compatibility: without purge list (an older control-plane, or a node whose agent does not announce {@link #AGENT_FEATURE_APP_IDENTITY}).
+         *
+         * @param desired instances placed on the node
+         * @param controlPlanes API URLs of the member control-planes
+         * @param envName cluster environment
+         * @param services address of a ready instance of each application
+         * @param secrets startup secrets of the node's instances
+         * @param nodeAddress address of this node
+         * @param nodes addresses of the live nodes
+         * @param wireguard WireGuard mesh, or null
+         * @param overlayControlPlanes addresses of the control-planes in the mesh
+         * @param store storage nodes, or null
+         * @param sleeping desired sleep state per instance
+         * @param pins image digests pinned for the cluster
+         * @param tokenPolicy digest of the service-token policy, or null
+         */
+        public Desired(final List<Instance> desired, final List<String> controlPlanes, final String envName, final Map<String, String> services, final Map<String, String> secrets, final String nodeAddress, final List<String> nodes, final Wg wireguard, final List<String> overlayControlPlanes, final Store store, final Map<String, String> sleeping,
+                       final Map<String, ImagePin> pins, final String tokenPolicy) {
+
+            this(desired, controlPlanes, envName, services, secrets, nodeAddress, nodes, wireguard, overlayControlPlanes, store, sleeping, pins, tokenPolicy, null);
         }
 
         /**
@@ -563,6 +629,55 @@ public sealed interface Msg {
 
         public Desired(final List<Instance> desired, final List<String> controlPlanes, final String envName, final Map<String, String> services, final Map<String, String> secrets) {
             this(desired, controlPlanes, envName, services, secrets, null, List.of(), null, List.of(), null);
+        }
+    }
+
+    /**
+     * Data a deleted application left on the node, to erase (an entry of {@link Desired#purge()}, after the deletion's grace): the agent erases only what it
+     * marked with exactly {@code identity} for {@code app} (state folders, live or set aside, usage folders, the retired uid and its account, the journald
+     * namespace), never data marked otherwise, unmarked, or marked {@code legacy}; it computes every path itself from {@code app} and its marks, and refuses an
+     * identity still present in its desired state or running. It answers in {@link State#purged()} once nothing marked with the identity remains.
+     *
+     * <p>{@code dryRun}: only an explicit {@code false} erases; {@code true}, absent or {@code null} reads as a dry run (the agent lists what it would erase and
+     * erases nothing), so a reader that loses the field never erases.
+     *
+     * @param app name of the deleted application
+     * @param identity state identity of the deleted application (its uuid), well-formed as {@link io.gluonify.plasma.Instance#isStateIdentity(String)} says
+     * @param dryRun false: erase; true or null: list only
+     * @author David CABILLIC
+     */
+    record Purge(String app, String identity, Boolean dryRun) {
+
+        /** An application name: a DNS label, as {@link io.gluonify.plasma.AppSpec} accepts it (the agent builds paths from it). */
+        private static final java.util.regex.Pattern APP_NAME = java.util.regex.Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
+
+        /**
+         * A purge entry whose application name is a DNS label, whose identity is well-formed, and whose {@code dryRun} is never null.
+         *
+         * @param app name of the deleted application
+         * @param identity state identity of the deleted application
+         * @param dryRun false: erase; true or null: list only
+         * @throws IllegalArgumentException when the application name is not a DNS label or the identity is not well-formed
+         */
+        public Purge {
+
+            if (app == null || !APP_NAME.matcher(app).matches()) {
+                throw new IllegalArgumentException("purge: invalid application name (DNS label expected)");
+            }
+            if (!io.gluonify.plasma.Instance.isStateIdentity(identity)) {
+                throw new IllegalArgumentException("purge: invalid state identity");
+            }
+            dryRun = Boolean.FALSE.equals(dryRun) ? Boolean.FALSE : Boolean.TRUE;
+        }
+
+        /**
+         * Whether the agent erases, rather than lists, the data.
+         *
+         * @return true only when {@code dryRun} is an explicit false
+         */
+        public boolean erases() {
+
+            return !dryRun;
         }
     }
 

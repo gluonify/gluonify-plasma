@@ -28,7 +28,57 @@ public record Instance(@Schema(description = "Application name", example = "shop
                        @Schema(description = "First start of a stateful replica on its node: the agent may create its state directory; set by the control-plane only on the replica's first placement", example = "true")
                        @JsonInclude(JsonInclude.Include.NON_NULL) Boolean initialize,
                        @Schema(description = "Identity of a new state: on the first start of a stateful replica under this identity the agent sets an existing state directory aside (renamed, never deleted) and starts with an empty one, once per identity; only with stateful and initialize, sent only to an agent that announces fresh-state-folders", example = "gdown-2-2")
-                       @JsonInclude(JsonInclude.Include.NON_NULL) String freshState) {
+                       @JsonInclude(JsonInclude.Include.NON_NULL) String freshState,
+                       @Schema(description = "Identity of the application's state on the node (the application's uuid, or platform:<name> for a platform application): the agent marks the replica's state with it and sets aside, never hands over, state marked with another identity; at most 64 characters among A-Z, a-z, 0-9, ':', '.', '_' and '-'; sent only to an agent that announces app-identity", example = "0b6f7c1e-0000-4000-8000-000000000001")
+                       @JsonInclude(JsonInclude.Include.NON_NULL) String stateIdentity,
+                       @Schema(description = "The application's name was used by an application deleted before it: the agent never adopts state left on the node before its upgrade under this name; true or absent, sent only to an agent that announces app-identity", example = "true")
+                       @JsonInclude(JsonInclude.Include.NON_NULL) Boolean nameReused) {
+
+    /**
+     * Longest accepted {@link #stateIdentity()}: a uuid (36 characters) or {@code platform:<application name>} fits.
+     */
+    public static final int STATE_IDENTITY_MAX_LENGTH = 64;
+
+    /**
+     * Shape of a {@link #stateIdentity()}: letters, digits, {@code :}, {@code .}, {@code _} and {@code -}, at most {@link #STATE_IDENTITY_MAX_LENGTH} characters.
+     * The agent writes it in files and uses it in file names, so nothing else is accepted.
+     */
+    private static final java.util.regex.Pattern STATE_IDENTITY = java.util.regex.Pattern.compile("[A-Za-z0-9:._-]{1," + STATE_IDENTITY_MAX_LENGTH + "}");
+
+    /**
+     * Compatibility: a replica without application identity (an older control-plane, or one that sends it to an agent which does not announce
+     * {@link io.gluonify.plasma.ws.Msg#AGENT_FEATURE_APP_IDENTITY}).
+     *
+     * @param app application name
+     * @param index replica index
+     * @param image OCI image
+     * @param port container port
+     * @param hostPort port on the host
+     * @param memoryMb memory (MB)
+     * @param topNamespace top namespace, or null
+     * @param generation restart generation
+     * @param scratchMb temporary workspace (MB)
+     * @param nas NAS mounted
+     * @param env non-secret variables
+     * @param generated startup secret names
+     * @param uses services used
+     * @param ports additional ports
+     * @param distributed distributed file systems
+     * @param pullSecret download secret name, or null
+     * @param distributedQuotaMb quota per distributed file system, or null
+     * @param distributedLocks cross-node file locks, or null
+     * @param organization owning organization, or null
+     * @param uuid application UUID, or null
+     * @param stateful the replica keeps its state on its node, or null
+     * @param initialize first start of a stateful replica on its node, or null
+     * @param freshState identity of a new state, or null
+     */
+    public Instance(final String app, final int index, final String image, final int port, final int hostPort, final int memoryMb, final String topNamespace, final long generation, final int scratchMb, final boolean nas,
+                    final java.util.Map<String, String> env, final java.util.List<String> generated, final java.util.List<String> uses, final java.util.List<Integer> ports, final java.util.List<String> distributed, final String pullSecret, final Integer distributedQuotaMb, final Boolean distributedLocks,
+                    final String organization, final String uuid, final Boolean stateful, final Boolean initialize, final String freshState) {
+
+        this(app, index, image, port, hostPort, memoryMb, topNamespace, generation, scratchMb, nas, env, generated, uses, ports, distributed, pullSecret, distributedQuotaMb, distributedLocks, organization, uuid, stateful, initialize, freshState, null, null);
+    }
 
     /**
      * Compatibility: a replica without the fresh-state mark (an older control-plane, or one that sends it to an agent which does not announce
@@ -127,10 +177,13 @@ public record Instance(@Schema(description = "Application name", example = "shop
     }
 
     /**
-     * A replica whose collections are never null and cannot be changed, and whose {@code stateful} and {@code initialize} marks are {@code true} or absent.
+     * A replica whose collections are never null and cannot be changed, and whose {@code stateful}, {@code initialize} and {@code nameReused} marks are {@code true}
+     * or absent.
      *
      * <p>{@code freshState} only goes with {@code stateful} and {@code initialize} (a set-aside folder is meaningful only for the first start of a stateful
-     * replica), and a blank one is absent.
+     * replica), and a blank one is absent. A blank {@code stateIdentity} is absent; any other one must be well-formed ({@link #isStateIdentity(String)}).
+     *
+     * @throws IllegalArgumentException when {@code stateIdentity} is not well-formed
      */
     public Instance {
         ports = ports == null ? java.util.List.of() : java.util.List.copyOf(ports);
@@ -141,6 +194,48 @@ public record Instance(@Schema(description = "Application name", example = "shop
         stateful = Boolean.TRUE.equals(stateful) ? Boolean.TRUE : null; // false and absent are the same: stable equality and JSON
         initialize = Boolean.TRUE.equals(initialize) ? Boolean.TRUE : null;
         freshState = freshState == null || freshState.isBlank() || stateful == null || initialize == null ? null : freshState.strip();
+        stateIdentity = stateIdentity == null || stateIdentity.isBlank() ? null : requireStateIdentity(stateIdentity);
+        nameReused = Boolean.TRUE.equals(nameReused) ? Boolean.TRUE : null;
+    }
+
+    /**
+     * Whether a value is a well-formed state identity: what {@link #stateIdentity()} and {@link io.gluonify.plasma.ws.Msg.Purge#identity()} accept.
+     *
+     * @param identity the value, or null
+     * @return true for at most {@link #STATE_IDENTITY_MAX_LENGTH} letters, digits, {@code :}, {@code .}, {@code _} or {@code -}
+     */
+    public static boolean isStateIdentity(final String identity) {
+
+        return identity != null && STATE_IDENTITY.matcher(identity).matches();
+    }
+
+    /**
+     * The identity unchanged, or a refusal: the agent writes it in files and file names.
+     *
+     * @param identity the identity, not blank
+     * @return the identity
+     * @throws IllegalArgumentException when it is not a well-formed state identity
+     */
+    static String requireStateIdentity(final String identity) {
+
+        if (!isStateIdentity(identity)) {
+            throw new IllegalArgumentException("invalid state identity: at most " + STATE_IDENTITY_MAX_LENGTH + " characters among A-Z, a-z, 0-9, ':', '.', '_' and '-'");
+        }
+        return identity;
+    }
+
+    /**
+     * The same replica carrying its application's identity for the agent, which marks the replica's state with it and sets aside state marked otherwise.
+     *
+     * @param identity the application's state identity (its uuid, or {@code platform:<name>}); null or blank: none
+     * @param reused true when the application's name was used by an application deleted before it
+     * @return the copy
+     * @throws IllegalArgumentException when the identity is not well-formed
+     */
+    public Instance withIdentity(final String identity, final boolean reused) {
+
+        return new Instance(app, index, image, port, hostPort, memoryMb, topNamespace, generation, scratchMb, nas, env, generated, uses, ports, distributed, pullSecret, distributedQuotaMb,
+                distributedLocks, organization, uuid, stateful, initialize, freshState, identity, reused);
     }
 
     /**
@@ -153,7 +248,7 @@ public record Instance(@Schema(description = "Application name", example = "shop
     public Instance withState(final boolean keepsState, final boolean mayInitialize) {
 
         return new Instance(app, index, image, port, hostPort, memoryMb, topNamespace, generation, scratchMb, nas, env, generated, uses, ports, distributed, pullSecret, distributedQuotaMb,
-                distributedLocks, organization, uuid, keepsState, keepsState && mayInitialize, freshState);
+                distributedLocks, organization, uuid, keepsState, keepsState && mayInitialize, freshState, stateIdentity, nameReused);
     }
 
     /**
@@ -166,7 +261,7 @@ public record Instance(@Schema(description = "Application name", example = "shop
     public Instance withFreshState(final String identity) {
 
         return new Instance(app, index, image, port, hostPort, memoryMb, topNamespace, generation, scratchMb, nas, env, generated, uses, ports, distributed, pullSecret, distributedQuotaMb,
-                distributedLocks, organization, uuid, stateful, initialize, identity);
+                distributedLocks, organization, uuid, stateful, initialize, identity, stateIdentity, nameReused);
     }
 
     /**

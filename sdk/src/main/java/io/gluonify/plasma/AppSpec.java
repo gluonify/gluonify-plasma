@@ -8,7 +8,11 @@ import java.util.TreeMap;
 import java.util.regex.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
-/** Declaration of an application. Everything is optional except the name and the image (or the per-architecture executables): the rest is inferred. */
+/**
+ * Declaration of an application. Everything is optional except the name and the image (or the per-architecture executables): the rest is inferred.
+ *
+ * @author David CABILLIC
+ */
 @Schema(description = "Declared application.")
 public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as the subdomain", example = "shop") String name, @Schema(description = "OCI image", example = "registry.example.org/shop:1.0") String image, @Schema(description = "Replicas", example = "2") Integer replicas, @Schema(description = "Container port", example = "8080") Integer port, @Schema(description = "Memory per replica (MB)", example = "64") Integer memoryMb,
                       @Schema(description = "gluonify-top namespace whose config and secrets are injected as environment variables", example = "shop") String topNamespace,
@@ -224,6 +228,18 @@ public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as th
     public AppSpec withStateful(final Boolean value) {
 
         return new AppSpec(name, image, replicas, port, memoryMb, topNamespace, artifacts, uuid, scratchMb, nas, env, generated, uses, pin, internal, ports, role, distributed, pullSecret, distributedQuotaMb, distributedLocks, sleep, organization, provenance, artifactLevel, pythonVersion, mcp, tls, value);
+    }
+
+    /**
+     * Copy with another stable identifier: the control-plane keeps an application's first identifier on every later write of its specification.
+     *
+     * @param value The identifier (a lowercase UUID), or null for none
+     * @return The copy
+     * @throws IllegalArgumentException when the identifier is not a lowercase UUID
+     */
+    public AppSpec withUuid(final String value) {
+
+        return new AppSpec(name, image, replicas, port, memoryMb, topNamespace, artifacts, value, scratchMb, nas, env, generated, uses, pin, internal, ports, role, distributed, pullSecret, distributedQuotaMb, distributedLocks, sleep, organization, provenance, artifactLevel, pythonVersion, mcp, tls, stateful);
     }
 
     /**
