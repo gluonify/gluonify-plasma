@@ -10,9 +10,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongSupplier;
 import java.util.function.UnaryOperator;
+import java.util.logging.Logger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -33,6 +35,14 @@ public final class UsageSpool implements UsageMeter.SeqSource {
      * instance, set by Strange's process runtime for an instance that holds a calorimeter service token ({@link #defaultDir(UnaryOperator, Path)}).
      */
     public static final String DIR_VARIABLE = "GLUONIFY_USAGE_SPOOL_DIR";
+
+    /** The WARN of a {@link #DIR_VARIABLE} that names no absolute folder (the value itself is not logged). */
+    static final String NOT_ABSOLUTE = DIR_VARIABLE + " is set but does not name an absolute folder: the service's own spool folder is used";
+
+    /** Set once {@link #NOT_ABSOLUTE} was logged: one WARN per process (reset by tests). */
+    static final AtomicBoolean WARNED = new AtomicBoolean();
+
+    private static final Logger LOG = Logger.getLogger(UsageSpool.class.getName());
 
     /** A batch file name: {@code b-<ms>-<n>-<count>.jsonl}, each number at most 18 digits (it always fits a long). */
     private static final Pattern NAME = Pattern.compile("b-(\\d{1,18})-(\\d{1,18})-(\\d{1,18})\\.jsonl");
@@ -80,9 +90,10 @@ public final class UsageSpool implements UsageMeter.SeqSource {
 
     /**
      * The spool folder a service uses when its own spool property is not set: the folder of {@link #DIR_VARIABLE} when the variable holds an
-     * absolute path, otherwise {@code fallback} (the service's current default). A blank, relative or malformed value is ignored without an
-     * exception; the SDK logs nothing, so the caller logs the folder it uses at start. A service with several spools puts them in subfolders of
-     * the folder returned here, with the names it uses today.
+     * absolute path (normalised: no {@code .} nor {@code ..}), otherwise {@code fallback} (the service's current default). An unset or blank
+     * variable gives the fallback silently; a relative or malformed value gives it without an exception and with one WARN per process (the value
+     * is not logged); the caller logs the folder it uses at start. A service with several spools puts them in subfolders of the folder returned
+     * here, with the names it uses today: two spools on one folder would share its {@code seq} file and epoch.
      *
      * @param env      reads an environment variable ({@code System::getenv} in a service)
      * @param fallback the service's current default folder, returned when the variable does not name an absolute folder
@@ -94,11 +105,24 @@ public final class UsageSpool implements UsageMeter.SeqSource {
         if (value == null || value.isBlank()) {
             return fallback;
         }
+        final Path dir = absolute(value);
+        if (dir == null) {
+            if (WARNED.compareAndSet(false, true)) {
+                LOG.warning(NOT_ABSOLUTE);
+            }
+            return fallback;
+        }
+        return dir;
+    }
+
+    /** The value as a normalised absolute path, or null when it is relative or not a path. */
+    private static Path absolute(final String value) {
+
         try {
             final Path dir = Path.of(value);
-            return dir.isAbsolute() ? dir : fallback;
+            return dir.isAbsolute() ? dir.normalize() : null;
         } catch (InvalidPathException e) {
-            return fallback;
+            return null;
         }
     }
 

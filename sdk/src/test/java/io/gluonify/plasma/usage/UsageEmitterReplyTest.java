@@ -230,6 +230,20 @@ class UsageEmitterReplyTest {
     }
 
     @Test
+    void atTheCapTheShareIsTakenOffButNeverBelowTheRetryAfter() {
+
+        final Scripted t = new Scripted().then(500, UsageEmitter.Reply.NO_RETRY_AFTER, null, 8).then(503, MAX, null, 1);
+        final Rig r = rig(t, () -> 0.5);
+        r.first(); // 5 s
+        for (final long wait : new long[]{5_500, 11_000, 22_000, 44_000, 88_000, 176_000, MAX - MAX / 10}) {
+            r.waits(t, wait); // doubling with a tenth added, then the cap with a tenth taken off
+        }
+        r.waits(t, MAX - MAX / 10); // the 9th answer asks five minutes: the cap, nothing taken off
+        r.waits(t, MAX);
+        assertEquals(1, r.emitter().sent());
+    }
+
+    @Test
     void aShareOutsideZeroToOneAddsNothing() {
 
         for (final double share : new double[]{-0.1, 1.0, 7.0, Double.NaN}) {

@@ -415,7 +415,7 @@ public final class UsageEmitter {
             }
             lastStatus = reply.status();
             if (!settle(b, reply.status())) {
-                nextTry = after(now) + jittered(retryWait(reply));
+                nextTry = after(now) + jittered(retryWait(reply), asked(reply));
                 return;
             }
         }
@@ -583,17 +583,19 @@ public final class UsageEmitter {
     }
 
     /**
-     * A wait with its random share: up to {@link #JITTER} of it added, never above {@code MAX_BACKOFF} (the floor and the {@code Retry-After} are
-     * kept: the share is never taken off).
+     * A wait with its random share of up to {@link #JITTER} of it: added below the cap, never above {@code MAX_BACKOFF}; taken off at the cap, never
+     * below {@code floor}, so emitters that reach the cap together do not try again together.
      *
-     * @param wait the wait, in {@code [MIN_BACKOFF, MAX_BACKOFF]}
+     * @param wait  the wait, in {@code [MIN_BACKOFF, MAX_BACKOFF]}
+     * @param floor the shortest wait allowed: the answer's {@code Retry-After} within the bounds, or {@code MIN_BACKOFF}
      * @return the wait to apply
      */
-    private long jittered(final long wait) {
+    private long jittered(final long wait, final long floor) {
 
         final double drawn = shares.getAsDouble();
         final double share = drawn >= 0 && drawn < 1 ? drawn : 0;
-        return Math.min(MAX_BACKOFF, wait + (long) (wait * JITTER * share));
+        final long part = (long) (wait * JITTER * share);
+        return wait < MAX_BACKOFF ? Math.min(MAX_BACKOFF, wait + part) : Math.max(floor, wait - part);
     }
 
     /** {@code s} without its trailing slashes (a loop, not a regular expression anchored at the end). */
