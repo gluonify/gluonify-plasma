@@ -17,7 +17,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
-import tools.jackson.databind.DatabindException;
 import tools.jackson.databind.DeserializationFeature;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -124,7 +123,45 @@ class AppIdentityContractTest {
         assertFalse(Instance.isStateIdentity(null));
         assertFalse(Instance.isStateIdentity(""));
         assertFalse(Instance.isStateIdentity("é"));
-        assertThrows(DatabindException.class, () -> json.readValue("{\"app\":\"shop\",\"index\":0,\"stateIdentity\":\"../x\"}", Instance.class), "nor on the wire");
+    }
+
+    @Test
+    void aMalformedIdentityIsReadAndMarkedInvalid() {
+
+        final Instance read = json.readValue(json.writeValueAsString(replica()).replaceFirst("}$", ",\"stateIdentity\":\"../x\"}"), Instance.class);
+        assertEquals("../x", read.stateIdentity(), "kept as received: never read as absent");
+        assertFalse(read.identityValid(), "the agent holds this replica alone");
+        assertTrue(replica().identityValid(), "absent is valid");
+        assertTrue(replica().withIdentity(SHOP_UUID, false).identityValid());
+        assertEquals("a b", new Instance(SHOP, 0, null, 8080, 20000, 64, null, 0L, 0, false, null, null, null, null, null, null, null, null, null, null, null, null, null,
+                "a b", null).stateIdentity(), "the canonical constructor never refuses");
+    }
+
+    @Test
+    void aDesiredStateWithOneBadEntryStillReads() {
+
+        final Instance good = replica().withIdentity(SHOP_UUID, false);
+        final String goodText = json.writeValueAsString(good);
+        final String badText = goodText.replace("\"app\":\"shop\"", "\"app\":\"blog\"").replace(SHOP_UUID + "\"}", "Bad/Identity\"}");
+        final String text = "{\"t\":\"desired\",\"desired\":[" + goodText + "," + badText + "],\"controlPlanes\":[],\"purge\":["
+                + "{\"app\":\"../etc\",\"identity\":\"" + OLD_SHOP_UUID + "\",\"dryRun\":false},"
+                + "{\"app\":\"shop\",\"identity\":\"a/b\",\"dryRun\":false},"
+                + "{\"app\":\"shop\",\"identity\":\"" + OLD_SHOP_UUID + "\",\"dryRun\":false}]}";
+        final Msg.Desired read = assertInstanceOf(Msg.Desired.class, json.readValue(text, Msg.class));
+        assertEquals(List.of(good, read.desired().get(1)), read.desired(), "the good replica is intact");
+        assertEquals("blog", read.desired().get(1).app());
+        assertFalse(read.desired().get(1).identityValid());
+        assertEquals(List.of(false, false, true), read.purge().stream().map(Msg.Purge::valid).toList());
+        assertEquals(Msg.Purge.of(SHOP, OLD_SHOP_UUID, true), read.purge().get(2), "the good entry is intact");
+    }
+
+    @Test
+    void theControlPlaneAnnouncesTheFeature() {
+
+        assertEquals("app-identity", Msg.FEATURE_APP_IDENTITY);
+        assertTrue(new Msg.Welcome("n-1", List.of(Msg.FEATURE_APP_IDENTITY)).features().contains(Msg.FEATURE_APP_IDENTITY));
+        assertTrue(new Msg.Enrolled("n-1", "s", List.of(Msg.FEATURE_APP_IDENTITY)).features().contains(Msg.FEATURE_APP_IDENTITY));
+        assertFalse(new Msg.Welcome("n-1").features().contains(Msg.FEATURE_APP_IDENTITY), "an older control-plane announces nothing");
     }
 
     @Test
@@ -187,15 +224,19 @@ class AppIdentityContractTest {
     }
 
     @Test
-    void aMalformedPurgeEntryIsRefused() {
+    void aMalformedPurgeEntryIsInvalidAndRefusedToWriters() {
 
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge(null, OLD_SHOP_UUID, true));
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge("../etc", OLD_SHOP_UUID, true), "the agent builds paths from the name");
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge("Shop", OLD_SHOP_UUID, true));
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge(SHOP, null, true), "an identity is required");
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge(SHOP, " ", true));
-        assertThrows(IllegalArgumentException.class, () -> new Msg.Purge(SHOP, "a/b", false));
-        assertEquals(PLATFORM_GDOWN, new Msg.Purge("gdown", PLATFORM_GDOWN, true).identity(), "the agent, not the contract, refuses platform identities");
+        assertFalse(new Msg.Purge(null, OLD_SHOP_UUID, true).valid());
+        assertFalse(new Msg.Purge("../etc", OLD_SHOP_UUID, true).valid(), "the agent builds paths from the name");
+        assertFalse(new Msg.Purge("Shop", OLD_SHOP_UUID, true).valid());
+        assertFalse(new Msg.Purge(SHOP, null, true).valid(), "an identity is required");
+        assertFalse(new Msg.Purge(SHOP, " ", true).valid());
+        assertFalse(new Msg.Purge(SHOP, "a/b", false).valid());
+        assertTrue(new Msg.Purge(SHOP, OLD_SHOP_UUID, false).valid());
+        assertThrows(IllegalArgumentException.class, () -> Msg.Purge.of("../etc", OLD_SHOP_UUID, true));
+        assertThrows(IllegalArgumentException.class, () -> Msg.Purge.of(SHOP, "a/b", true));
+        assertEquals(new Msg.Purge(SHOP, OLD_SHOP_UUID, false), Msg.Purge.of(SHOP, OLD_SHOP_UUID, true), "of(erase = true) is dryRun false");
+        assertEquals(Boolean.TRUE, Msg.Purge.of(SHOP, OLD_SHOP_UUID, false).dryRun());
     }
 
     @Test

@@ -181,9 +181,9 @@ public record Instance(@Schema(description = "Application name", example = "shop
      * or absent.
      *
      * <p>{@code freshState} only goes with {@code stateful} and {@code initialize} (a set-aside folder is meaningful only for the first start of a stateful
-     * replica), and a blank one is absent. A blank {@code stateIdentity} is absent; any other one must be well-formed ({@link #isStateIdentity(String)}).
-     *
-     * @throws IllegalArgumentException when {@code stateIdentity} is not well-formed
+     * replica), and a blank one is absent. A blank {@code stateIdentity} is absent; any other one is kept as received, even malformed, so that one bad
+     * replica never makes a whole desired state unreadable: the agent checks {@link #identityValid()} and holds that replica alone. Writers use
+     * {@link #withIdentity(String, boolean)}, which refuses a malformed identity.
      */
     public Instance {
         ports = ports == null ? java.util.List.of() : java.util.List.copyOf(ports);
@@ -194,7 +194,7 @@ public record Instance(@Schema(description = "Application name", example = "shop
         stateful = Boolean.TRUE.equals(stateful) ? Boolean.TRUE : null; // false and absent are the same: stable equality and JSON
         initialize = Boolean.TRUE.equals(initialize) ? Boolean.TRUE : null;
         freshState = freshState == null || freshState.isBlank() || stateful == null || initialize == null ? null : freshState.strip();
-        stateIdentity = stateIdentity == null || stateIdentity.isBlank() ? null : requireStateIdentity(stateIdentity);
+        stateIdentity = stateIdentity == null || stateIdentity.isBlank() ? null : stateIdentity;
         nameReused = Boolean.TRUE.equals(nameReused) ? Boolean.TRUE : null;
     }
 
@@ -207,6 +207,18 @@ public record Instance(@Schema(description = "Application name", example = "shop
     public static boolean isStateIdentity(final String identity) {
 
         return identity != null && STATE_IDENTITY.matcher(identity).matches();
+    }
+
+    /**
+     * Whether the replica's {@link #stateIdentity()} is absent or well-formed. An agent that announces {@link io.gluonify.plasma.ws.Msg#AGENT_FEATURE_APP_IDENTITY}
+     * holds a replica for which this is false (no start, no adoption, no set-aside, no purge) and applies every other replica; it never reads a malformed
+     * identity as an absent one, which would take the path of pre-upgrade state.
+     *
+     * @return false only when an identity is present and malformed
+     */
+    public boolean identityValid() {
+
+        return stateIdentity == null || isStateIdentity(stateIdentity);
     }
 
     /**
@@ -234,8 +246,9 @@ public record Instance(@Schema(description = "Application name", example = "shop
      */
     public Instance withIdentity(final String identity, final boolean reused) {
 
+        final String checked = identity == null || identity.isBlank() ? null : requireStateIdentity(identity);
         return new Instance(app, index, image, port, hostPort, memoryMb, topNamespace, generation, scratchMb, nas, env, generated, uses, ports, distributed, pullSecret, distributedQuotaMb,
-                distributedLocks, organization, uuid, stateful, initialize, freshState, identity, reused);
+                distributedLocks, organization, uuid, stateful, initialize, freshState, checked, reused);
     }
 
     /**

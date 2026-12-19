@@ -531,6 +531,13 @@ public sealed interface Msg {
      */
     String FEATURE_ENROLL_FEATURES = "enroll-features";
 
+    /**
+     * Optional feature of the control-plane, announced in {@link Welcome} and {@link Enrolled}: it sends {@link io.gluonify.plasma.Instance#stateIdentity()} to
+     * an agent that announces {@link #AGENT_FEATURE_APP_IDENTITY}. Facing such a control-plane, the agent holds a replica that arrives without an identity
+     * instead of treating it as state from before the upgrade (an older control-plane member, during a rolling upgrade, sends none).
+     */
+    String FEATURE_APP_IDENTITY = "app-identity";
+
     /** {@code features}: see {@link #FEATURE_USAGE}; empty for an old control-plane. */
     record Welcome(String node, List<String> features) implements Msg {
         public Welcome {
@@ -642,7 +649,7 @@ public sealed interface Msg {
      * erases nothing), so a reader that loses the field never erases.
      *
      * @param app name of the deleted application
-     * @param identity state identity of the deleted application (its uuid), well-formed as {@link io.gluonify.plasma.Instance#isStateIdentity(String)} says
+     * @param identity state identity of the deleted application (its uuid); see {@link #valid()}
      * @param dryRun false: erase; true or null: list only
      * @author David CABILLIC
      */
@@ -652,22 +659,44 @@ public sealed interface Msg {
         private static final java.util.regex.Pattern APP_NAME = java.util.regex.Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
 
         /**
-         * A purge entry whose application name is a DNS label, whose identity is well-formed, and whose {@code dryRun} is never null.
+         * A purge entry as received, whose {@code dryRun} is never null. It never refuses: one malformed entry must not make the whole desired state unreadable.
+         * The agent skips an entry for which {@link #valid()} is false (skipping erases nothing); writers use {@link #of(String, String, boolean)}.
          *
          * @param app name of the deleted application
          * @param identity state identity of the deleted application
          * @param dryRun false: erase; true or null: list only
-         * @throws IllegalArgumentException when the application name is not a DNS label or the identity is not well-formed
          */
         public Purge {
 
-            if (app == null || !APP_NAME.matcher(app).matches()) {
-                throw new IllegalArgumentException("purge: invalid application name (DNS label expected)");
-            }
-            if (!io.gluonify.plasma.Instance.isStateIdentity(identity)) {
-                throw new IllegalArgumentException("purge: invalid state identity");
-            }
             dryRun = Boolean.FALSE.equals(dryRun) ? Boolean.FALSE : Boolean.TRUE;
+        }
+
+        /**
+         * A purge entry for the control-plane to send, checked.
+         *
+         * @param app name of the deleted application
+         * @param identity state identity of the deleted application
+         * @param erase true: erase; false: list only (dry run)
+         * @return the entry
+         * @throws IllegalArgumentException when the entry is not {@link #valid()}
+         */
+        public static Purge of(final String app, final String identity, final boolean erase) {
+
+            final Purge purge = new Purge(app, identity, !erase);
+            if (!purge.valid()) {
+                throw new IllegalArgumentException("purge: invalid entry (DNS label application name and well-formed state identity expected)");
+            }
+            return purge;
+        }
+
+        /**
+         * Whether the agent may act on this entry: its application name is a DNS label (the agent builds paths from it) and its identity is well-formed.
+         *
+         * @return true when the entry may be acted on; false: the agent skips it with a warning
+         */
+        public boolean valid() {
+
+            return app != null && APP_NAME.matcher(app).matches() && io.gluonify.plasma.Instance.isStateIdentity(identity);
         }
 
         /**
