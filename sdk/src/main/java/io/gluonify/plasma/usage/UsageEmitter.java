@@ -96,6 +96,12 @@ public final class UsageEmitter {
     static final String LATE_BOOKING_CONFLICT = "late-booking-conflict";
     /** The calorimeter's 503 code when part of a late batch was booked: progress was made, the backoff starts again from its floor. */
     static final String LATE_BATCH_PARTIAL = "late-batch-partial";
+    /**
+     * The consecutive {@link #LATE_BOOKING_CONFLICT} answers that wait their {@code Retry-After} without doubling; from the next one the backoff
+     * doubles as after any failure (the calorimeter also answers that code for long states: a booking held 15 min by a replica that died in its
+     * wait, counted files not readable yet, a lost {@code late/} folder until it is restored).
+     */
+    static final int SHORT_CONFLICTS = 3;
     /** The largest random share added to a wait (20 %): emitters that failed together do not try again together. */
     static final double JITTER = 0.2;
     /** The most of an error body read for its code, in bytes. */
@@ -113,6 +119,8 @@ public final class UsageEmitter {
     private final DoubleSupplier shares;
     private long nextTry;
     private long backoff;
+    /** Consecutive {@link #LATE_BOOKING_CONFLICT} answers for the head batch; any other answer resets it. */
+    private int conflicts;
     private volatile int lastStatus;
     private final AtomicLong sent = new AtomicLong();
     /** Set once a bounded close gave up: no send pass of this emitter posts again, what is left waits in the spool for the next start. */
@@ -505,10 +513,12 @@ public final class UsageEmitter {
             spool.remove(b);
             sent.addAndGet(b.lines().size());
             backoff = 0;
+            conflicts = 0;
             return true;
         }
         if (status == 400 || status == 413 || status == 422) { // the batch will never go through: dropped and counted (the seq gap shows it to the calorimeter)
             spool.drop(b);
+            conflicts = 0;
             return true;
         }
         return false; // 401, 403, 429, 5xx, unreachable: tried again later
@@ -516,10 +526,12 @@ public final class UsageEmitter {
 
     /**
      * The wait before the next try after an answer that means "later" ({@link #settle} false), before its random share; updates the doubling backoff.
-     * A {@code Retry-After} is honoured within {@code [MIN_BACKOFF, MAX_BACKOFF]}. A 503 {@link #LATE_BOOKING_CONFLICT} (another replica books the
-     * same late ids) waits the {@code Retry-After} (or {@code MIN_BACKOFF}) and leaves the backoff as it is; a 503 {@link #LATE_BATCH_PARTIAL}
-     * (part of the batch was booked) does the same and resets the backoff; any other answer doubles it, from {@code MIN_BACKOFF} to
-     * {@code MAX_BACKOFF}, and waits at least the {@code Retry-After}.
+     * A {@code Retry-After} is honoured within {@code [MIN_BACKOFF, MAX_BACKOFF]}. The first {@link #SHORT_CONFLICTS} consecutive 503
+     * {@link #LATE_BOOKING_CONFLICT} (another replica books the same late ids) wait the {@code Retry-After} (or {@code MIN_BACKOFF}) and leave the
+     * backoff as it is; from the next one the backoff doubles from the larger of itself and the {@code Retry-After}, up to {@code MAX_BACKOFF}
+     * (a long or permanent conflict backs off like a 5xx). A 503 {@link #LATE_BATCH_PARTIAL} (part of the batch was booked) waits the
+     * {@code Retry-After} and resets the backoff; any other answer doubles it, from {@code MIN_BACKOFF} to {@code MAX_BACKOFF}, and waits at
+     * least the {@code Retry-After}. Any answer but a conflict resets the count of conflicts.
      *
      * @param reply the answer
      * @return the wait in milliseconds, in {@code [MIN_BACKOFF, MAX_BACKOFF]}
@@ -528,13 +540,30 @@ public final class UsageEmitter {
 
         final long asked = asked(reply);
         if (reply.status() == 503 && LATE_BOOKING_CONFLICT.equals(reply.code())) {
-            return asked;
+            return conflictWait(asked);
         }
+        conflicts = 0;
         if (reply.status() == 503 && LATE_BATCH_PARTIAL.equals(reply.code())) {
             backoff = 0;
             return asked;
         }
         backoff = Math.max(asked, backoff == 0 ? MIN_BACKOFF : Math.min(MAX_BACKOFF, backoff * 2));
+        return backoff;
+    }
+
+    /**
+     * The wait after a {@link #LATE_BOOKING_CONFLICT}: its {@code Retry-After} for the first {@link #SHORT_CONFLICTS} in a row, then doubling.
+     *
+     * @param asked the answer's {@code Retry-After}, within the bounds
+     * @return the wait in milliseconds
+     */
+    private long conflictWait(final long asked) {
+
+        conflicts = Math.min(conflicts + 1, SHORT_CONFLICTS + 1);
+        if (conflicts <= SHORT_CONFLICTS) {
+            return asked;
+        }
+        backoff = Math.max(asked, Math.min(MAX_BACKOFF, Math.max(backoff, asked) * 2));
         return backoff;
     }
 

@@ -117,16 +117,54 @@ class UsageEmitterReplyTest {
     }
 
     @Test
-    void aLateBookingConflictWaitsItsRetryAfterWithoutDoubling() {
+    void threeLateBookingConflictsWaitTheirRetryAfterThenTheBackoffDoubles() {
 
-        final Scripted t = new Scripted().then(503, 7_000, UsageEmitter.LATE_BOOKING_CONFLICT, 6);
+        final Scripted t = new Scripted().then(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT, 10);
         final Rig r = rig(t);
         r.first();
-        for (int i = 0; i < 6; i++) {
-            r.waits(t, 7_000);
+        for (final long wait : new long[]{5_000, 5_000, 5_000, 10_000, 20_000, 40_000, 80_000, 160_000, MAX, MAX}) {
+            r.waits(t, wait);
         }
         assertEquals(0, r.spool().size(), "sent once the conflict is over");
         assertEquals(1, r.emitter().sent());
+    }
+
+    @Test
+    void anotherAnswerResetsTheCountOfConflicts() {
+
+        final Scripted t = new Scripted().then(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT, 2)
+                .then(500, UsageEmitter.Reply.NO_RETRY_AFTER, null, 1)
+                .then(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT, 4);
+        final Rig r = rig(t);
+        r.first(); // conflict 1
+        r.waits(t, 5_000); // conflict 2
+        r.waits(t, 5_000); // 500: the backoff starts at its floor, the count of conflicts is reset
+        r.waits(t, MIN); // conflict 1 again
+        r.waits(t, 5_000); // conflict 2
+        r.waits(t, 5_000); // conflict 3
+        r.waits(t, 5_000); // conflict 4: doubling from the 5 s it found
+        r.waits(t, 10_000);
+        assertEquals(1, r.emitter().sent());
+    }
+
+    @Test
+    void aSuccessResetsTheCountOfConflictsForTheNextBatch() {
+
+        final Scripted t = new Scripted().then(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT, 3);
+        final Rig r = rig(t);
+        r.first();
+        r.waits(t, 5_000);
+        r.waits(t, 5_000);
+        r.waits(t, 5_000); // 202: sent, count reset
+        assertEquals(1, r.emitter().sent());
+        r.emitter().meter().add(SHOP, UNIT, Map.of("kind", "std"), 1);
+        t.then(503, 5_000, UsageEmitter.LATE_BOOKING_CONFLICT, 3);
+        r.clock().addAndGet(60_000);
+        r.emitter().tick();
+        r.waits(t, 5_000);
+        r.waits(t, 5_000);
+        r.waits(t, 5_000);
+        assertEquals(2, r.emitter().sent());
     }
 
     @Test
