@@ -212,7 +212,8 @@ class IdentityEchoContractTest {
     void theIdentitiesCannotBeChanged() {
 
         final Msg.Redeploy redeploy = new Msg.Redeploy(SHOP, 12, ordered(SHOP, SHOP_UUID));
-        assertThrows(UnsupportedOperationException.class, () -> redeploy.identities().put(SHOP_ADMIN, ADMIN_UUID));
+        final Map<String, String> identities = redeploy.identities();
+        assertThrows(UnsupportedOperationException.class, () -> identities.put(SHOP_ADMIN, ADMIN_UUID));
         final Map<String, String> source = ordered(SHOP, SHOP_UUID);
         final Msg.TokensRequest request = new Msg.TokensRequest(7, List.of(SHOP), source);
         source.put(SHOP, ADMIN_UUID);
