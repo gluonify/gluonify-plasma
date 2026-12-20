@@ -102,6 +102,16 @@ public sealed interface Msg {
     String AGENT_FEATURE_APP_IDENTITY = "app-identity";
 
     /**
+     * Optional function of the agent, announced in {@link Hello#features()} (and {@link Enroll#features()}): it names the application identity (an
+     * {@link io.gluonify.plasma.Instance#stateIdentity()}) in its messages: the identity it starts in {@link TokensRequest#identities()} and
+     * {@link ServiceTokensRequest#identities()}, the identity a Top change was meant for in {@link Redeploy#identities()}, and, as an echo, the identity it
+     * actually read in {@link Logs#identity()}, {@link LogsChunk#identity()} and {@link InstanceReport#identity()}. Facing such an agent, an absent echo on a
+     * 200 means "the agent cannot tell which identity it read", not "older agent"; an application absent from an {@code identities} map has an unknown
+     * identity (a replica without one).
+     */
+    String AGENT_FEATURE_IDENTITY_ECHO = "identity-echo";
+
+    /**
      * Cause of a held instance in {@link State#held()}: its process exited with status 78 ({@code EX_CONFIG}, a configuration the application refuses), so the
      * agent does not start it again until its deployment changes (a new generation or specification).
      */
@@ -410,8 +420,59 @@ public sealed interface Msg {
         }
     }
 
-    /** Reply to {@link LogsRequest}: status 200 + text, 404 unknown instance, 501 not supported by this runtime, 500 error. */
-    record Logs(long id, int status, String text) implements Msg {}
+    /**
+     * Reply to {@link LogsRequest}: status 200 + text, 404 unknown instance, 501 not supported by this runtime, 500 error.
+     *
+     * <p>{@code identity} (echo, round 77): the {@link io.gluonify.plasma.Instance#stateIdentity()} of the instance whose log lines (or metrics) the agent
+     * actually read, set by an agent that announces {@link #AGENT_FEATURE_IDENTITY_ECHO} on a 200 only, and only when it can vouch that every returned line
+     * belongs to that identity; the control-plane reads it on a 200 only. Absent from an older agent; blank or malformed reads as absent; not written when
+     * absent.
+     *
+     * @param id identifier of the request
+     * @param status HTTP-like status
+     * @param text log lines or metrics, secrets masked
+     * @param identity state identity of the instance read, or null when unknown
+     * @author David CABILLIC
+     */
+    record Logs(long id, int status, String text, @JsonInclude(JsonInclude.Include.NON_NULL) String identity) implements Msg {
+
+        /**
+         * A reply as received, which never refuses: a blank or malformed identity reads as absent. Writers use {@link #withIdentity(String)}.
+         *
+         * @param id identifier of the request
+         * @param status HTTP-like status
+         * @param text log lines or metrics
+         * @param identity state identity of the instance read, or null
+         */
+        public Logs {
+
+            identity = AppIdentities.received(identity);
+        }
+
+        /**
+         * Compatibility: a reply without echo (an older agent, or an identity the agent cannot vouch for).
+         *
+         * @param id identifier of the request
+         * @param status HTTP-like status
+         * @param text log lines or metrics
+         */
+        public Logs(final long id, final int status, final String text) {
+
+            this(id, status, text, null);
+        }
+
+        /**
+         * The same reply with the identity the agent read, checked.
+         *
+         * @param echo state identity of the instance read; null or blank: unknown
+         * @return the copy
+         * @throws IllegalArgumentException when the identity is present and malformed
+         */
+        public Logs withIdentity(final String echo) {
+
+            return new Logs(id, status, text, AppIdentities.checked(echo, "logs"));
+        }
+    }
 
     /**
      * Report on an instance, requested by the control-plane (control-plane -> node): only the agent can provide it for a sleeping instance (frozen or stopped), whose process no longer
@@ -426,9 +487,96 @@ public sealed interface Msg {
      * from the cgroup (counters of a running instance, frozen included) or, for a stopped instance, last known values ({@code lastKnown} true, measured at {@code measuredAt}, ms
      * epoch); null if never measured. {@code startup}: last measured start (see {@link Startup}); {@code starts}: starts since the agent was launched;
      * {@code logs}: the last log lines (journald keeps those of a stopped instance), secrets masked; {@code at}: epoch ms of the reply.
+     *
+     * <p>{@code identity} (echo, round 77): the {@link io.gluonify.plasma.Instance#stateIdentity()} of the instance measured (state, counters, last known
+     * values, startup and log tail), set by an agent that announces {@link #AGENT_FEATURE_IDENTITY_ECHO} on a 200 only, and only when it can vouch for all of
+     * them; the control-plane reads it on a 200 only. Absent from an older agent; blank or malformed reads as absent; not written when absent.
+     *
+     * @param id identifier of the request
+     * @param status HTTP-like status
+     * @param error short failure text, or null
+     * @param instance instance name
+     * @param state active, frozen, stopped or absent
+     * @param since start of this state, epoch ms; 0 if unknown
+     * @param running whether the unit exists
+     * @param cpuSeconds cumulative CPU seconds, or null if never measured
+     * @param memoryBytes memory in bytes, or null if never measured
+     * @param lastKnown whether the counters are the last known values of a stopped instance
+     * @param measuredAt when the last known values were measured, epoch ms
+     * @param startup last measured start, or null
+     * @param starts starts since the agent was launched
+     * @param logs last log lines, secrets masked
+     * @param at epoch ms of the reply
+     * @param identity state identity of the instance measured, or null when unknown
+     * @author David CABILLIC
      */
     record InstanceReport(long id, int status, String error, String instance, String state, long since, boolean running, Double cpuSeconds, Double memoryBytes, boolean lastKnown,
-                          long measuredAt, Startup startup, long starts, List<String> logs, long at) implements Msg {}
+                          long measuredAt, Startup startup, long starts, List<String> logs, long at, @JsonInclude(JsonInclude.Include.NON_NULL) String identity) implements Msg {
+
+        /**
+         * A report as received, which never refuses: a blank or malformed identity reads as absent. Writers use {@link #withIdentity(String)}.
+         *
+         * @param id identifier of the request
+         * @param status HTTP-like status
+         * @param error short failure text, or null
+         * @param instance instance name
+         * @param state active, frozen, stopped or absent
+         * @param since start of this state, epoch ms
+         * @param running whether the unit exists
+         * @param cpuSeconds cumulative CPU seconds, or null
+         * @param memoryBytes memory in bytes, or null
+         * @param lastKnown whether the counters are last known values
+         * @param measuredAt when the last known values were measured
+         * @param startup last measured start, or null
+         * @param starts starts since the agent was launched
+         * @param logs last log lines
+         * @param at epoch ms of the reply
+         * @param identity state identity of the instance measured, or null
+         */
+        public InstanceReport {
+
+            identity = AppIdentities.received(identity);
+        }
+
+        /**
+         * Compatibility: a report without echo (an older agent, or an identity the agent cannot vouch for).
+         *
+         * @param id identifier of the request
+         * @param status HTTP-like status
+         * @param error short failure text, or null
+         * @param instance instance name
+         * @param state active, frozen, stopped or absent
+         * @param since start of this state, epoch ms
+         * @param running whether the unit exists
+         * @param cpuSeconds cumulative CPU seconds, or null
+         * @param memoryBytes memory in bytes, or null
+         * @param lastKnown whether the counters are last known values
+         * @param measuredAt when the last known values were measured
+         * @param startup last measured start, or null
+         * @param starts starts since the agent was launched
+         * @param logs last log lines
+         * @param at epoch ms of the reply
+         */
+        public InstanceReport(final long id, final int status, final String error, final String instance, final String state, final long since, final boolean running,
+                              final Double cpuSeconds, final Double memoryBytes, final boolean lastKnown, final long measuredAt, final Startup startup, final long starts,
+                              final List<String> logs, final long at) {
+
+            this(id, status, error, instance, state, since, running, cpuSeconds, memoryBytes, lastKnown, measuredAt, startup, starts, logs, at, null);
+        }
+
+        /**
+         * The same report with the identity the agent measured, checked.
+         *
+         * @param echo state identity of the instance measured; null or blank: unknown
+         * @return the copy
+         * @throws IllegalArgumentException when the identity is present and malformed
+         */
+        public InstanceReport withIdentity(final String echo) {
+
+            return new InstanceReport(id, status, error, instance, state, since, running, cpuSeconds, memoryBytes, lastKnown, measuredAt, startup, starts, logs, at,
+                    AppIdentities.checked(echo, "instance report"));
+        }
+    }
 
     /**
      * Usage of the node, requested by the control-plane (control-plane -> node) for the aggregation behind Higgs' {@code GET /usage} (gluonify-codex/plans/usage-mcp.md
@@ -478,8 +626,63 @@ public sealed interface Msg {
      */
     record LogsFollow(long id, String instance, int tail, long maxMs) implements Msg {}
 
-    /** Chunk of a follow ({@link LogsFollow}): {@code status} 200 + text (complete lines, secrets masked); {@code end} = last message of the follow (status 404/501/500 on failure). */
-    record LogsChunk(long id, int status, String text, boolean end) implements Msg {}
+    /**
+     * Chunk of a follow ({@link LogsFollow}): {@code status} 200 + text (complete lines, secrets masked); {@code end} = last message of the follow (status
+     * 404/501/500 on failure).
+     *
+     * <p>{@code identity} (echo, round 77): the {@link io.gluonify.plasma.Instance#stateIdentity()} of the unit whose lines this chunk holds, set by an agent
+     * that announces {@link #AGENT_FEATURE_IDENTITY_ECHO} on a 200 chunk when it can vouch for every line; a chunk never mixes two identities, and the agent
+     * ends the follow (status 404, {@code end}) when the followed instance's identity changes. Absent from an older agent; blank or malformed reads as absent;
+     * not written when absent.
+     *
+     * @param id identifier of the follow
+     * @param status HTTP-like status
+     * @param text complete log lines, secrets masked
+     * @param end whether this is the last message of the follow
+     * @param identity state identity of the unit read, or null when unknown
+     * @author David CABILLIC
+     */
+    record LogsChunk(long id, int status, String text, boolean end, @JsonInclude(JsonInclude.Include.NON_NULL) String identity) implements Msg {
+
+        /**
+         * A chunk as received, which never refuses: a blank or malformed identity reads as absent. Writers use {@link #withIdentity(String)}.
+         *
+         * @param id identifier of the follow
+         * @param status HTTP-like status
+         * @param text log lines
+         * @param end whether this is the last message of the follow
+         * @param identity state identity of the unit read, or null
+         */
+        public LogsChunk {
+
+            identity = AppIdentities.received(identity);
+        }
+
+        /**
+         * Compatibility: a chunk without echo (an older agent, or an identity the agent cannot vouch for).
+         *
+         * @param id identifier of the follow
+         * @param status HTTP-like status
+         * @param text log lines
+         * @param end whether this is the last message of the follow
+         */
+        public LogsChunk(final long id, final int status, final String text, final boolean end) {
+
+            this(id, status, text, end, null);
+        }
+
+        /**
+         * The same chunk with the identity of the unit the agent read, checked.
+         *
+         * @param echo state identity of the unit read; null or blank: unknown
+         * @return the copy
+         * @throws IllegalArgumentException when the identity is present and malformed
+         */
+        public LogsChunk withIdentity(final String echo) {
+
+            return new LogsChunk(id, status, text, end, AppIdentities.checked(echo, "logs chunk"));
+        }
+    }
 
     /** Stop of a follow ({@link LogsFollow}) requested by the control-plane (client gone, duration elapsed, too slow). */
     record LogsStop(long id) implements Msg {}
@@ -487,17 +690,160 @@ public sealed interface Msg {
     /** WireGuard public key of the node (sent at every connection as long as inter-node encryption is enabled): the control-plane assigns it a mesh address. */
     record WgKey(String publicKey) implements Msg {}
 
-    /** The top redeployed namespace ns (revision rev, increasing): the control-plane restarts the affected apps, one replica at a time. */
-    record Redeploy(String ns, long rev) implements Msg {}
+    /**
+     * The top redeployed namespace ns (revision rev, increasing): the control-plane restarts the affected apps, one replica at a time.
+     *
+     * <p>{@code identities} (round 77): application name -> {@link io.gluonify.plasma.Instance#stateIdentity()} of each application of namespace {@code ns}
+     * placed on the node when the agent saw the Top change, the identities the order was meant for (a namespace may be shared by several applications); set
+     * by an agent that announces {@link #AGENT_FEATURE_IDENTITY_ECHO}, taken at the Top event and kept with an unsent order. A control-plane that announces
+     * {@link #FEATURE_IDENTITY_ECHO} ignores the order for an application listed with another identity than its current one; an application not listed has an
+     * unknown identity. Absent from an older agent; entries with a blank or malformed identity are dropped on read; never null, cannot be changed, not written
+     * when empty.
+     *
+     * @param ns the Top namespace redeployed
+     * @param rev revision of the namespace, increasing
+     * @param identities identity per application of the namespace on the node; {@code null} reads as empty
+     * @author David CABILLIC
+     */
+    record Redeploy(String ns, long rev, @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> identities) implements Msg {
 
-    /** Short-lived tokens for applications of the node; id links the reply to the request. */
-    record TokensRequest(long id, List<String> apps) implements Msg {}
+        /**
+         * An order as received, which never refuses: entries with a malformed identity are dropped. Writers use {@link #withIdentities(Map)}.
+         *
+         * @param ns the Top namespace redeployed
+         * @param rev revision of the namespace
+         * @param identities identity per application; {@code null} reads as empty
+         */
+        public Redeploy {
+
+            identities = AppIdentities.receivedMap(identities);
+        }
+
+        /**
+         * Compatibility: an order without identities (an older agent).
+         *
+         * @param ns the Top namespace redeployed
+         * @param rev revision of the namespace
+         */
+        public Redeploy(final String ns, final long rev) {
+
+            this(ns, rev, null);
+        }
+
+        /**
+         * The same order with the identities it was meant for, checked: a null or blank identity is left out (unknown).
+         *
+         * @param byApp application name -> state identity
+         * @return the copy
+         * @throws IllegalArgumentException when an identity is malformed or a key is not an application name
+         */
+        public Redeploy withIdentities(final Map<String, String> byApp) {
+
+            return new Redeploy(ns, rev, AppIdentities.checkedMap(byApp, AppSpec::isName, "redeploy"));
+        }
+    }
+
+    /**
+     * Short-lived tokens for applications of the node; id links the reply to the request.
+     *
+     * <p>{@code identities} (round 77): application name -> {@link io.gluonify.plasma.Instance#stateIdentity()} the agent is starting (or renewing for) on
+     * this node, for the requested applications whose replica has one; set by an agent that announces {@link #AGENT_FEATURE_IDENTITY_ECHO}. A control-plane
+     * that announces {@link #FEATURE_IDENTITY_ECHO} issues tokens for an application only when that identity is its current one (otherwise the application is
+     * left out of the answer); an application not listed has an unknown identity and follows the by-name rules. Absent from an older agent; entries with a
+     * blank or malformed identity are dropped on read; never null, cannot be changed, not written when empty.
+     *
+     * @param id identifier linking the reply to the request
+     * @param apps application names
+     * @param identities identity per requested application; {@code null} reads as empty
+     * @author David CABILLIC
+     */
+    record TokensRequest(long id, List<String> apps, @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> identities) implements Msg {
+
+        /**
+         * A request as received, which never refuses: entries with a malformed identity are dropped. Writers use {@link #withIdentities(Map)}.
+         *
+         * @param id identifier linking the reply to the request
+         * @param apps application names
+         * @param identities identity per requested application; {@code null} reads as empty
+         */
+        public TokensRequest {
+
+            identities = AppIdentities.receivedMap(identities);
+        }
+
+        /**
+         * Compatibility: a request without identities (an older agent).
+         *
+         * @param id identifier linking the reply to the request
+         * @param apps application names
+         */
+        public TokensRequest(final long id, final List<String> apps) {
+
+            this(id, apps, null);
+        }
+
+        /**
+         * The same request with the identities the agent starts, checked: a null or blank identity is left out (unknown).
+         *
+         * @param byApp application name -> state identity
+         * @return the copy
+         * @throws IllegalArgumentException when an identity is malformed or names an application the request does not list
+         */
+        public TokensRequest withIdentities(final Map<String, String> byApp) {
+
+            return new TokensRequest(id, apps, AppIdentities.checkedMap(byApp, AppIdentities.listedIn(apps), "tokens request"));
+        }
+    }
 
     /**
      * Application-to-service tokens ({@link ServiceToken}) for applications of the node: one per service of their {@code uses} that the control-plane
      * policy covers. An older control-plane ignores this message: the agent never blocks a start on the reply.
+     *
+     * <p>{@code identities} (round 77): as {@link TokensRequest#identities()}; a control-plane that announces {@link #FEATURE_IDENTITY_ECHO} leaves an
+     * application given with another identity than its current one out of {@link ServiceTokens#tokens()}.
+     *
+     * @param id identifier linking the reply to the request
+     * @param apps application names
+     * @param identities identity per requested application; {@code null} reads as empty
+     * @author David CABILLIC
      */
-    record ServiceTokensRequest(long id, List<String> apps) implements Msg {}
+    record ServiceTokensRequest(long id, List<String> apps, @JsonInclude(JsonInclude.Include.NON_EMPTY) Map<String, String> identities) implements Msg {
+
+        /**
+         * A request as received, which never refuses: entries with a malformed identity are dropped. Writers use {@link #withIdentities(Map)}.
+         *
+         * @param id identifier linking the reply to the request
+         * @param apps application names
+         * @param identities identity per requested application; {@code null} reads as empty
+         */
+        public ServiceTokensRequest {
+
+            identities = AppIdentities.receivedMap(identities);
+        }
+
+        /**
+         * Compatibility: a request without identities (an older agent).
+         *
+         * @param id identifier linking the reply to the request
+         * @param apps application names
+         */
+        public ServiceTokensRequest(final long id, final List<String> apps) {
+
+            this(id, apps, null);
+        }
+
+        /**
+         * The same request with the identities the agent starts, checked: a null or blank identity is left out (unknown).
+         *
+         * @param byApp application name -> state identity
+         * @return the copy
+         * @throws IllegalArgumentException when an identity is malformed or names an application the request does not list
+         */
+        public ServiceTokensRequest withIdentities(final Map<String, String> byApp) {
+
+            return new ServiceTokensRequest(id, apps, AppIdentities.checkedMap(byApp, AppIdentities.listedIn(apps), "service tokens request"));
+        }
+    }
 
     /**
      * Cross-node file lock (node -> control-plane), requested by the application's mount daemon. {@code op}: "set" (set; 409 if another owner is in the way),
@@ -539,6 +885,16 @@ public sealed interface Msg {
      * instead of treating it as state from before the upgrade (an older control-plane member, during a rolling upgrade, sends none).
      */
     String FEATURE_APP_IDENTITY = "app-identity";
+
+    /**
+     * Optional feature of the control-plane, announced in {@link Welcome} and {@link Enrolled}: it checks the application identities the agent names (see
+     * {@link #AGENT_FEATURE_IDENTITY_ECHO}): it issues tokens for an application of a {@link TokensRequest} or {@link ServiceTokensRequest} only when the
+     * identity given for it is the application's current one (an application given with another identity is left out of the answer), applies a
+     * {@link Redeploy} only to the applications listed with their current identity or not listed, and relays logs and reports only when the echo is the
+     * target's identity. Facing such a control-plane, an answer to a request that carried an identity was issued for that identity; facing an older one the
+     * answer is by name, as before.
+     */
+    String FEATURE_IDENTITY_ECHO = "identity-echo";
 
     /** {@code features}: see {@link #FEATURE_USAGE}; empty for an old control-plane. */
     record Welcome(String node, List<String> features) implements Msg {

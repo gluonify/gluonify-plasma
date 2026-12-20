@@ -1,0 +1,1 @@
+{"t":"instance-report","id":23,"status":200,"error":null,"instance":"shop-0","state":"stopped","since":1734600000000,"running":false,"cpuSeconds":12.5,"memoryBytes":1024.0,"lastKnown":true,"measuredAt":1734599990000,"startup":null,"starts":2,"logs":["line 1","line 2"],"at":1734600005000,"identity":"0b6f7c1e-0000-4000-8000-000000000001"}
