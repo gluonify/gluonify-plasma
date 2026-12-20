@@ -243,7 +243,8 @@ public sealed interface Msg {
     /**
      * Running instances, ready ones (Quarkus health check UP) and the generation with which each started; also serves as a heartbeat.
      * {@code pins}: digests of the images designated by a tag that THIS node resolved (application -> {@link ImagePin}); the control-plane records the first one
-     * for the whole cluster (gluonify-codex/provenance.md § 8). Absent from an old agent: empty.
+     * for the whole cluster (gluonify-codex/provenance.md § 8). Absent from an old agent: empty. Each pin carries the state identity of the application it
+     * was resolved for ({@link ImagePin#identity()}) when the replica has one.
      *
      * <p>{@code held}: instances the agent holds stopped on purpose (instance name -> cause code, today only {@link #HELD_EXIT_78}): it does not start them again
      * until their deployment changes, and the control-plane shows them as held rather than failing. Absent from an older agent: empty; an older control-plane
@@ -715,8 +716,63 @@ public sealed interface Msg {
      * Digest of an image designated by a tag ({@code image}: the AppSpec string, {@code repository:1.0}; {@code digest}: {@code sha256:…} of the manifest).
      * In {@link State}: resolved by the node at the first start. In {@link Desired}: cluster pin (the first one reported), which every node launches by
      * {@code repository@digest} without resolving the tag any more (gluonify-codex/provenance.md § 8).
+     *
+     * <p>{@code identity}: the {@link Instance#stateIdentity()} of the application the digest was resolved for, so that the control-plane tells the pin of a
+     * deleted application from the pin of the application recreated under the same name, and records a reported pin only for the application's current
+     * identity. Absent for a replica without identity and from an older agent, which sends none; in {@link Desired}, absent unless the control-plane sends
+     * the identity the cluster pin was recorded for. Not written when absent, so an older peer reads the same bytes as before; an older reader ignores it
+     * (unknown properties are not refused on this channel).
+     *
+     * @param image the image string of the specification, a tag
+     * @param digest the {@code sha256:} digest of the manifest the tag designated
+     * @param identity state identity of the application the pin was resolved for; see {@link ImagePin#ImagePin(String, String, String)}
+     * @author David CABILLIC
      */
-    record ImagePin(String image, String digest) {}
+    record ImagePin(String image, String digest, @JsonInclude(JsonInclude.Include.NON_NULL) String identity) {
+
+        /**
+         * A pin as received, which never refuses: a blank or malformed identity (see {@link Instance#isStateIdentity(String)}) reads as absent, so one bad
+         * pin never makes a whole {@link State} unreadable (an unreadable heartbeat would make the node look down). Writers use
+         * {@link #of(String, String, String)}.
+         *
+         * @param image the image string of the specification
+         * @param digest the digest of the manifest
+         * @param identity state identity of the application, or null
+         */
+        public ImagePin {
+
+            identity = Instance.isStateIdentity(identity) ? identity : null;
+        }
+
+        /**
+         * Compatibility: a pin without identity (a replica without identity, an older agent, or a cluster pin sent without it).
+         *
+         * @param image the image string of the specification
+         * @param digest the digest of the manifest
+         */
+        public ImagePin(final String image, final String digest) {
+
+            this(image, digest, null);
+        }
+
+        /**
+         * A pin for the agent to report, checked: null or blank is a pin without identity, any other identity must be well-formed.
+         *
+         * @param image the image string of the specification
+         * @param digest the digest of the manifest
+         * @param identity state identity of the application the pin was resolved for, or null
+         * @return the pin
+         * @throws IllegalArgumentException when the identity is present and not a well-formed state identity
+         */
+        public static ImagePin of(final String image, final String digest, final String identity) {
+
+            if (identity != null && !identity.isBlank() && !Instance.isStateIdentity(identity)) {
+                throw new IllegalArgumentException("image pin: invalid state identity (at most " + Instance.STATE_IDENTITY_MAX_LENGTH
+                        + " characters among a-z, 0-9, ':', '.', '_' and '-', starting with a-z or 0-9, other than legacy and legacy-*)");
+            }
+            return new ImagePin(image, digest, identity);
+        }
+    }
 
     /** Ready storage nodes (addresses of the "store" service instances) and access token (under WireGuard, only through the tunnel). The agent downloads the {@code gluonify-rup:<sha256>} executables from there. */
     record Store(List<String> urls, String token) {}

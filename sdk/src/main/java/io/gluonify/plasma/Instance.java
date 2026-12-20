@@ -210,7 +210,8 @@ public record Instance(@Schema(description = "Application name", example = "shop
     }
 
     /**
-     * Whether a value is a well-formed state identity: what {@link #stateIdentity()} and {@link io.gluonify.plasma.ws.Msg.Purge#identity()} accept.
+     * Whether a value is a well-formed state identity: what {@link #stateIdentity()}, {@link io.gluonify.plasma.ws.Msg.Purge#identity()} and
+     * {@link io.gluonify.plasma.ws.Msg.ImagePin#identity()} accept.
      *
      * @param identity the value, or null
      * @return true for at most {@link #STATE_IDENTITY_MAX_LENGTH} lowercase letters, digits, {@code :}, {@code .}, {@code _} or {@code -}, starting with a
