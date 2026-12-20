@@ -116,7 +116,8 @@ class AppIdentityContractTest {
         assertThrows(IllegalArgumentException.class, () -> plain.withIdentity("a/b", false), "a path separator");
         assertThrows(IllegalArgumentException.class, () -> plain.withIdentity(" " + SHOP_UUID, false), "not stripped: refused");
         assertThrows(IllegalArgumentException.class, () -> plain.withIdentity("shop@old", false), "the agent's retired-uid separator");
-        assertThrows(IllegalArgumentException.class, () -> plain.withIdentity("x".repeat(Instance.STATE_IDENTITY_MAX_LENGTH + 1), false), "too long");
+        final String tooLong = "x".repeat(Instance.STATE_IDENTITY_MAX_LENGTH + 1);
+        assertThrows(IllegalArgumentException.class, () -> plain.withIdentity(tooLong, false), "too long");
         assertEquals(64, Instance.STATE_IDENTITY_MAX_LENGTH);
         assertEquals("x".repeat(64), plain.withIdentity("x".repeat(64), false).stateIdentity());
         assertEquals(PLATFORM_GDOWN, plain.withIdentity(PLATFORM_GDOWN, false).stateIdentity());

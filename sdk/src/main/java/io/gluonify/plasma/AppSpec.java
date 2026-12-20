@@ -284,7 +284,7 @@ public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as th
     public static final int DEFAULT_SCRATCH_MB = 64;
 
     /** Shape of an application name: a DNS label of at most 42 characters. */
-    private static final Pattern NAME = Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
+    private static final Pattern NAME_SHAPE = Pattern.compile("[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
     public static final int MAX_SCRATCH_MB = 2048;
 
     private static final Pattern SERVICE_NAME = Pattern.compile("\\??[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])?");
@@ -366,7 +366,7 @@ public record AppSpec(@Schema(description = "DNS label (a-z, 0-9, -); used as th
      */
     public static boolean isName(final String name) {
 
-        return name != null && NAME.matcher(name).matches();
+        return name != null && NAME_SHAPE.matcher(name).matches();
     }
 
     /**
