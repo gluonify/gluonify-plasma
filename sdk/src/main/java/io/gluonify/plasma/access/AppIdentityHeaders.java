@@ -30,7 +30,8 @@ public final class AppIdentityHeaders {
 
     /**
      * Reads the {@link #NAME_REUSED} header, failing closed: Higgs only sends {@value #NAME_REUSED_VALUE}, and any value present (a malformed one included)
-     * reads as reused, so that a name role is never honoured on a doubt.
+     * reads as reused, so that a name role is never honoured on a doubt. An absent header means "not reused" only when {@link #UUID} is present in the
+     * same response: without it (an older Higgs, an unknown identity) the reader treats the identity as unknown and honours no name role.
      *
      * @param value the header value, null when absent
      * @return true when the header is present

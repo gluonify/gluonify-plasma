@@ -81,7 +81,9 @@ class AppRolesTest {
             ok.replace(UUID, UUID.replace("-", "")), ok.replace("acme", "Acme"), ok.replace("acme", "_unassigned"), ok.replace("acme", ""),
             ok.replace("acme", "acme:x"), ok.replace("acme:", ""), ok + " ", " " + ok, ok.replace(":read", ":READ"), ok.replace("acme", "-acme"),
             "gluonify:calorimeter:alerts:appid:acme:" + UUID + ":read", "gluonify:calorimeter:alerts:appid:acme", "gluonify:charm:appid:acme:" + UUID + ":read",
-            UUID + ":developer", "x".repeat(AppRoles.MAX_LENGTH + 1)}) {
+            UUID + ":developer", "x".repeat(AppRoles.MAX_LENGTH + 1), AppRoles.calorimeterAlerts("acme", UUID) + "\n",
+            AppRoles.calorimeterAlerts("acme", UUID) + "\u0000", ok + "\n", ok.replace("acme", "acme\u0000"), ok.replace("acme", "acm\u00e9"),
+            ok.replace("acme", "\u0430cme"), ok.replace("acme", "acme\n"), ok.replace(UUID, UUID + "\n")}) {
             assertTrue(AppRoles.parse(bad).isEmpty(), String.valueOf(bad));
         }
     }

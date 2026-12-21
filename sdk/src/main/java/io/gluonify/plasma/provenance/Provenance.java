@@ -103,7 +103,7 @@ public final class Provenance {
     public static String claimedKeyId(final String token) {
         try {
             return ProvenanceStatement.parse(split(token)[0]).keyId();
-        } catch (IllegalArgumentException e) {
+        } catch (IllegalArgumentException | java.time.DateTimeException e) {
             return null;
         }
     }
@@ -189,10 +189,14 @@ public final class Provenance {
      * caller's maximum. Pure: the caller supplies the state and the clock, and applies the exemption of stored tokens (rule 1) and the version-1 rules
      * itself; a version-1 statement is always refused here, so that calling this for one fails closed. The reasons never carry the values.
      *
+     * <p><b>Preconditions of the caller</b>: it has already refused a {@code signed-at} in the future (Higgs: more than its allowed skew ahead), since
+     * this check only bounds {@code expires-at - signed-at} and {@code now} arrives moved back; and it caps {@code maxValidity} itself (Higgs: at most
+     * 1 h, decision D4; the format admits {@link ProvenanceStatement#MAX_VALIDITY}, 24 h).
+     *
      * @param statement   the verified statement
      * @param target      the application it is presented for
      * @param now         the instant of the check, already moved back by the caller's allowed clock skew
-     * @param maxValidity the longest {@code expires-at - signed-at} the caller accepts (Higgs: {@code gluonify.higgs.provenance.max-validity})
+     * @param maxValidity the longest {@code expires-at - signed-at} the caller accepts, capped by the caller (Higgs: {@code gluonify.higgs.provenance.max-validity}, at most 1 h)
      * @return the reason for the refusal, or null when the statement binds
      * @throws IllegalArgumentException when an argument is missing or {@code maxValidity} is not positive
      */

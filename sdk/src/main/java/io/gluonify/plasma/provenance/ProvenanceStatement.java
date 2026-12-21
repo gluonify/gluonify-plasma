@@ -2,9 +2,9 @@ package io.gluonify.plasma.provenance;
 
 import io.gluonify.plasma.access.AppRoles;
 import java.nio.charset.StandardCharsets;
+import java.time.DateTimeException;
 import java.time.Duration;
 import java.time.Instant;
-import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.Map;
@@ -123,7 +123,7 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
         }
         if (expiresAt == null) throw new IllegalArgumentException("provenance: expiry date missing");
         Instant expires = expiresAt.truncatedTo(ChronoUnit.SECONDS);
-        if (!expires.isAfter(signedAt) || expires.isAfter(signedAt.plus(MAX_VALIDITY))) {
+        if (!expires.isAfter(signedAt) || Duration.between(signedAt, expires).compareTo(MAX_VALIDITY) > 0) {
             throw new IllegalArgumentException("provenance: expiry must follow the signing date by at most " + MAX_VALIDITY.toHours() + " h");
         }
         return expires;
@@ -240,7 +240,7 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
     private static Instant instant(final String text, final String error) {
         try {
             return Instant.parse(text);
-        } catch (DateTimeParseException e) {
+        } catch (DateTimeException e) {
             throw new IllegalArgumentException(error);
         }
     }

@@ -184,6 +184,40 @@ class ProvenanceStatementV2Test {
     }
 
     @Test
+    void extremeSigningDateNeverThrowsADateTimeException() {
+
+        final String text = V2_UPDATE_TEXT.replace("signed-at 2026-12-21T10:00:00Z", "signed-at +1000000000-12-31T23:59:58Z")
+                .replace("expires-at 2026-12-21T10:15:00Z", "expires-at +1000000000-12-31T23:59:59Z");
+        final ProvenanceStatement s = ProvenanceStatement.parse(text.getBytes(StandardCharsets.UTF_8));
+        assertEquals(Instant.parse("+1000000000-12-31T23:59:58Z"), s.signedAt(), "the validity is compared without adding to signed-at");
+        final String token = Base64.getUrlEncoder().withoutPadding().encodeToString(text.getBytes(StandardCharsets.UTF_8)) + "." + "A".repeat(86);
+        assertEquals("bup-2026", Provenance.claimedKeyId(token));
+        final String beyond = text.replace("expires-at +1000000000-12-31T23:59:59Z", "expires-at +1000000001-01-01T00:00:00Z");
+        final byte[] beyondBytes = beyond.getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> ProvenanceStatement.parse(beyondBytes), "an instant out of range is unreadable");
+        final String beyondToken = Base64.getUrlEncoder().withoutPadding().encodeToString(beyondBytes) + "." + "A".repeat(86);
+        assertNull(Provenance.claimedKeyId(beyondToken));
+    }
+
+    @Test
+    void injectionInBindingFieldsRefused() {
+
+        for (String bad : new String[] {"acme\u0000", "acm\u00e9", "acme\n", "\u0430cme", "acme ", "ac:me"}) {
+            final byte[] org = V2_UPDATE_TEXT.replace("organization acme", "organization " + bad).getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class, () -> ProvenanceStatement.parse(org), bad);
+            final byte[] id = V2_UPDATE_TEXT.replace("identity " + UUID, "identity " + UUID.replace("0f8c", bad.substring(0, 4))).getBytes(StandardCharsets.UTF_8);
+            assertThrows(IllegalArgumentException.class, () -> ProvenanceStatement.parse(id), bad);
+            final ProvenanceStatement base = ProvenanceTest.statement();
+            final Instant expires = base.signedAt().plus(HOUR);
+            assertThrows(IllegalArgumentException.class, () -> base.bound(bad, UUID, expires), bad);
+            final String identity = UUID + bad;
+            assertThrows(IllegalArgumentException.class, () -> base.bound("acme", identity, expires), bad);
+        }
+        final byte[] trailing = V2_UPDATE_TEXT.replace("identity " + UUID, "identity " + UUID + "\n").getBytes(StandardCharsets.UTF_8);
+        assertThrows(IllegalArgumentException.class, () -> ProvenanceStatement.parse(trailing));
+    }
+
+    @Test
     void creationForm() {
 
         final ProvenanceStatement s = creation();

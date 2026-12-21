@@ -47,7 +47,7 @@ public final class AppRoles {
     /** Application or namespace name of the retired roles (the Higgs name grammar). */
     static final Pattern NAME = Pattern.compile("[a-z0-9](?:[-a-z0-9]{0,40}[a-z0-9])?");
 
-    /** Bound on the length of a retired role read back (the longest is 80 characters). */
+    /** Bound on the length of a retired role read back (the longest is 74 characters). */
     private static final int LEGACY_MAX_LENGTH = 100;
 
     private static final char SEPARATOR = ':';
