@@ -204,23 +204,23 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
      * @author David CABILLIC
      */
     private static final class Lines {
-        private final String[] lines;
+        private final String[] text;
         private int at = 1;
 
-        Lines(final String[] lines) {
-            this.lines = lines;
+        Lines(final String[] text) {
+            this.text = text;
         }
 
         /** The value of the next line, which must be {@code <key> <value>}. */
         String next(final String key) {
-            return value(lines[at++], key);
+            return value(text[at++], key);
         }
 
         /** The {@code artifact} lines from here, each architecture once. */
         Map<String, String> artifacts() {
             Map<String, String> arts = new TreeMap<>();
-            while (at < lines.length && lines[at].startsWith("artifact ")) {
-                String[] p = lines[at++].split(" ", -1);
+            while (at < text.length && text[at].startsWith("artifact ")) {
+                String[] p = text[at++].split(" ", -1);
                 if (p.length != 3 || arts.put(p[1], p[2]) != null) throw new IllegalArgumentException("provenance: unreadable artifact line");
             }
             return arts;
@@ -228,12 +228,12 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
 
         /** The {@code image} line here, if any. */
         String image() {
-            return at < lines.length && lines[at].startsWith("image ") ? next("image") : null;
+            return at < text.length && text[at].startsWith("image ") ? next("image") : null;
         }
 
         /** Lines left, the final empty one included. */
         int remaining() {
-            return lines.length - at;
+            return text.length - at;
         }
     }
 
