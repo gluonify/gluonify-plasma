@@ -20,7 +20,7 @@ import java.util.Map;
  * {@code correlationId}): set at {@link Start} (by default the first {@code correlationId}) and inherited as is by all the branches.
  * <p>
  * {@link Done}, {@link Cancel}, {@link Progress#data()}, {@link Hello#capacity()}, {@link Hello#matrix()}, {@link SkillDescriptor#requires()}, {@link Command#taskId()},
- * {@link Done#executionId()} and {@link Error#executionId()} were added without
+ * {@link Done#executionId()}, {@link Error#executionId()} and the {@code taskId} echoed by {@link Result}, {@link Progress} and {@link Cancel} were added without
  * changing {@link #PROTOCOL}: every record ignores unknown fields, and a node that does not know a frame type logs a read error and goes on.
  *
  * @author David CABILLIC
@@ -211,35 +211,144 @@ public sealed interface FermionMsg {
     /**
      * End of a task: success with a payload, or failure with a message and a machine-readable kind ({@code errorKind}).
      * {@code stepId} repeats that of the {@link Command} (optional: without it, fermion finds the step it entrusted to the node).
+     * {@code taskId} (optional, since round 79) repeats {@link Command#taskId()}: fermion drops a result whose {@code taskId} names another entry
+     * into the step than the one it waits for (a late answer of an entry the engine has left); {@code null} from a node that does not echo it,
+     * and fermion then matches the result by {@code correlationId} and {@code stepId} as before.
+     *
+     * @param correlationId       instance of the task
+     * @param globalTransactionId business transaction, or {@code null}
+     * @param action              skill of the task
+     * @param success             whether the task succeeded
+     * @param error               why it failed (readable), or {@code null}
+     * @param errorKind           machine-readable kind of the failure, or {@code null}
+     * @param payload             output variables (never {@code null})
+     * @param stepId              step of the task, or {@code null}
+     * @param taskId              entry of the engine into the step the result answers, or {@code null}
+     * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     record Result(String correlationId, String globalTransactionId, String action, boolean success, String error, String errorKind, Map<String, Object> payload,
-                  String stepId) implements FermionMsg {
+                  String stepId, String taskId) implements FermionMsg {
+
+        /**
+         * Normalises a {@code null} payload to empty.
+         *
+         * @param correlationId       instance of the task
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param success             whether the task succeeded
+         * @param error               why it failed, or {@code null}
+         * @param errorKind           kind of the failure, or {@code null}
+         * @param payload             output variables
+         * @param stepId              step of the task, or {@code null}
+         * @param taskId              entry of the engine into the step, or {@code null}
+         */
         public Result {
+
             payload = payload == null ? Map.of() : payload;
         }
 
-        public Result(final String correlationId, final String globalTransactionId, final String action, final boolean success, final String error, final String errorKind, final Map<String, Object> payload) {
-            this(correlationId, globalTransactionId, action, success, error, errorKind, payload, null);
+        /**
+         * Result without a task entry (the form of the nodes before {@code taskId}).
+         *
+         * @param correlationId       instance of the task
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param success             whether the task succeeded
+         * @param error               why it failed, or {@code null}
+         * @param errorKind           kind of the failure, or {@code null}
+         * @param payload             output variables
+         * @param stepId              step of the task, or {@code null}
+         */
+        public Result(final String correlationId, final String globalTransactionId, final String action, final boolean success, final String error,
+                      final String errorKind, final Map<String, Object> payload, final String stepId) {
+
+            this(correlationId, globalTransactionId, action, success, error, errorKind, payload, stepId, null);
         }
 
+        /**
+         * Result without step nor task entry.
+         *
+         * @param correlationId       instance of the task
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param success             whether the task succeeded
+         * @param error               why it failed, or {@code null}
+         * @param errorKind           kind of the failure, or {@code null}
+         * @param payload             output variables
+         */
+        public Result(final String correlationId, final String globalTransactionId, final String action, final boolean success, final String error,
+                      final String errorKind, final Map<String, Object> payload) {
+
+            this(correlationId, globalTransactionId, action, success, error, errorKind, payload, null, null);
+        }
+
+        /**
+         * Success without step nor task entry.
+         *
+         * @param correlationId instance of the task
+         * @param action        skill of the task
+         * @param payload       output variables
+         * @return the result
+         */
         public static Result ok(final String correlationId, final String action, final Map<String, Object> payload) {
-            return new Result(correlationId, null, action, true, null, null, payload, null);
+
+            return new Result(correlationId, null, action, true, null, null, payload, null, null);
         }
 
+        /**
+         * Failure without step nor task entry.
+         *
+         * @param correlationId instance of the task
+         * @param action        skill of the task
+         * @param error         why it failed
+         * @param errorKind     kind of the failure, or {@code null}
+         * @return the result
+         */
         public static Result failure(final String correlationId, final String action, final String error, final String errorKind) {
-            return new Result(correlationId, null, action, false, error, errorKind, null, null);
+
+            return new Result(correlationId, null, action, false, error, errorKind, null, null, null);
         }
 
-        /** Success in response to {@code command}: repeats its transaction, its action and its {@code stepId}. */
+        /**
+         * Success in response to {@code command}: repeats its transaction, its action, its {@code stepId} and its {@code taskId}.
+         *
+         * @param command the task that ended
+         * @param payload output variables
+         * @return the result
+         */
         public static Result ok(final Command command, final Map<String, Object> payload) {
-            return new Result(command.correlationId(), command.globalTransactionId(), command.action(), true, null, null, payload, command.stepId());
+
+            return new Result(command.correlationId(), command.globalTransactionId(), command.action(), true, null, null, payload, command.stepId(),
+                    command.taskId());
         }
 
-        /** Failure in response to {@code command}: repeats its transaction, its action and its {@code stepId}. */
+        /**
+         * Failure in response to {@code command}: repeats its transaction, its action, its {@code stepId} and its {@code taskId}.
+         *
+         * @param command   the task that failed
+         * @param error     why it failed
+         * @param errorKind kind of the failure, or {@code null}
+         * @return the result
+         */
         public static Result failure(final Command command, final String error, final String errorKind) {
-            return new Result(command.correlationId(), command.globalTransactionId(), command.action(), false, error, errorKind, null, command.stepId());
+
+            return new Result(command.correlationId(), command.globalTransactionId(), command.action(), false, error, errorKind, null, command.stepId(),
+                    command.taskId());
+        }
+
+        /**
+         * Acknowledgement of {@code cancel} for a task that does not run (or no longer runs) on the node: a failure of kind
+         * {@link Cancel#INTERRUPTED} that repeats its step and its {@code taskId}.
+         *
+         * @param cancel the cancellation
+         * @return the acknowledgement
+         */
+        public static Result interrupted(final Cancel cancel) {
+
+            return new Result(cancel.correlationId(), null, cancel.action(), false, cancel.reason(), Cancel.INTERRUPTED, null, cancel.stepId(),
+                    cancel.taskId());
         }
     }
 
@@ -249,7 +358,9 @@ public sealed interface FermionMsg {
      * compatible (the deadline comes from the duration announced by the skill, {@link SkillDescriptor#expectedDuration()}, or from fermion's setting).
      * {@code message} is an optional free text (readable progress); {@code data} (optional, extension E2) is a structured event (phase, tool call,
      * cost so far) that fermion keeps in the execution's timeline, bounded in size and number. An earlier fermion ignores the frame (read error
-     * logged); an earlier fermion that knows the frame ignores {@code data}.
+     * logged); an earlier fermion that knows the frame ignores {@code data}. {@code taskId} (optional, since round 79) repeats
+     * {@link Command#taskId()}: fermion ignores the heartbeat of an entry into the step it no longer waits for; {@code null} from a node that
+     * does not echo it.
      *
      * @param correlationId       instance of the task
      * @param globalTransactionId business transaction, or {@code null}
@@ -257,12 +368,13 @@ public sealed interface FermionMsg {
      * @param stepId              step of the task, or {@code null}
      * @param message             free text, or {@code null}
      * @param data                structured event, or {@code null}
+     * @param taskId              entry of the engine into the step, or {@code null}
      * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
     record Progress(String correlationId, String globalTransactionId, String action, String stepId, String message,
-                    Map<String, Object> data) implements FermionMsg {
+                    Map<String, Object> data, String taskId) implements FermionMsg {
 
         /**
          * Normalises an empty {@code data} to {@code null}: a plain heartbeat carries none.
@@ -273,6 +385,7 @@ public sealed interface FermionMsg {
          * @param stepId              step of the task, or {@code null}
          * @param message             free text, or {@code null}
          * @param data                structured event, or {@code null}
+         * @param taskId              entry of the engine into the step, or {@code null}
          */
         public Progress {
 
@@ -280,7 +393,23 @@ public sealed interface FermionMsg {
         }
 
         /**
-         * Heartbeat without structured data (the form before E2).
+         * Progress without a task entry (the form of the nodes before {@code taskId}).
+         *
+         * @param correlationId       instance of the task
+         * @param globalTransactionId business transaction, or {@code null}
+         * @param action              skill of the task
+         * @param stepId              step of the task, or {@code null}
+         * @param message             free text, or {@code null}
+         * @param data                structured event, or {@code null}
+         */
+        public Progress(final String correlationId, final String globalTransactionId, final String action, final String stepId, final String message,
+                        final Map<String, Object> data) {
+
+            this(correlationId, globalTransactionId, action, stepId, message, data, null);
+        }
+
+        /**
+         * Heartbeat without structured data nor task entry (the form before E2).
          *
          * @param correlationId       instance of the task
          * @param globalTransactionId business transaction, or {@code null}
@@ -289,22 +418,24 @@ public sealed interface FermionMsg {
          * @param message             free text, or {@code null}
          */
         public Progress(final String correlationId, final String globalTransactionId, final String action, final String stepId, final String message) {
-            this(correlationId, globalTransactionId, action, stepId, message, null);
+
+            this(correlationId, globalTransactionId, action, stepId, message, null, null);
         }
 
         /**
-         * Heartbeat in response to {@code command}: repeats its transaction, its action and its {@code stepId}.
+         * Heartbeat in response to {@code command}: repeats its transaction, its action, its {@code stepId} and its {@code taskId}.
          *
          * @param command the task in progress
          * @param message free text, or {@code null}
          * @return the heartbeat
          */
         public static Progress of(final Command command, final String message) {
+
             return of(command, message, null);
         }
 
         /**
-         * Structured progress event in response to {@code command}: repeats its transaction, its action and its {@code stepId}.
+         * Structured progress event in response to {@code command}: repeats its transaction, its action, its {@code stepId} and its {@code taskId}.
          *
          * @param command the task in progress
          * @param message free text, or {@code null}
@@ -312,7 +443,9 @@ public sealed interface FermionMsg {
          * @return the progress frame
          */
         public static Progress of(final Command command, final String message, final Map<String, Object> data) {
-            return new Progress(command.correlationId(), command.globalTransactionId(), command.action(), command.stepId(), message, data);
+
+            return new Progress(command.correlationId(), command.globalTransactionId(), command.action(), command.stepId(), message, data,
+                    command.taskId());
         }
     }
 
@@ -365,21 +498,39 @@ public sealed interface FermionMsg {
      * Order to stop the task in progress (fermion -> the node the task is assigned to; extension E3): sent when the execution is deleted,
      * abandoned or interrupted. The node stops as soon as it can and answers with a {@link Result} failure of kind {@link #INTERRUPTED}, which
      * fermion takes as the step's terminal state without resending it. {@code resumable} says that the work may be resumed later (a kill
-     * switch), so the node keeps its checkpoint.
+     * switch), so the node keeps its checkpoint. {@code taskId} (optional, since round 79) names the entry of the engine into the step to stop
+     * ({@link Command#taskId()}): the node stops that entry only, never another entry of the same step of the same instance, and its
+     * acknowledgement repeats it; {@code null} from a fermion that does not send it: the node finds the task by {@code correlationId} and
+     * {@code stepId} as before.
      *
      * @param correlationId the instance of the task
      * @param stepId        the step of the task, or {@code null}
      * @param action        the skill of the task
      * @param reason        why the task is stopped (readable)
      * @param resumable     whether the node should keep what it needs to resume
+     * @param taskId        the entry of the engine into the step to stop, or {@code null}
      * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Cancel(String correlationId, String stepId, String action, String reason, boolean resumable) implements FermionMsg {
+    record Cancel(String correlationId, String stepId, String action, String reason, boolean resumable, String taskId) implements FermionMsg {
 
         /** {@code errorKind} of the {@link Result} that acknowledges a cancelled task. */
         public static final String INTERRUPTED = "interrupted";
+
+        /**
+         * Cancellation without a task entry (the form of the fermions before {@code taskId}).
+         *
+         * @param correlationId the instance of the task
+         * @param stepId        the step of the task, or {@code null}
+         * @param action        the skill of the task
+         * @param reason        why the task is stopped
+         * @param resumable     whether the node should keep what it needs to resume
+         */
+        public Cancel(final String correlationId, final String stepId, final String action, final String reason, final boolean resumable) {
+
+            this(correlationId, stepId, action, reason, resumable, null);
+        }
     }
 
     /**

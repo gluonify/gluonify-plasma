@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -263,6 +264,157 @@ class FermionClientEndpointPlainGapsTest {
         assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "BLOCK", "stop", false)), link.connection()), "found by instance; its failure is only logged");
         task.join(30_000);
         assertFalse(task.isAlive());
+    }
+
+    // --- task entry (taskId) ---
+
+    /** A handler whose tasks run until their {@code id} is released, and that records which task each cancel reached. */
+    static final class Holding implements SkillHandler {
+        final CountDownLatch started;
+        final Map<String, CountDownLatch> releases = new ConcurrentHashMap<>();
+        final Map<String, CountDownLatch> begun = new ConcurrentHashMap<>();
+        final List<String> cancelled = new CopyOnWriteArrayList<>();
+
+        Holding(final int tasks) {
+            started = new CountDownLatch(tasks);
+        }
+
+        CountDownLatch release(final String id) {
+            return releases.computeIfAbsent(id, _ -> new CountDownLatch(1));
+        }
+
+        CountDownLatch begun(final String id) {
+            return begun.computeIfAbsent(id, _ -> new CountDownLatch(1));
+        }
+
+        @Override
+        public String action() {
+            return "HOLD";
+        }
+
+        @Override
+        public Map<String, Object> handle(final TaskContext context) throws Exception {
+            final CountDownLatch release = release(context.getString("id"));
+            begun(context.getString("id")).countDown();
+            started.countDown();
+            assertTrue(release.await(30, TimeUnit.SECONDS), "released by the test");
+            return Map.of();
+        }
+
+        @Override
+        public void onCancel(final TaskContext context, final FermionMsg.Cancel cancel) {
+            cancelled.add(context.get("id") + "<-" + cancel.taskId());
+        }
+    }
+
+    String held(final String id, final String taskId) throws Exception {
+        return mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "HOLD", Map.of("id", id), "Task_T", taskId));
+    }
+
+    String cancelOf(final String taskId) throws Exception {
+        return mapper.writeValueAsString(new FermionMsg.Cancel("c-1", "Task_T", "HOLD", "superseded", false, taskId));
+    }
+
+    /** Runs {@code frame} on its own thread, as the concurrent endpoint does, and keeps its answer. */
+    Thread onThread(final FermionClientEndpoint e, final String frame, final List<String> answers) {
+        final Thread t = new Thread(() -> answers.add(String.valueOf(e.onMessage(frame, link.connection()))));
+        t.start();
+        return t;
+    }
+
+    @Test
+    void resultsAndHeartbeatsEchoTheTaskEntryOfTheCommand() throws Exception {
+        final CountDownLatch frames = new CountDownLatch(3);
+        link.onSend = s -> frames.countDown();
+        final FermionClientEndpoint e = endpoint(Duration.ofMillis(10), handler("WORK", c -> {
+            c.progress(Map.of("phase", "gate"));
+            assertTrue(frames.await(30, TimeUnit.SECONDS), "an event and heartbeats arrive while the task runs");
+            return Map.of("done", true);
+        }), handler("KIND", c -> {
+            throw new SkillFailureException("STORAGE", "disk is gone");
+        }));
+        final String work = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "WORK", Map.of(), "Task_W", "task-1"));
+        final FermionMsg.Result done = answer(e.onMessage(work, link.connection()));
+        assertTrue(done.success());
+        assertEquals("task-1", done.taskId());
+        for (final String frame : link.sent) {
+            assertEquals("task-1", assertInstanceOf(FermionMsg.Progress.class, mapper.readValue(frame, FermionMsg.class)).taskId(), frame);
+        }
+        final String kind = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "KIND", Map.of(), "Task_K", "task-2"));
+        assertEquals("task-2", answer(e.onMessage(kind, link.connection())).taskId());
+        final String unknown = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "NONE", Map.of(), "Task_N", "task-3"));
+        assertEquals("task-3", answer(e.onMessage(unknown, link.connection())).taskId(), "the refusal of an unknown action too");
+        assertNull(answer(e.onMessage(command("KIND", "Task_K"), link.connection())).taskId(), "nothing to echo from a fermion before taskId");
+    }
+
+    @Test
+    void aCancelNamingAnEntryStopsThatEntryOnlyAndAnUnknownEntryIsAcknowledgedWithItsId() throws Exception {
+        final Holding holding = new Holding(2);
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
+        final List<String> answers = new CopyOnWriteArrayList<>();
+        final Thread old = onThread(e, held("t-old", "t-old"), answers);
+        final Thread fresh = onThread(e, held("t-new", "t-new"), answers);
+        assertTrue(holding.started.await(30, TimeUnit.SECONDS));
+        assertNull(e.onMessage(cancelOf("t-old"), link.connection()), "passed to the handler of that entry");
+        assertEquals(List.of("t-old<-t-old"), holding.cancelled, "the other entry of the same step keeps running");
+        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-gone"), link.connection()));
+        assertEquals(FermionMsg.Cancel.INTERRUPTED, ack.errorKind());
+        assertEquals("t-gone", ack.taskId(), "the acknowledgement names the entry fermion asked to stop");
+        assertEquals("Task_T", ack.stepId());
+        assertEquals(1, holding.cancelled.size(), "an entry that does not run here stops nothing else");
+        holding.release("t-old").countDown();
+        holding.release("t-new").countDown();
+        old.join(30_000);
+        fresh.join(30_000);
+        final List<String> echoed = answers.stream().map(a -> mapper.readValue(a, FermionMsg.Result.class).taskId()).sorted().toList();
+        assertEquals(List.of("t-new", "t-old"), echoed);
+    }
+
+    @Test
+    void aCancelWithoutEntryStillFindsATaskStartedWithOne() throws Exception {
+        final Holding holding = new Holding(1);
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
+        final List<String> answers = new CopyOnWriteArrayList<>();
+        final Thread task = onThread(e, held("a", "t-1"), answers);
+        assertTrue(holding.started.await(30, TimeUnit.SECONDS));
+        assertNull(e.onMessage(cancelOf(null), link.connection()), "a fermion that sends taskId on commands only");
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "HOLD", "deleted", false)), link.connection()), "by instance");
+        assertEquals(List.of("a<-null", "a<-null"), holding.cancelled);
+        holding.release("a").countDown();
+        task.join(30_000);
+        assertEquals(1, answers.size());
+    }
+
+    @Test
+    void aCancelNamingAnEntryFindsATaskStartedWithoutOneByItsStep() throws Exception {
+        final Holding holding = new Holding(1);
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
+        final List<String> answers = new CopyOnWriteArrayList<>();
+        final Thread task = onThread(e, held("a", null), answers);
+        assertTrue(holding.started.await(30, TimeUnit.SECONDS));
+        assertNull(e.onMessage(cancelOf("t-1"), link.connection()), "the command came before fermion named its entries");
+        assertEquals(List.of("a<-t-1"), holding.cancelled);
+        holding.release("a").countDown();
+        task.join(30_000);
+        assertEquals(1, answers.size());
+    }
+
+    @Test
+    void theEndOfOneTaskLeavesAnotherOfTheSameStepFindable() throws Exception {
+        final Holding holding = new Holding(2);
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
+        final List<String> answers = new CopyOnWriteArrayList<>();
+        final Thread first = onThread(e, held("a", null), answers);
+        assertTrue(holding.begun("a").await(30, TimeUnit.SECONDS));
+        final Thread later = onThread(e, held("b", null), answers);
+        assertTrue(holding.started.await(30, TimeUnit.SECONDS), "both tasks run under the same instance and step");
+        holding.release("a").countDown();
+        first.join(30_000);
+        assertNull(e.onMessage(cancelOf(null), link.connection()), "the end of the first task did not forget the second");
+        assertEquals(List.of("b<-null"), holding.cancelled);
+        holding.release("b").countDown();
+        later.join(30_000);
+        assertEquals(2, answers.size());
     }
 
     // --- the channel's own events ---

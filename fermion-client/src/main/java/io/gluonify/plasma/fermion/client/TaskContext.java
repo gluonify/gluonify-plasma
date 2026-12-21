@@ -1,5 +1,6 @@
 package io.gluonify.plasma.fermion.client;
 
+import io.gluonify.plasma.fermion.FermionMsg;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -11,7 +12,9 @@ import tools.jackson.databind.ObjectMapper;
  * or one of another type throws a clear {@link SkillFailureException} (errorKind {@code MISSING_PARAMETER} or {@code INVALID_PARAMETER});
  * {@link #optional} returns an {@link Optional}. {@link #progress(Map)} sends a structured progress event to fermion. {@link #taskId()} names the
  * engine's entry into the step (fermion keeps it across resends of that entry and mints a new one when the step is entered again): the key of a
- * side effect that must happen once per entry ({@code null} from a fermion that does not send it).
+ * side effect that must happen once per entry ({@code null} from a fermion that does not send it). {@link #ok(Map)} and
+ * {@link #failure(String, String)} build a {@code Result} that repeats the task's ids ({@code taskId} included), for code that writes its own
+ * frames instead of returning from {@link SkillHandler#handle}.
  *
  * @param globalTransactionId business transaction, or {@code null}
  * @param correlationId       instance of the task
@@ -86,6 +89,29 @@ public record TaskContext(String globalTransactionId, String correlationId, Stri
     public TaskContext withStepId(final String step) {
 
         return new TaskContext(globalTransactionId, correlationId, action, payload, mapper, step, events, taskId);
+    }
+
+    /**
+     * Success of this task, as fermion expects it: repeats its transaction, action, step and {@code taskId}.
+     *
+     * @param out output variables, or {@code null}
+     * @return the result frame
+     */
+    public FermionMsg.Result ok(final Map<String, Object> out) {
+
+        return new FermionMsg.Result(correlationId, globalTransactionId, action, true, null, null, out, stepId, taskId);
+    }
+
+    /**
+     * Failure of this task, as fermion expects it: repeats its transaction, action, step and {@code taskId}.
+     *
+     * @param error     why it failed (readable)
+     * @param errorKind machine-readable kind, or {@code null}
+     * @return the result frame
+     */
+    public FermionMsg.Result failure(final String error, final String errorKind) {
+
+        return new FermionMsg.Result(correlationId, globalTransactionId, action, false, error, errorKind, null, stepId, taskId);
     }
 
     /**

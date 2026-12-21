@@ -45,7 +45,8 @@ class FermionContractTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"auth", "hello", "hello-plain", "start", "command", "result", "result-interrupted", "progress", "progress-heartbeat",
-            "done", "cancel", "error", "command-task-id", "done-execution-id", "error-execution-id"})
+            "done", "cancel", "error", "command-task-id", "done-execution-id", "error-execution-id", "result-task-id", "progress-task-id",
+            "cancel-task-id"})
     void everyFixtureIsWrittenBackByteForByte(final String name) throws IOException {
 
         final String text = fixture(name);
@@ -83,6 +84,80 @@ class FermionContractTest {
         assertTrue(new FermionMsg.Command("c", null, RUN, null).payload().isEmpty());
         assertEquals("{\"t\":\"command\",\"correlationId\":\"c\",\"action\":\"" + RUN + "\",\"payload\":{},\"stepId\":\"s\"}",
                 json.writeValueAsString(new FermionMsg.Command("c", null, RUN, Map.of(), "s", null)), "a null taskId is left out");
+    }
+
+    @Test
+    void resultProgressAndCancelCarryTheTaskEntryWhenTheSenderEchoesIt() throws IOException {
+
+        final FermionMsg.Result result = assertInstanceOf(FermionMsg.Result.class, json.readValue(fixture("result-task-id"), FermionMsg.class));
+        assertEquals(TASK_ID, result.taskId());
+        assertEquals("Task_Run", result.stepId());
+        final FermionMsg.Progress progress = assertInstanceOf(FermionMsg.Progress.class, json.readValue(fixture("progress-task-id"), FermionMsg.class));
+        assertEquals(TASK_ID, progress.taskId());
+        assertEquals(Map.of("phase", "gate"), progress.data());
+        final FermionMsg.Cancel cancel = assertInstanceOf(FermionMsg.Cancel.class, json.readValue(fixture("cancel-task-id"), FermionMsg.class));
+        assertEquals(TASK_ID, cancel.taskId());
+        assertFalse(cancel.resumable());
+        assertEquals(cancel, json.readValue(json.writeValueAsString(cancel), FermionMsg.class), "round trip");
+    }
+
+    @Test
+    void resultProgressAndCancelWithoutTaskEntryReadAsNullAndWriteTheirFormerJson() throws IOException {
+
+        final FermionMsg.Result result = assertInstanceOf(FermionMsg.Result.class, json.readValue(fixture("result"), FermionMsg.class));
+        assertNull(result.taskId(), "a node before taskId echoes none");
+        assertEquals(result, new FermionMsg.Result("c-1", "run-7", RUN, true, null, null, result.payload(), "Task_Run"), "the eight-argument constructor");
+        assertNull(new FermionMsg.Result("c", null, RUN, true, null, null, null).taskId(), "the seven-argument constructor");
+        final FermionMsg.Progress progress = assertInstanceOf(FermionMsg.Progress.class, json.readValue(fixture("progress"), FermionMsg.class));
+        assertNull(progress.taskId());
+        assertEquals(progress, new FermionMsg.Progress("c-1", "run-7", RUN, "Task_Run", "gate", progress.data()), "the six-argument constructor");
+        final FermionMsg.Cancel cancel = assertInstanceOf(FermionMsg.Cancel.class, json.readValue(fixture("cancel"), FermionMsg.class));
+        assertNull(cancel.taskId(), "a fermion before taskId sends none");
+        assertEquals(cancel, new FermionMsg.Cancel("c-1", "Task_Run", RUN, "kill switch", true), "the five-argument constructor");
+        assertEquals("{\"t\":\"result\",\"correlationId\":\"c\",\"action\":\"" + RUN + "\",\"success\":true,\"payload\":{},\"stepId\":\"s\"}",
+                json.writeValueAsString(new FermionMsg.Result("c", null, RUN, true, null, null, null, "s", null)), "a null taskId is left out");
+        assertEquals("{\"t\":\"progress\",\"correlationId\":\"c\",\"action\":\"" + RUN + "\",\"stepId\":\"s\"}",
+                json.writeValueAsString(new FermionMsg.Progress("c", null, RUN, "s", null, null, null)));
+        assertEquals("{\"t\":\"cancel\",\"correlationId\":\"c\",\"action\":\"" + RUN + "\",\"reason\":\"r\",\"resumable\":false}",
+                json.writeValueAsString(new FermionMsg.Cancel("c", null, RUN, "r", false, null)));
+    }
+
+    @Test
+    void theAnswersToACommandEchoItsTaskEntry() {
+
+        final FermionMsg.Command command = new FermionMsg.Command("c", "g", RUN, Map.of(), "Task_Run", TASK_ID);
+        assertEquals(TASK_ID, FermionMsg.Result.ok(command, Map.of()).taskId());
+        assertEquals(TASK_ID, FermionMsg.Result.failure(command, "boom", "TRANSIENT").taskId());
+        assertEquals(TASK_ID, FermionMsg.Progress.of(command, "beat").taskId());
+        assertEquals(TASK_ID, FermionMsg.Progress.of(command, null, Map.of("phase", "gate")).taskId());
+        final FermionMsg.Command former = new FermionMsg.Command("c", "g", RUN, Map.of(), "Task_Run");
+        assertNull(FermionMsg.Result.ok(former, Map.of()).taskId(), "nothing to echo from a fermion before taskId");
+        assertNull(FermionMsg.Progress.of(former, null).taskId());
+        assertNull(FermionMsg.Result.ok("c", RUN, Map.of()).taskId());
+        assertNull(FermionMsg.Result.failure("c", RUN, "boom", null).taskId());
+    }
+
+    @Test
+    void theAcknowledgementOfACancelEchoesItsTaskEntry() {
+
+        final FermionMsg.Result ack = FermionMsg.Result.interrupted(new FermionMsg.Cancel("c", "Task_Run", RUN, "superseded", false, TASK_ID));
+        assertFalse(ack.success());
+        assertEquals(FermionMsg.Cancel.INTERRUPTED, ack.errorKind());
+        assertEquals("superseded", ack.error());
+        assertEquals("Task_Run", ack.stepId());
+        assertEquals(TASK_ID, ack.taskId());
+        assertNull(FermionMsg.Result.interrupted(new FermionMsg.Cancel("c", null, RUN, "deleted", true)).taskId());
+    }
+
+    @Test
+    void anEarlierPeerIgnoresTheEchoedTaskEntry() throws IOException {
+
+        final EarlierMsg result = json.readValue(fixture("result-task-id"), EarlierMsg.class);
+        assertEquals("Task_Run", assertInstanceOf(EarlierMsg.Result.class, result).stepId(), "a fermion before the echo reads the result");
+        final EarlierMsg progress = json.readValue(fixture("progress-task-id"), EarlierMsg.class);
+        assertEquals("gate", assertInstanceOf(EarlierMsg.Progress.class, progress).message());
+        final EarlierMsg cancel = json.readValue(fixture("cancel-task-id"), EarlierMsg.class);
+        assertEquals("Task_Run", assertInstanceOf(EarlierMsg.Cancel.class, cancel).stepId(), "a node before the echo stops the task by its step");
     }
 
     @Test
@@ -197,10 +272,11 @@ class FermionContractTest {
         assertThrows(JacksonException.class, () -> json.readValue(done, EarlierMsg.class), "an earlier node logs a read error and goes on");
     }
 
-    /** The protocol as a node built before E1 to E4 reads it. */
+    /** The protocol as an earlier peer reads it: one record per frame, with only the fields it knew. */
     @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "t")
     @JsonSubTypes({@JsonSubTypes.Type(value = EarlierMsg.Hello.class, name = "hello"), @JsonSubTypes.Type(value = EarlierMsg.Progress.class, name = "progress"),
-            @JsonSubTypes.Type(value = EarlierMsg.Command.class, name = "command")})
+            @JsonSubTypes.Type(value = EarlierMsg.Command.class, name = "command"), @JsonSubTypes.Type(value = EarlierMsg.Result.class, name = "result"),
+            @JsonSubTypes.Type(value = EarlierMsg.Cancel.class, name = "cancel")})
     sealed interface EarlierMsg {
 
         /**
@@ -231,6 +307,28 @@ class FermionContractTest {
          */
         @JsonIgnoreProperties(ignoreUnknown = true)
         record Command(String correlationId, String stepId) implements EarlierMsg {
+        }
+
+        /**
+         * The end of a task as a fermion built before the echoed {@code taskId} reads it.
+         *
+         * @param correlationId instance
+         * @param success       whether the task succeeded
+         * @param stepId        step
+         */
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Result(String correlationId, boolean success, String stepId) implements EarlierMsg {
+        }
+
+        /**
+         * The order to stop a task as a node built before the echoed {@code taskId} reads it.
+         *
+         * @param correlationId instance
+         * @param stepId        step
+         * @param resumable     whether the work may be resumed
+         */
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Cancel(String correlationId, String stepId, boolean resumable) implements EarlierMsg {
         }
     }
 

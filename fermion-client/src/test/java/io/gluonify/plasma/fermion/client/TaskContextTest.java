@@ -2,6 +2,7 @@ package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import io.gluonify.plasma.fermion.FermionMsg;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
@@ -70,6 +71,22 @@ class TaskContextTest {
         assertEquals("task-1", c.withStepId("Task_B").taskId());
         assertNull(new TaskContext("g", "c", "ACT", Map.of(), mapper, "Task_A", null).taskId());
         assertNull(ctx(Map.of()).taskId());
+    }
+
+    @Test
+    void theResultsBuiltFromTheContextRepeatItsIdsTaskEntryIncluded() {
+        final TaskContext c = new TaskContext("g", "c", "ACT", Map.of(), mapper, "Task_A", null, "task-1");
+        final FermionMsg.Result ok = c.ok(Map.of("n", 1));
+        assertTrue(ok.success());
+        assertEquals(List.of("c", "g", "ACT", "Task_A", "task-1"), List.of(ok.correlationId(), ok.globalTransactionId(), ok.action(), ok.stepId(), ok.taskId()));
+        assertEquals(Map.of("n", 1), ok.payload());
+        final FermionMsg.Result failed = c.failure("disk is gone", "STORAGE");
+        assertFalse(failed.success());
+        assertEquals("STORAGE", failed.errorKind());
+        assertEquals("disk is gone", failed.error());
+        assertEquals("task-1", failed.taskId());
+        assertTrue(ctx(Map.of()).ok(null).payload().isEmpty());
+        assertNull(ctx(Map.of()).failure("boom", null).taskId(), "nothing to echo from a fermion before taskId");
     }
 
     @Test

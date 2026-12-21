@@ -12,6 +12,7 @@ import io.smallrye.common.annotation.Blocking;
 import jakarta.inject.Inject;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -34,11 +35,22 @@ import tools.jackson.databind.ObjectMapper;
  * <p>
  * Cancellation: a {@code Cancel} reaches the handler of the running task through {@link SkillHandler#onCancel}; when the task is not running
  * here (already finished, or lost by a restart), the endpoint acknowledges it at once with a failure of kind {@code interrupted}.
+ * <p>
+ * Task entry ({@code taskId}, since round 79): every {@code Result} and {@code Progress} repeats the {@code taskId} of its {@code Command}; a
+ * running task is known by its {@code taskId} when the command carries one (by {@code correlationId} and {@code stepId} otherwise), so a
+ * {@code Cancel} that names an entry stops that entry only, even when another entry of the same step runs beside it; its acknowledgement
+ * repeats the {@code taskId}.
  */
 @WebSocketClient(path = "/ws/fermion/{nodeId}", inboundProcessingMode = InboundProcessingMode.CONCURRENT)
 public class FermionClientEndpoint {
 
     private static final String KEY_SEPARATOR = "/";
+
+    /** Prefix of the key of a task known by its entry ({@code taskId}). */
+    private static final String TASK_KEY = "task:";
+
+    /** Prefix of the key of a task known by its instance and step (a command without {@code taskId}). */
+    private static final String STEP_KEY = "step:";
 
     @Inject
     SkillHandlerRegistry registry;
@@ -55,7 +67,7 @@ public class FermionClientEndpoint {
     /** Heartbeat thread, shared by all tasks (created on the first task, never statically). */
     private volatile ScheduledExecutorService heartbeats;
 
-    /** Tasks in progress, by {@code correlationId} and {@code stepId}: where a {@code Cancel} finds its handler. */
+    /** Tasks in progress, by {@code taskId} or else by {@code correlationId} and {@code stepId}: where a {@code Cancel} finds its handler. */
     private final Map<String, Running> running = new ConcurrentHashMap<>();
 
     /** A task in progress: its handler and its context. */
@@ -105,16 +117,15 @@ public class FermionClientEndpoint {
 
     /** Passes the cancellation to the running handler, or acknowledges it when the task does not run here. */
     private String cancel(final FermionMsg.Cancel cancel) {
-        final Running task = cancel.stepId() == null
-                ? running.entrySet().stream().filter(e -> e.getKey().startsWith(cancel.correlationId() + KEY_SEPARATOR)).map(Map.Entry::getValue).findFirst()
-                        .orElse(null)
-                : running.get(key(cancel.correlationId(), cancel.stepId()));
+
+        final Running task = find(cancel);
         if (task == null) {
-            Log.infov("fermion-client=cancel correlationId={0} step={1} not running, acknowledged", cancel.correlationId(), cancel.stepId());
-            return write(new FermionMsg.Result(cancel.correlationId(), null, cancel.action(), false, cancel.reason(), FermionMsg.Cancel.INTERRUPTED, null,
-                    cancel.stepId()));
+            Log.infov("fermion-client=cancel correlationId={0} step={1} taskId={2} not running, acknowledged", cancel.correlationId(), cancel.stepId(),
+                    cancel.taskId());
+            return write(FermionMsg.Result.interrupted(cancel));
         }
-        Log.infov("fermion-client=cancel correlationId={0} action={1} resumable={2}", cancel.correlationId(), cancel.action(), cancel.resumable());
+        Log.infov("fermion-client=cancel correlationId={0} action={1} taskId={2} resumable={3}", cancel.correlationId(), cancel.action(), cancel.taskId(),
+                cancel.resumable());
         try {
             task.handler().onCancel(task.context(), cancel);
         }
@@ -124,8 +135,33 @@ public class FermionClientEndpoint {
         return null;
     }
 
-    private static String key(final String correlationId, final String stepId) {
-        return correlationId + KEY_SEPARATOR + (stepId == null ? "" : stepId);
+    /**
+     * The running task a {@code Cancel} names: by its entry when the cancel carries a {@code taskId} (a task started without one is then found by
+     * its step, never a task of another entry), else the first task of the instance and step (of the instance when the step is absent).
+     */
+    private Running find(final FermionMsg.Cancel cancel) {
+
+        final Running entry = cancel.taskId() == null ? null : running.get(TASK_KEY + cancel.taskId());
+        if (entry != null) {
+            return entry;
+        }
+        return running.values().stream()
+                .filter(r -> cancel.taskId() == null || r.context().taskId() == null)
+                .filter(r -> Objects.equals(cancel.correlationId(), r.context().correlationId()))
+                .filter(r -> cancel.stepId() == null || cancel.stepId().equals(r.context().stepId()))
+                .findFirst()
+                .orElse(null);
+    }
+
+    /** Key of a running task: its entry when the command names one, else its instance and step. */
+    private static String key(final FermionMsg.Command command) {
+
+        return command.taskId() != null ? TASK_KEY + command.taskId() : stepKey(command.correlationId(), command.stepId());
+    }
+
+    private static String stepKey(final String correlationId, final String stepId) {
+
+        return STEP_KEY + correlationId + KEY_SEPARATOR + (stepId == null ? "" : stepId);
     }
 
     /** Schedules the heartbeats of {@code command}; {@code null} if disabled. */
@@ -178,8 +214,9 @@ public class FermionClientEndpoint {
         }
         final TaskContext context = new TaskContext(command.globalTransactionId(), command.correlationId(), command.action(), command.payload(), mapper,
                 command.stepId(), data -> sendEvent(command, data, connection), command.taskId());
-        final String key = key(command.correlationId(), command.stepId());
-        running.put(key, new Running(handler, context));
+        final String key = key(command);
+        final Running task = new Running(handler, context);
+        running.put(key, task);
         try {
             final Map<String, Object> out = handler.handle(context);
             return FermionMsg.Result.ok(command, out);
@@ -193,7 +230,7 @@ public class FermionClientEndpoint {
             return failure(command, e.getMessage() == null ? e.getClass().getName() : e.getMessage(), null);
         }
         finally {
-            running.remove(key);
+            running.remove(key, task);
         }
     }
 
