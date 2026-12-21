@@ -1,0 +1,57 @@
+{
+  "description": "Provenance statement vectors (gluonify-codex/provenance.md section 2), versions 1 and 2. Ed25519 is deterministic: the key of test 1 of RFC 8032 (a published test key, never a real one) gives exactly these tokens. Checked by gluonify-plasma ProvenanceStatementV2Test and by gluonify-chamber scripts/test-lib-provenance.sh (openssl pkeyutl -sign -rawin).",
+  "key": {
+    "rfc": "RFC 8032 section 7.1, TEST 1",
+    "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+    "publicHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+    "pkcs8DerPrefixHex": "302e020100300506032b657004220420",
+    "spkiDerPrefixHex": "302a300506032b6570032100"
+  },
+  "vectors": [
+    {
+      "name": "v1-artifacts",
+      "description": "Version 1, two executables: byte-identical to the vector of 2026-10-11 (ProvenanceTest.VECTOR).",
+      "version": 1,
+      "app": "shop",
+      "artifacts": {
+        "amd64": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "arm64": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "key": "bup-2026",
+      "signedAt": "2026-10-11T20:00:00Z",
+      "statement": "gluonify-provenance 1\napp shop\nartifact amd64 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nartifact arm64 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nkey bup-2026\nsigned-at 2026-10-11T20:00:00Z\n",
+      "token": "Z2x1b25pZnktcHJvdmVuYW5jZSAxCmFwcCBzaG9wCmFydGlmYWN0IGFtZDY0IGFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKYXJ0aWZhY3QgYXJtNjQgYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYgprZXkgYnVwLTIwMjYKc2lnbmVkLWF0IDIwMjYtMTAtMTFUMjA6MDA6MDBaCg._7kIBsZDPJQkTHA0QUa7Wi3IWPyNTsoWWTJtun8tgL_F9Vb-PovIZmhreB7wAo_DmEiTZhLCxZ4qJdQw8vMABA"
+    },
+    {
+      "name": "v2-update-artifacts",
+      "description": "Version 2, update of an existing application: organization and uuid, 15-minute validity (Bup's default).",
+      "version": 2,
+      "app": "shop",
+      "organization": "acme",
+      "identity": "0f8c4d2e-5b6a-4c3d-9e8f-1a2b3c4d5e6f",
+      "artifacts": {
+        "amd64": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "arm64": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "key": "bup-2026",
+      "signedAt": "2026-12-21T10:00:00Z",
+      "expiresAt": "2026-12-21T10:15:00Z",
+      "statement": "gluonify-provenance 2\napp shop\norganization acme\nidentity 0f8c4d2e-5b6a-4c3d-9e8f-1a2b3c4d5e6f\nartifact amd64 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nartifact arm64 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\nkey bup-2026\nsigned-at 2026-12-21T10:00:00Z\nexpires-at 2026-12-21T10:15:00Z\n",
+      "token": "Z2x1b25pZnktcHJvdmVuYW5jZSAyCmFwcCBzaG9wCm9yZ2FuaXphdGlvbiBhY21lCmlkZW50aXR5IDBmOGM0ZDJlLTViNmEtNGMzZC05ZThmLTFhMmIzYzRkNWU2ZgphcnRpZmFjdCBhbWQ2NCBhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhCmFydGlmYWN0IGFybTY0IGJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmJiYmIKa2V5IGJ1cC0yMDI2CnNpZ25lZC1hdCAyMDI2LTEyLTIxVDEwOjAwOjAwWgpleHBpcmVzLWF0IDIwMjYtMTItMjFUMTA6MTU6MDBaCg.DXNP5yZ06IRA5FdVrgfkLIOlX-BoUQRpsnyWAoCNZHiqqcNLCfg1ZtcDdhvhgrX_Q3UNg9ZWWbjV4Vg4DnXOBA"
+    },
+    {
+      "name": "v2-creation-image",
+      "description": "Version 2, creation form: no organization, identity '-', an image digest, one-hour validity (Higgs' default maximum).",
+      "version": 2,
+      "app": "shop",
+      "organization": "-",
+      "identity": "-",
+      "image": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "key": "bup-1a2b3c4d5e6f",
+      "signedAt": "2026-12-21T10:00:00Z",
+      "expiresAt": "2026-12-21T11:00:00Z",
+      "statement": "gluonify-provenance 2\napp shop\norganization -\nidentity -\nimage sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\nkey bup-1a2b3c4d5e6f\nsigned-at 2026-12-21T10:00:00Z\nexpires-at 2026-12-21T11:00:00Z\n",
+      "token": "Z2x1b25pZnktcHJvdmVuYW5jZSAyCmFwcCBzaG9wCm9yZ2FuaXphdGlvbiAtCmlkZW50aXR5IC0KaW1hZ2Ugc2hhMjU2OmFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWEKa2V5IGJ1cC0xYTJiM2M0ZDVlNmYKc2lnbmVkLWF0IDIwMjYtMTItMjFUMTA6MDA6MDBaCmV4cGlyZXMtYXQgMjAyNi0xMi0yMVQxMTowMDowMFoK.ZUQU0V7RtLUSygg_fxIqEujrpOiJz-kYyhTm7sESH8aBuIyeoCbxOWxXKobduW29Gj9ZtBczJt1EgxWKI8ebAw"
+    }
+  ]
+}

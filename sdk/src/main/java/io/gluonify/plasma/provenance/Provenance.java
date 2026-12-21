@@ -1,5 +1,6 @@
 package io.gluonify.plasma.provenance;
 
+import io.gluonify.plasma.access.AppRoles;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -11,6 +12,8 @@ import java.security.PublicKey;
 import java.security.Signature;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Map;
@@ -91,7 +94,11 @@ public final class Provenance {
     }
 
     /**
-     * Key identifier claimed by the token, read WITHOUT verification (to choose the public key); never to be used for a decision. Null if unreadable.
+     * Key identifier claimed by the token (either statement version), read WITHOUT verification (to choose the public key); never to be used for a
+     * decision. Null if unreadable.
+     *
+     * @param token the token
+     * @return the claimed key identifier, or null
      */
     public static String claimedKeyId(final String token) {
         try {
@@ -136,6 +143,78 @@ public final class Provenance {
         if (d == null) return "image without digest (@sha256:…)";
         if (!d.equals(s.imageDigest())) return "digest of the image not covered by the statement";
         return null;
+    }
+
+    /**
+     * The application a version-2 statement is presented for, as Higgs knows it when it checks the request.
+     *
+     * @param organization the organization of the resulting specification (the stored one for an update, the body's for a creation), null or
+     *                     {@value AppRoles#NO_ORGANIZATION} when none; kept as its segment
+     * @param identity     the uuid of the existing application for an update (null when it has none: refused); ignored for a creation
+     * @param creation     true when no application exists under the name: the request creates it
+     * @author David CABILLIC
+     */
+    public record Target(String organization, String identity, boolean creation) {
+
+        /** Normalises the organization to its segment. */
+        public Target {
+            organization = AppRoles.organizationSegment(organization);
+        }
+
+        /**
+         * Target of a request that creates the application.
+         *
+         * @param organization the body's organization, null when none
+         * @return the target
+         */
+        public static Target creating(final String organization) {
+            return new Target(organization, null, true);
+        }
+
+        /**
+         * Target of a request that changes an existing application.
+         *
+         * @param organization its stored organization, null when none
+         * @param identity     its uuid
+         * @return the target
+         */
+        public static Target updating(final String organization, final String identity) {
+            return new Target(organization, identity, false);
+        }
+    }
+
+    /**
+     * Does a version-2 statement bind to the application it is presented for (provenance.md § 5, rule 2)? Checked in this order: the organization, the
+     * identity ({@value ProvenanceStatement#CREATION} only for a creation, the existing uuid for an update), the expiry, and the validity against the
+     * caller's maximum. Pure: the caller supplies the state and the clock, and applies the exemption of stored tokens (rule 1) and the version-1 rules
+     * itself; a version-1 statement is always refused here, so that calling this for one fails closed. The reasons never carry the values.
+     *
+     * @param statement   the verified statement
+     * @param target      the application it is presented for
+     * @param now         the instant of the check, already moved back by the caller's allowed clock skew
+     * @param maxValidity the longest {@code expires-at - signed-at} the caller accepts (Higgs: {@code gluonify.higgs.provenance.max-validity})
+     * @return the reason for the refusal, or null when the statement binds
+     * @throws IllegalArgumentException when an argument is missing or {@code maxValidity} is not positive
+     */
+    public static String bindingMismatch(final ProvenanceStatement statement, final Target target, final Instant now, final Duration maxValidity) {
+        if (statement == null || target == null || now == null || maxValidity == null || maxValidity.isNegative() || maxValidity.isZero()) {
+            throw new IllegalArgumentException("provenance: binding check without statement, target, instant or positive maximum validity");
+        }
+        if (statement.version() != ProvenanceStatement.V2) return "a statement of version 1 binds no organization, identity nor expiry";
+        if (!statement.organization().equals(target.organization())) return "the statement is for another organization";
+        String identity = identityMismatch(statement.identity(), target);
+        if (identity != null) return identity;
+        if (statement.expiresAt().isBefore(now)) return "the statement has expired";
+        if (Duration.between(statement.signedAt(), statement.expiresAt()).compareTo(maxValidity) > 0) return "the statement is valid for longer than allowed";
+        return null;
+    }
+
+    private static String identityMismatch(final String identity, final Target target) {
+        boolean creationForm = ProvenanceStatement.CREATION.equals(identity);
+        if (target.creation()) return creationForm ? null : "the statement is for another application identity";
+        if (creationForm) return "the creation form (identity -) is only accepted when the request creates the application";
+        if (target.identity() == null) return "the application has no identity to bind to";
+        return identity.equals(target.identity()) ? null : "the statement is for another application identity";
     }
 
     /** SHA-256 (lowercase) of an executable reference {@code url#sha256=<hex>}, or null. */
