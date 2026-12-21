@@ -120,10 +120,12 @@ public final class TestBeans {
         }
     }
 
-    /** Skill that waits for its lock (observable heartbeats). */
+    /** Skill that waits for its lock (observable heartbeats); counts its runs per task entry and tells when one has ended. */
     @ApplicationScoped
     public static class Wait implements SkillHandler {
         static volatile java.util.concurrent.CountDownLatch GATE = new java.util.concurrent.CountDownLatch(0);
+        static volatile java.util.concurrent.CountDownLatch ENDED = new java.util.concurrent.CountDownLatch(0);
+        static final Map<String, java.util.concurrent.atomic.AtomicInteger> RUNS = new java.util.concurrent.ConcurrentHashMap<>();
 
         @Override
         public String action() {
@@ -132,8 +134,14 @@ public final class TestBeans {
 
         @Override
         public Map<String, Object> handle(final TaskContext context) throws Exception {
-            GATE.await(10, java.util.concurrent.TimeUnit.SECONDS);
-            return Map.of();
+            RUNS.computeIfAbsent(String.valueOf(context.taskId()), _ -> new java.util.concurrent.atomic.AtomicInteger()).incrementAndGet();
+            try {
+                GATE.await(10, java.util.concurrent.TimeUnit.SECONDS);
+                return Map.of("taskId", String.valueOf(context.taskId()));
+            }
+            finally {
+                ENDED.countDown();
+            }
         }
     }
 

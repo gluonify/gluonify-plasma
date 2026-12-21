@@ -28,18 +28,27 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import tools.jackson.databind.ObjectMapper;
 
 /**
  * Permanent connection to gluonify-fermion and workflow submission API. A node can submit, run tasks (beans
  * {@link SkillHandler}), or both. Automatic reconnection; the {@code Start} messages emitted during a disconnection wait in a bounded queue.
  * The connection is closed when the application stops ({@link ShutdownEvent}), and never reopened after.
+ * <p>
+ * Everything a running task sends goes through the connection held NOW ({@link #sendProgress}, {@link #sendResult}), not the one its
+ * command came on: a task that spans a reconnection keeps beating on the new connection, and its result, when it ends while the node is
+ * disconnected, waits in a bounded queue replayed right after the next {@code Hello}, followed by one heartbeat per task still running.
+ *
+ * @author David CABILLIC
  */
 @ApplicationScoped
 public class FermionClient {
 
     private static final Duration PING_TIMEOUT = Duration.ofSeconds(5);
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
+    /** Bound on sending one task result under the lock: a stalled connection must not hold the reconnection back. */
+    private static final Duration RESULT_SEND_TIMEOUT = Duration.ofSeconds(30);
     private static final String ERROR_SINK = "workflow-error-sink";
     private static final String DONE_SINK = "workflow-done-sink";
 
@@ -74,6 +83,10 @@ public class FermionClient {
     private final Object lock = new Object();
     private final Object urlLock = new Object();
     private final Deque<FermionMsg.Start> pending = new ArrayDeque<>();
+    /** Results of tasks that ended while disconnected. Guarded by {@code lock}. */
+    private final ResultQueue results = new ResultQueue();
+    /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */
+    private final AtomicReference<Supplier<List<String>>> runningBeats = new AtomicReference<>();
     private final AtomicReference<WebSocketClientConnection> connection = new AtomicReference<>();
     private final AtomicReference<BiConsumer<String, String>> errorSink = new AtomicReference<>();
     private final AtomicReference<BiConsumer<String, Map<String, Object>>> doneSink = new AtomicReference<>();
@@ -146,6 +159,31 @@ public class FermionClient {
     public int pendingCount() {
         synchronized (lock) {
             return pending.size();
+        }
+    }
+
+    /**
+     * Number of task results waiting for the reconnection (tasks that ended while the node was disconnected).
+     *
+     * @return the count
+     */
+    public int queuedResultCount() {
+
+        synchronized (lock) {
+            return results.size();
+        }
+    }
+
+    /**
+     * Number of task results dropped since start-up because the result queue was full ({@code result-queue-size},
+     * {@code result-queue-bytes}): fermion sends those tasks again once its result deadline passes.
+     *
+     * @return the count
+     */
+    public long droppedResultCount() {
+
+        synchronized (lock) {
+            return results.dropped();
         }
     }
 
@@ -280,6 +318,9 @@ public class FermionClient {
             if (!pending.isEmpty()) {
                 Log.warnv("fermion-client=shutdown node={0} pending={1} not submitted", identity.id(), pending.size());
             }
+            if (!results.isEmpty()) {
+                Log.warnv("fermion-client=shutdown node={0} results={1} not delivered", identity.id(), results.size());
+            }
             final WebSocketClientConnection current = connection.getAndSet(null);
             if (current == null) {
                 return;
@@ -304,6 +345,7 @@ public class FermionClient {
         if (current != null && current.isOpen()) {
             try {
                 current.sendPing(Buffer.buffer("fermion")).await().atMost(PING_TIMEOUT);
+                flush(current);
                 return;
             }
             catch (final Exception e) {
@@ -335,7 +377,10 @@ public class FermionClient {
         }
     }
 
-    /** Attempts a connection (a new connector); on success: {@code Auth}, {@code Hello}, then replay of the queue. Nothing once the application stops. */
+    /**
+     * Attempts a connection (a new connector); on success: {@code Auth}, {@code Hello}, the task results queued during the outage, the queued
+     * {@code Start}s, then one heartbeat per task still running. Nothing once the application stops.
+     */
     void connect() {
         synchronized (lock) {
             if (closing || isConnected()) {
@@ -364,7 +409,9 @@ public class FermionClient {
                 opened.sendTextAndAwait(mapper.writeValueAsString(hello()));
                 connection.set(opened);
                 Log.infov("fermion-client=connected node={0} url={1}", identity.id(), url);
+                replayResults(opened);
                 replay(opened);
+                beatRunning(opened);
             }
             catch (final Exception e) {
                 Log.errorv("fermion-client=connect node={0} url={1} error={2}", identity.id(), url, e.getMessage());
@@ -375,11 +422,155 @@ public class FermionClient {
         }
     }
 
-    private void replay(final WebSocketClientConnection target) throws Exception {
+    private void replay(final WebSocketClientConnection target) {
         FermionMsg.Start next;
         while ((next = pending.peekFirst()) != null) {
             target.sendTextAndAwait(mapper.writeValueAsString(next));
             pending.pollFirst();
+        }
+    }
+
+    /** Sends the task results queued during the outage, oldest first; each leaves the queue once sent. Under {@code lock}. */
+    private void replayResults(final WebSocketClientConnection target) {
+
+        final int queued = results.size();
+        ResultQueue.Queued next;
+        while ((next = results.peek()) != null) {
+            sendBounded(target, next.frame());
+            results.poll();
+        }
+        if (queued > 0) {
+            Log.infov("fermion-client=results-replayed node={0} count={1}", identity.id(), queued);
+        }
+    }
+
+    /** Sends a result frame, bounded: a send that does not complete in time fails like a closed connection (the result stays queued). */
+    private static void sendBounded(final WebSocketClientConnection target, final String frame) {
+
+        target.sendText(frame).await().atMost(RESULT_SEND_TIMEOUT);
+    }
+
+    /** One heartbeat per task still running, so that fermion keeps them where they run instead of sending them again. */
+    private void beatRunning(final WebSocketClientConnection target) {
+
+        final Supplier<List<String>> beats = runningBeats.get();
+        if (beats == null) {
+            return;
+        }
+        for (final String beat : beats.get()) {
+            target.sendTextAndAwait(beat);
+        }
+    }
+
+    /**
+     * Sends what a failed replay left queued (results, then {@code Start}s) on a connection that answered its ping; a failure leaves the rest
+     * queued for the next attempt.
+     */
+    private void flush(final WebSocketClientConnection target) {
+
+        synchronized (lock) {
+            if (results.isEmpty() && pending.isEmpty()) {
+                return;
+            }
+            try {
+                replayResults(target);
+                replay(target);
+            }
+            catch (final RuntimeException e) {
+                Log.warnv("fermion-client=flush node={0} error={1}, kept for the next attempt", identity.id(), e.getMessage());
+            }
+        }
+    }
+
+    /**
+     * Tells the client where the heartbeat frames of the running tasks come from (the endpoint, on its first command): one of each is sent
+     * right after every {@code Hello}.
+     *
+     * @param beats the frames, one per running task
+     */
+    void watchRunning(final Supplier<List<String>> beats) {
+
+        runningBeats.set(beats);
+    }
+
+    /**
+     * Sends a frame of a running task (a heartbeat or an event) on the connection held now; such a frame is never queued: after a reconnection
+     * each running task beats again right after the {@code Hello}.
+     *
+     * @param frame the serialized {@code Progress}
+     * @return true when it was sent, false when the node is disconnected or the send failed
+     */
+    boolean sendProgress(final String frame) {
+
+        final WebSocketClientConnection current = connection.get();
+        if (frame == null || current == null || !current.isOpen()) {
+            return false;
+        }
+        try {
+            current.sendTextAndAwait(frame);
+            return true;
+        }
+        catch (final RuntimeException e) {
+            Log.debugv("fermion-client=progress node={0} error={1}", identity.id(), e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Sends the {@code Result} of a task on the connection held now, after any result still queued; while disconnected (or when the send
+     * fails) it is queued, bounded ({@code result-queue-size}, {@code result-queue-bytes}), and replayed right after the next {@code Hello}.
+     * Once the application stops it is dropped with a WARN.
+     *
+     * @param result the result
+     * @param frame  its serialized form
+     */
+    void sendResult(final FermionMsg.Result result, final String frame) {
+
+        synchronized (lock) {
+            final WebSocketClientConnection current = connection.get();
+            if (!closing && current != null && current.isOpen()) {
+                try {
+                    replayResults(current);
+                    sendBounded(current, frame);
+                    return;
+                }
+                catch (final RuntimeException e) {
+                    Log.warnv("fermion-client=result correlationId={0} taskId={1} error={2}, queued", result.correlationId(), result.taskId(), e.getMessage());
+                }
+            }
+            if (closing) {
+                Log.warnv("fermion-client=shutdown correlationId={0} taskId={1} result not delivered", result.correlationId(), result.taskId());
+                return;
+            }
+            results.add(ResultQueue.Queued.of(result, frame), config.resultQueueSize(), config.resultQueueBytes().asLongValue());
+            Log.infov("fermion-client=result-queued correlationId={0} taskId={1} queued={2}", result.correlationId(), result.taskId(), results.size());
+        }
+    }
+
+    /**
+     * Whether the result of this task entry waits for the reconnection: a command fermion sends again for it must not run it again, the
+     * replay answers it.
+     *
+     * @param taskId the entry
+     * @return true when its result is queued
+     */
+    boolean resultQueued(final String taskId) {
+
+        synchronized (lock) {
+            return results.holds(taskId);
+        }
+    }
+
+    /**
+     * Drops the queued results of the task a {@code Cancel} names: fermion no longer waits for them.
+     *
+     * @param cancel the cancel
+     * @return how many were dropped
+     */
+    int cancelQueued(final FermionMsg.Cancel cancel) {
+
+        synchronized (lock) {
+            return results.cancel(cancel);
         }
     }
 

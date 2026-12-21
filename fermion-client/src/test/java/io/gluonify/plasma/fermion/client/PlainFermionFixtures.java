@@ -1,5 +1,6 @@
 package io.gluonify.plasma.fermion.client;
 
+import io.quarkus.runtime.configuration.MemorySize;
 import io.quarkus.websockets.next.WebSocketClientConnection;
 import io.quarkus.websockets.next.WebSocketConnector;
 import io.smallrye.mutiny.Uni;
@@ -11,6 +12,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
+import tools.jackson.databind.ObjectMapper;
 
 /** Hand-made stand-ins for the CDI and WebSocket types the Fermion client talks to, so that its logic runs without a server. */
 final class PlainFermionFixtures {
@@ -38,6 +41,8 @@ final class PlainFermionFixtures {
                 case "nodeId" -> "0";
                 case "selfUrl" -> Optional.<String>empty();
                 case "queueSize" -> 2;
+                case "resultQueueSize" -> 100;
+                case "resultQueueBytes" -> new MemorySize(java.math.BigInteger.valueOf(1L << 24));
                 case "reconnectInterval" -> "10s";
                 case "heartbeatInterval" -> Duration.ZERO;
                 case "capacity" -> capacity;
@@ -45,6 +50,28 @@ final class PlainFermionFixtures {
                 default -> throw new UnsupportedOperationException(m.getName());
             };
         });
+    }
+
+    /**
+     * A client wired by hand: the configuration with the overrides, no skill, connectors handing out {@code next[0]}, the token {@code token}
+     * gives.
+     */
+    static FermionClient client(final Map<String, Object> overrides, final Link[] next, final List<String> calls, final ObjectMapper mapper,
+                                final Supplier<String> token) {
+        final FermionClient c = new FermionClient();
+        c.config = config(overrides);
+        c.identity = new NodeIdentity();
+        c.identity.config = c.config;
+        c.identity.applicationName = "orders";
+        final SkillHandlerRegistry registry = new SkillHandlerRegistry();
+        registry.handlers = instance(List.of());
+        registry.index();
+        c.registry = registry;
+        c.usages = instance(List.of());
+        c.tokens = instance(List.<FermionTokenProvider>of(token::get));
+        c.connectorFactory = connectors(next, calls);
+        c.mapper = mapper;
+        return c;
     }
 
     /** An {@code Instance} that iterates over, and resolves to, these beans. */
@@ -86,6 +113,15 @@ final class PlainFermionFixtures {
                     sent.add((String) a[0]);
                     onSend.accept((String) a[0]);
                     yield null;
+                }
+                case "sendText" -> {
+                    if (sendFailures > 0) {
+                        sendFailures--;
+                        yield Uni.createFrom().failure(new IllegalStateException("send failed"));
+                    }
+                    sent.add((String) a[0]);
+                    onSend.accept((String) a[0]);
+                    yield Uni.createFrom().voidItem();
                 }
                 case "sendPing" -> pingFails ? Uni.createFrom().failure(new IllegalStateException("no pong")) : Uni.createFrom().voidItem();
                 case "close" -> {

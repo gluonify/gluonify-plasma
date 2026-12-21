@@ -1,5 +1,6 @@
 package io.gluonify.plasma.fermion.client;
 
+import io.quarkus.runtime.configuration.MemorySize;
 import io.smallrye.config.ConfigMapping;
 import io.smallrye.config.WithDefault;
 import java.time.Duration;
@@ -55,6 +56,24 @@ public interface FermionClientConfig {
     /** Maximum number of {@code Start} messages kept during a disconnection. */
     @WithDefault("100")
     int queueSize();
+
+    /**
+     * Maximum number of task {@code Result}s kept while disconnected, replayed after the next {@code Hello}; past it the oldest is dropped
+     * (WARN, {@link FermionClient#droppedResultCount()}). {@code 0}: none kept.
+     *
+     * @return the bound
+     */
+    @WithDefault("100")
+    int resultQueueSize();
+
+    /**
+     * Maximum total size of the task {@code Result}s kept while disconnected (UTF-8 size of the frames); past it the oldest is dropped, and a
+     * single result larger than it is dropped at once.
+     *
+     * @return the bound
+     */
+    @WithDefault("16M")
+    MemorySize resultQueueBytes();
 
     /** Period of the ping and reconnection task. */
     @WithDefault("10s")

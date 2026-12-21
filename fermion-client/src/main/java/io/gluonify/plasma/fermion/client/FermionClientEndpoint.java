@@ -11,6 +11,7 @@ import io.quarkus.websockets.next.WebSocketClientConnection;
 import io.smallrye.common.annotation.Blocking;
 import jakarta.inject.Inject;
 import java.time.Duration;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -40,6 +41,14 @@ import tools.jackson.databind.ObjectMapper;
  * running task is known by its {@code taskId} when the command carries one (by {@code correlationId} and {@code stepId} otherwise), so a
  * {@code Cancel} that names an entry stops that entry only, even when another entry of the same step runs beside it; its acknowledgement
  * repeats the {@code taskId}.
+ * <p>
+ * Reconnection: everything a running task sends (heartbeats, events, its {@code Result}) goes through {@link FermionClient}'s connection of the
+ * moment, not the one its command came on; a result that ends during an outage waits in the client's bounded queue and follows the next
+ * {@code Hello}. A command fermion sends again for an entry ({@code taskId}) that still runs here, or whose result waits in that queue, is not
+ * run a second time: a heartbeat answers it (the queued result follows the {@code Hello}). A {@code Cancel} for a task whose result is queued
+ * drops that result and is acknowledged as for a task that does not run here.
+ *
+ * @author David CABILLIC
  */
 @WebSocketClient(path = "/ws/fermion/{nodeId}", inboundProcessingMode = InboundProcessingMode.CONCURRENT)
 public class FermionClientEndpoint {
@@ -70,13 +79,20 @@ public class FermionClientEndpoint {
     /** Tasks in progress, by {@code taskId} or else by {@code correlationId} and {@code stepId}: where a {@code Cancel} finds its handler. */
     private final Map<String, Running> running = new ConcurrentHashMap<>();
 
-    /** A task in progress: its handler and its context. */
-    private record Running(SkillHandler handler, TaskContext context) {
+    /** A task in progress: its handler, its context and its heartbeat frame ({@code null} if it could not be written). */
+    private record Running(SkillHandler handler, TaskContext context, String beat) {
     }
 
+    /**
+     * Handles one frame from fermion: runs a {@code Command} (its result goes through the client, see the class comment), passes a
+     * {@code Cancel}, relays {@code Error} and {@code Done}.
+     *
+     * @param raw the frame
+     * @return the immediate answer (the acknowledgement of a {@code Cancel} for a task that does not run here), {@code null} for none
+     */
     @OnTextMessage
     @Blocking
-    public String onMessage(final String raw, final WebSocketClientConnection connection) {
+    public String onMessage(final String raw) {
         final FermionMsg msg;
         try {
             msg = mapper.readValue(raw, FermionMsg.class);
@@ -95,7 +111,10 @@ public class FermionClientEndpoint {
                 yield null;
             }
             case final FermionMsg.Cancel cancel -> cancel(cancel);
-            case final FermionMsg.Command command -> run(command, connection);
+            case final FermionMsg.Command command -> {
+                run(command);
+                yield null;
+            }
             case FermionMsg.Auth _, FermionMsg.Hello _, FermionMsg.Start _, FermionMsg.Result _, FermionMsg.Progress _ -> {
                 Log.warnv("fermion-client=unexpected frame type={0}", msg.getClass().getSimpleName());
                 yield null;
@@ -103,15 +122,81 @@ public class FermionClientEndpoint {
         };
     }
 
-    private String run(final FermionMsg.Command command, final WebSocketClientConnection connection) {
-        final ScheduledFuture<?> beat = startHeartbeat(command, connection);
+    /**
+     * Runs a command and sends its result through the client; nothing when the same entry already runs here or its result is queued. The
+     * task stays registered until its result is sent or queued, so a resend in between finds it.
+     */
+    private void run(final FermionMsg.Command command) {
+
+        client.watchRunning(this::beats);
+        final SkillHandler handler = registry.get(command.action());
+        if (handler == null) {
+            Log.warnv("fermion-client=command action={0} no handler", command.action());
+            deliver(failure(command, "No handler for action " + command.action(), "NO_HANDLER"));
+            return;
+        }
+        final TaskContext context = new TaskContext(command.globalTransactionId(), command.correlationId(), command.action(), command.payload(), mapper,
+                command.stepId(), data -> sendEvent(command, data), command.taskId());
+        final Running task = new Running(handler, context, write(FermionMsg.Progress.of(command, null)));
+        final String key = key(command);
+        if (!register(key, task, command)) {
+            return;
+        }
+        final ScheduledFuture<?> heartbeat = startHeartbeat(command, task.beat());
         try {
-            return write(execute(command, connection));
+            final FermionMsg.Result result = execute(command, task);
+            stop(heartbeat);
+            deliver(result);
         }
         finally {
-            if (beat != null) {
-                beat.cancel(false);
-            }
+            stop(heartbeat);
+            running.remove(key, task);
+        }
+    }
+
+    /**
+     * Registers a task about to run. A task known by its entry is refused when that entry already runs here (fermion sent the command again,
+     * typically after a reconnection: answered by a heartbeat) or when its result waits for the reconnection.
+     */
+    private boolean register(final String key, final Running task, final FermionMsg.Command command) {
+
+        if (command.taskId() == null) {
+            running.put(key, task);
+            return true;
+        }
+        if (running.putIfAbsent(key, task) != null) {
+            Log.infov("fermion-client=command correlationId={0} taskId={1} already running here, not started again", command.correlationId(),
+                    command.taskId());
+            client.sendProgress(task.beat());
+            return false;
+        }
+        if (client.resultQueued(command.taskId())) {
+            running.remove(key, task);
+            Log.infov("fermion-client=command correlationId={0} taskId={1} result queued, follows the hello", command.correlationId(), command.taskId());
+            return false;
+        }
+        return true;
+    }
+
+    /** The heartbeat frame of every task running now (sent by the client right after each {@code Hello}). */
+    private List<String> beats() {
+
+        return running.values().stream().map(Running::beat).filter(Objects::nonNull).toList();
+    }
+
+    private static void stop(final ScheduledFuture<?> heartbeat) {
+
+        if (heartbeat != null) {
+            heartbeat.cancel(false);
+        }
+    }
+
+    /** Sends a result through the client (queued while disconnected). */
+    private void deliver(final FermionMsg.Result result) {
+
+        final String frame = write(result);
+        if (frame != null) {
+            client.sendResult(result, frame);
         }
     }
 
@@ -120,6 +205,10 @@ public class FermionClientEndpoint {
 
         final Running task = find(cancel);
         if (task == null) {
+            final int dropped = client.cancelQueued(cancel);
+            if (dropped > 0) {
+                Log.infov("fermion-client=cancel correlationId={0} taskId={1} queued results dropped={2}", cancel.correlationId(), cancel.taskId(), dropped);
+            }
             Log.infov("fermion-client=cancel correlationId={0} step={1} taskId={2} not running, acknowledged", cancel.correlationId(), cancel.stepId(),
                     cancel.taskId());
             return write(FermionMsg.Result.interrupted(cancel));
@@ -164,25 +253,17 @@ public class FermionClientEndpoint {
         return STEP_KEY + correlationId + KEY_SEPARATOR + (stepId == null ? "" : stepId);
     }
 
-    /** Schedules the heartbeats of {@code command}; {@code null} if disabled. */
-    private ScheduledFuture<?> startHeartbeat(final FermionMsg.Command command, final WebSocketClientConnection connection) {
+    /** Schedules the heartbeats of {@code command} on the client's current connection (skipped while disconnected); {@code null} if disabled. */
+    private ScheduledFuture<?> startHeartbeat(final FermionMsg.Command command, final String frame) {
+
         final Duration every = config.heartbeatInterval();
-        if (every == null || every.isZero() || every.isNegative() || connection == null) {
-            return null;
-        }
-        final String frame = write(FermionMsg.Progress.of(command, null));
-        if (frame == null) {
+        if (every == null || every.isZero() || every.isNegative() || frame == null) {
             return null;
         }
         final long millis = every.toMillis();
         return scheduler().scheduleAtFixedRate(() -> {
-            try {
-                if (connection.isOpen()) {
-                    connection.sendTextAndAwait(frame);
-                }
-            }
-            catch (final RuntimeException e) {
-                Log.debugv("fermion-client=progress correlationId={0} error={1}", command.correlationId(), e.getMessage());
+            if (!client.sendProgress(frame)) {
+                Log.debugv("fermion-client=progress correlationId={0} not sent (not connected)", command.correlationId());
             }
         }, millis, millis, TimeUnit.MILLISECONDS);
     }
@@ -206,19 +287,10 @@ public class FermionClientEndpoint {
         return s;
     }
 
-    private FermionMsg.Result execute(final FermionMsg.Command command, final WebSocketClientConnection connection) {
-        final SkillHandler handler = registry.get(command.action());
-        if (handler == null) {
-            Log.warnv("fermion-client=command action={0} no handler", command.action());
-            return failure(command, "No handler for action " + command.action(), "NO_HANDLER");
-        }
-        final TaskContext context = new TaskContext(command.globalTransactionId(), command.correlationId(), command.action(), command.payload(), mapper,
-                command.stepId(), data -> sendEvent(command, data, connection), command.taskId());
-        final String key = key(command);
-        final Running task = new Running(handler, context);
-        running.put(key, task);
+    private static FermionMsg.Result execute(final FermionMsg.Command command, final Running task) {
+
         try {
-            final Map<String, Object> out = handler.handle(context);
+            final Map<String, Object> out = task.handler().handle(task.context());
             return FermionMsg.Result.ok(command, out);
         }
         catch (final SkillFailureException e) {
@@ -229,23 +301,13 @@ public class FermionClientEndpoint {
             Log.errorv(e, "fermion-client=task correlationId={0} action={1} error={2}", command.correlationId(), command.action(), e.getMessage());
             return failure(command, e.getMessage() == null ? e.getClass().getName() : e.getMessage(), null);
         }
-        finally {
-            running.remove(key, task);
-        }
     }
 
-    /** Sends a structured progress event of {@code command}; dropped (logged) when the connection is gone. */
-    private void sendEvent(final FermionMsg.Command command, final Map<String, Object> data, final WebSocketClientConnection connection) {
-        final String frame = write(FermionMsg.Progress.of(command, null, data));
-        if (frame == null || connection == null || !connection.isOpen()) {
+    /** Sends a structured progress event of {@code command} on the client's current connection; dropped (logged) while disconnected. */
+    private void sendEvent(final FermionMsg.Command command, final Map<String, Object> data) {
+
+        if (!client.sendProgress(write(FermionMsg.Progress.of(command, null, data)))) {
             Log.debugv("fermion-client=progress correlationId={0} dropped (not connected)", command.correlationId());
-            return;
-        }
-        try {
-            connection.sendTextAndAwait(frame);
-        }
-        catch (final RuntimeException e) {
-            Log.debugv("fermion-client=progress correlationId={0} error={1}", command.correlationId(), e.getMessage());
         }
     }
 

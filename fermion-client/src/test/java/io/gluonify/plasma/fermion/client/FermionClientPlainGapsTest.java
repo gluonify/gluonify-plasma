@@ -1,6 +1,5 @@
 package io.gluonify.plasma.fermion.client;
 
-import static io.gluonify.plasma.fermion.client.PlainFermionFixtures.config;
 import static io.gluonify.plasma.fermion.client.PlainFermionFixtures.instance;
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -32,20 +31,7 @@ class FermionClientPlainGapsTest {
     }
 
     FermionClient client(final Map<String, Object> overrides) {
-        final FermionClient c = new FermionClient();
-        c.config = config(overrides);
-        c.identity = new NodeIdentity();
-        c.identity.config = c.config;
-        c.identity.applicationName = "orders";
-        final SkillHandlerRegistry registry = new SkillHandlerRegistry();
-        registry.handlers = instance(List.of());
-        registry.index();
-        c.registry = registry;
-        c.usages = instance(List.of());
-        c.tokens = instance(List.<FermionTokenProvider>of(() -> token));
-        c.connectorFactory = PlainFermionFixtures.connectors(next, connectorCalls);
-        c.mapper = mapper;
-        return c;
+        return PlainFermionFixtures.client(overrides, next, connectorCalls, mapper, () -> token);
     }
 
     FermionClient active() {
@@ -378,6 +364,107 @@ class FermionClientPlainGapsTest {
         c.reconnect();
         assertTrue(c.isConnected());
         assertEquals(2, second.sent.size());
+    }
+
+    // --- task results and heartbeats across a reconnection ---
+
+    static FermionMsg.Result result(final String taskId) {
+        return FermionMsg.Result.ok(new FermionMsg.Command("c-" + taskId, null, "A", Map.of(), "S", taskId), Map.of());
+    }
+
+    void send(final FermionClient c, final String taskId) {
+        final FermionMsg.Result r = result(taskId);
+        c.sendResult(r, mapper.writeValueAsString(r));
+    }
+
+    List<String> resultIds(final PlainFermionFixtures.Link on) {
+        return on.sent.stream().map(f -> mapper.readValue(f, FermionMsg.class)).filter(FermionMsg.Result.class::isInstance)
+                .map(m -> ((FermionMsg.Result) m).taskId()).toList();
+    }
+
+    @Test
+    void aResultThatCannotBeSentIsQueuedAndFollowsTheNextHello() {
+        final FermionClient c = active();
+        c.connect();
+        first.sendFailures = 1;
+        send(c, "t-1");
+        assertEquals(1, c.queuedResultCount());
+        first.open = false;
+        final PlainFermionFixtures.Link second = new PlainFermionFixtures.Link("c-2");
+        next[0] = second;
+        c.connect();
+        assertEquals(List.of("t-1"), resultIds(second));
+        assertInstanceOf(FermionMsg.Hello.class, mapper.readValue(second.sent.get(1), FermionMsg.class));
+        assertEquals(0, c.queuedResultCount());
+    }
+
+    @Test
+    void queuedResultsGoOutFirstWhenTheConnectionWorksAgain() {
+        final FermionClient c = active();
+        c.connect();
+        first.open = false;
+        send(c, "t-1");
+        first.open = true;
+        send(c, "t-2");
+        assertEquals(List.of("t-1", "t-2"), resultIds(first), "in order");
+        assertEquals(0, c.queuedResultCount());
+    }
+
+    @Test
+    void aReplayThatFailsKeepsTheRestAndTheNextPingFlushesIt() {
+        final FermionClient c = active();
+        send(c, "t-1");
+        send(c, "t-2");
+        final int[] failures = {2};
+        first.onSend = f -> {
+            if (f.contains("\"result\"") && failures[0]-- > 0) {
+                throw new IllegalStateException("send failed");
+            }
+        };
+        c.connect();
+        assertTrue(c.isConnected(), "the connection stands, the replay failed");
+        assertEquals(2, c.queuedResultCount());
+        c.reconnect();
+        assertEquals(2, c.queuedResultCount(), "a flush that fails keeps them for the next attempt");
+        c.reconnect();
+        assertEquals(0, c.queuedResultCount());
+        assertEquals(List.of("t-1", "t-1", "t-1", "t-2"), resultIds(first), "the link records the two failed attempts too");
+    }
+
+    @Test
+    void theResultQueueIsBoundedAndCountsWhatItDrops() {
+        final FermionClient c = client(Map.of("url", Optional.of("ws://localhost:1"), "resultQueueSize", 2));
+        send(c, "t-1");
+        send(c, "t-2");
+        send(c, "t-3");
+        assertEquals(2, c.queuedResultCount());
+        assertEquals(1, c.droppedResultCount());
+        c.connect();
+        assertEquals(List.of("t-2", "t-3"), resultIds(first), "the oldest was dropped");
+    }
+
+    @Test
+    void theRunningTasksBeatRightAfterTheHelloAndAProgressNeedsAConnection() {
+        final FermionClient c = active();
+        assertFalse(c.sendProgress("{\"t\":\"progress\"}"), "not connected");
+        c.watchRunning(() -> List.of("{\"beat\":1}", "{\"beat\":2}"));
+        c.connect();
+        assertEquals(List.of("{\"beat\":1}", "{\"beat\":2}"), first.sent.subList(2, 4));
+        assertFalse(c.sendProgress(null));
+        assertTrue(c.sendProgress("{\"beat\":3}"));
+        first.sendFailures = 1;
+        assertFalse(c.sendProgress("{\"beat\":4}"), "a failed send is reported, not thrown");
+        assertEquals("{\"beat\":3}", first.sent.getLast());
+    }
+
+    @Test
+    void theShutdownDropsTheResultsThatComeAfterIt() {
+        final FermionClient c = active();
+        send(c, "t-1");
+        c.onStop(null);
+        send(c, "t-2");
+        assertEquals(1, c.queuedResultCount(), "the result after the stop is not kept");
+        assertTrue(first.sent.isEmpty());
     }
 
     // --- shutdown ---
