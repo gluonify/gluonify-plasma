@@ -467,6 +467,65 @@ class FermionClientPlainGapsTest {
         assertTrue(first.sent.isEmpty());
     }
 
+    // --- a connection whose sends never complete ---
+
+    FermionClient bounded() {
+        return client(Map.of("url", Optional.of("ws://localhost:1"), "sendTimeout", java.time.Duration.ofMillis(200)));
+    }
+
+    @Test
+    void aStalledConnectionFailsEverySendWithinTheBound() {
+        final FermionClient c = bounded();
+        c.watchRunning(() -> List.of("{\"beat\":1}"));
+        c.connect();
+        first.stalls = true;
+        assertTimeout(java.time.Duration.ofSeconds(10), () -> {
+            send(c, "t-1");
+            c.startWorkflow("w1", "c1", Map.of());
+            c.announceUsage();
+            assertFalse(c.sendProgress("{\"beat\":2}"));
+        });
+        assertEquals(1, c.queuedResultCount(), "the result waits for the next connection");
+        assertEquals(1, c.pendingCount(), "the start too");
+        assertEquals(4, first.stalled.get());
+    }
+
+    @Test
+    void aConnectionThatStallsBeforeItsHelloIsNotKept() {
+        final FermionClient c = bounded();
+        first.stalls = true;
+        assertTimeout(java.time.Duration.ofSeconds(10), c::connect);
+        assertFalse(c.isConnected());
+    }
+
+    @Test
+    void aStallAfterTheHelloEndsTheAttemptAndTheNextPingFlushes() {
+        final FermionClient c = bounded();
+        c.watchRunning(() -> List.of("{\"beat\":1}"));
+        send(c, "t-1");
+        first.onSend = f -> first.stalls = f.contains("hello") || first.stalls;
+        assertTimeout(java.time.Duration.ofSeconds(10), c::connect);
+        assertTrue(c.isConnected(), "the hello went out");
+        assertEquals(1, c.queuedResultCount(), "the replay timed out: kept");
+        first.stalls = false;
+        c.reconnect();
+        assertEquals(0, c.queuedResultCount());
+    }
+
+    @Test
+    void theStopIsNotHeldBackByASendStalledUnderTheLock() throws Exception {
+        final FermionClient c = active();
+        c.connect();
+        first.stalls = true;
+        final Thread stalled = new Thread(() -> c.startWorkflow("w1", "c1", Map.of()));
+        stalled.start();
+        Waits.until("the start is stalled under the lock", () -> first.stalled.get() == 1, java.time.Duration.ofSeconds(10));
+        assertTimeout(java.time.Duration.ofSeconds(10), () -> c.onStop(null));
+        stalled.join(10_000);
+        assertFalse(stalled.isAlive(), "closing the connection failed the stalled send");
+        assertEquals(CLOSED_ONCE, first.events);
+    }
+
     // --- shutdown ---
 
     @Test

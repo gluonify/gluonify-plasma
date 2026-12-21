@@ -43,6 +43,7 @@ final class PlainFermionFixtures {
                 case "queueSize" -> 2;
                 case "resultQueueSize" -> 100;
                 case "resultQueueBytes" -> new MemorySize(java.math.BigInteger.valueOf(1L << 24));
+                case "sendTimeout" -> Duration.ofSeconds(30);
                 case "reconnectInterval" -> "10s";
                 case "heartbeatInterval" -> Duration.ZERO;
                 case "capacity" -> capacity;
@@ -86,7 +87,10 @@ final class PlainFermionFixtures {
         });
     }
 
-    /** A connection that records what is sent; {@code open} and {@code failures} drive its behaviour. */
+    /**
+     * A connection that records what is sent; {@code open} and {@code failures} drive its behaviour; while {@code stalls}, a send never
+     * completes until the link is closed (a peer that stopped reading), and {@code stalled} counts the sends waiting so.
+     */
     static final class Link {
         final String id;
         volatile boolean open = true;
@@ -96,6 +100,9 @@ final class PlainFermionFixtures {
         final List<String> sent = new CopyOnWriteArrayList<>();
         final List<String> events = new CopyOnWriteArrayList<>();
         volatile Consumer<String> onSend = s -> { };
+        volatile boolean stalls;
+        final java.util.concurrent.atomic.AtomicInteger stalled = new java.util.concurrent.atomic.AtomicInteger();
+        final java.util.concurrent.CompletableFuture<Void> closed = new java.util.concurrent.CompletableFuture<>();
 
         Link(final String id) {
             this.id = id;
@@ -105,16 +112,11 @@ final class PlainFermionFixtures {
             return (WebSocketClientConnection) Proxy.newProxyInstance(PlainFermionFixtures.class.getClassLoader(), new Class<?>[]{WebSocketClientConnection.class}, (p, m, a) -> switch (m.getName()) {
                 case "id" -> id;
                 case "isOpen" -> open;
-                case "sendTextAndAwait" -> {
-                    if (sendFailures > 0) {
-                        sendFailures--;
-                        throw new IllegalStateException("send failed");
-                    }
-                    sent.add((String) a[0]);
-                    onSend.accept((String) a[0]);
-                    yield null;
-                }
                 case "sendText" -> {
+                    if (stalls) {
+                        stalled.incrementAndGet();
+                        yield Uni.createFrom().completionStage(closed);
+                    }
                     if (sendFailures > 0) {
                         sendFailures--;
                         yield Uni.createFrom().failure(new IllegalStateException("send failed"));
@@ -126,6 +128,7 @@ final class PlainFermionFixtures {
                 case "sendPing" -> pingFails ? Uni.createFrom().failure(new IllegalStateException("no pong")) : Uni.createFrom().voidItem();
                 case "close" -> {
                     events.add("close");
+                    closed.completeExceptionally(new IllegalStateException("connection closed"));
                     yield closeFails ? Uni.createFrom().failure(new IllegalStateException("already dead")) : Uni.createFrom().voidItem();
                 }
                 case "toString" -> "Link[" + id + "]";

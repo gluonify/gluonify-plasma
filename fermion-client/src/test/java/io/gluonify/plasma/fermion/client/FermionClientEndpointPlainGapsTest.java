@@ -547,6 +547,64 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
+    void aResentCommandOfAnEntryThatAlreadySucceededIsAnsweredWithTheSameResult() throws Exception {
+        final List<String> runs = new CopyOnWriteArrayList<>();
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("ECHO", c -> {
+            runs.add(c.taskId());
+            return Map.of("n", runs.size());
+        }));
+        final String withEntry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_1", "t-done"));
+        final FermionMsg.Result first = ran(e, withEntry);
+        assertTrue(first.success());
+        final PlainFermionFixtures.Link second = new PlainFermionFixtures.Link("c-2");
+        cutTo(second);
+        client.connect();
+        assertNull(e.onMessage(withEntry), "the result was sent but fermion resends after the reconnection");
+        assertEquals(List.of("t-done"), runs, "not run again");
+        final FermionMsg.Result again = assertInstanceOf(FermionMsg.Result.class, frames(second).getLast());
+        assertEquals(first, again, "the same result, sent again on the connection held now");
+    }
+
+    @Test
+    void aCommandOfAnEntryWhoseLastResultFailedIsARetryAndRuns() throws Exception {
+        final List<String> runs = new CopyOnWriteArrayList<>();
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("FLAKY", c -> {
+            runs.add(c.taskId());
+            if (runs.size() == 1) {
+                throw new SkillFailureException("STORAGE", "disk is gone");
+            }
+            return Map.of();
+        }));
+        final String withEntry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "FLAKY", Map.of(), "Task_1", "t-retry"));
+        assertFalse(ran(e, withEntry).success());
+        assertTrue(ran(e, withEntry).success(), "the retry ran");
+        assertEquals(List.of("t-retry", "t-retry"), runs);
+        assertNull(e.onMessage(withEntry));
+        assertEquals(2, runs.size(), "once it succeeded, a resend is answered, not run");
+        assertEquals(3, results().size());
+    }
+
+    @Test
+    void aFailedTaskIsReleasedBeforeItsResultGoesOut() throws Exception {
+        final List<String> during = new CopyOnWriteArrayList<>();
+        final String retry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_1", "t-f"));
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("FAIL", c -> {
+            throw new SkillFailureException("STORAGE", "disk is gone");
+        }), handler("ECHO", c -> {
+            during.add("retry ran");
+            return Map.of();
+        }));
+        link.onSend = f -> {
+            if (f.contains("disk is gone") && during.isEmpty()) {
+                e.onMessage(retry);
+            }
+        };
+        final String failing = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "FAIL", Map.of(), "Task_1", "t-f"));
+        assertNull(e.onMessage(failing));
+        assertEquals(List.of("retry ran"), during, "a retry arriving while the failure is sent is not taken for a resend");
+    }
+
+    @Test
     void aCancelDuringTheOutageDropsTheQueuedResultAndIsAcknowledged() throws Exception {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("ECHO", c -> Map.of()));
         final PlainFermionFixtures.Link second = new PlainFermionFixtures.Link("c-2");

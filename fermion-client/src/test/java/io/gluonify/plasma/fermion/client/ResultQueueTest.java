@@ -21,7 +21,9 @@ class ResultQueueTest {
 
     private static final long LARGE = 1L << 20;
 
-    final ResultQueue queue = new ResultQueue();
+    final List<String> evicted = new ArrayList<>();
+
+    final ResultQueue queue = new ResultQueue(e -> evicted.add(e.taskId()));
 
     static ResultQueue.Queued entry(final String taskId, final String correlationId, final String stepId, final int size) {
 
@@ -48,6 +50,7 @@ class ResultQueueTest {
         }
         assertEquals(2, queue.size());
         assertEquals(1, queue.dropped());
+        assertEquals(List.of("t-1"), evicted, "the eviction callback gets the oldest");
         assertEquals(List.of("t-2", "t-3"), taskIds(), "replayed in order");
         assertTrue(queue.isEmpty());
         assertEquals(0, queue.bytes());
@@ -78,6 +81,7 @@ class ResultQueueTest {
         queue.add(entry("t-1", "c", "S", 10), 10, 100);
         queue.add(entry("t-big", "c", "S", 101), 10, 100);
         assertEquals(1, queue.dropped());
+        assertEquals(List.of("t-big"), evicted);
         assertEquals(List.of("t-1"), taskIds());
     }
 
@@ -87,18 +91,16 @@ class ResultQueueTest {
         queue.add(entry("t-1", "c", "S", 10), 0, LARGE);
         assertTrue(queue.isEmpty());
         assertEquals(1, queue.dropped());
-        queue.poll();
+        assertNull(queue.poll(), "nothing to remove");
         assertNull(queue.peek());
     }
 
     @Test
-    void theQueueTellsWhetherAnEntryWaits() {
+    void anEntryKeepsWhetherItsResultSucceeded() {
 
-        queue.add(entry("t-1", "c", "S", 10), 10, LARGE);
-        queue.add(entry(null, "c", "S", 10), 10, LARGE);
-        assertTrue(queue.holds("t-1"));
-        assertFalse(queue.holds("t-2"));
-        assertFalse(queue.holds(null), "an entry without taskId is never matched by entry");
+        final FermionMsg.Command command = new FermionMsg.Command("c", null, "A", Map.of(), "S", "t");
+        assertTrue(ResultQueue.Queued.of(FermionMsg.Result.ok(command, Map.of()), "{}").success());
+        assertFalse(ResultQueue.Queued.of(FermionMsg.Result.failure(command, "no", "KIND"), "{}").success());
     }
 
     @Test
@@ -108,7 +110,7 @@ class ResultQueueTest {
         queue.add(entry("t-2", "c", "S", 10), 10, LARGE);
         queue.add(entry(null, "c", "S", 10), 10, LARGE);
         queue.add(entry(null, "c", "Other", 10), 10, LARGE);
-        assertEquals(2, queue.cancel(new FermionMsg.Cancel("c", "S", "A", "deleted", false, "t-1")));
+        assertEquals(2, queue.cancel(new FermionMsg.Cancel("c", "S", "A", "deleted", false, "t-1")).size());
         assertEquals(20, queue.bytes());
         assertEquals(Arrays.asList("t-2", null), taskIds(), "another entry of the same step stays");
     }
@@ -119,9 +121,10 @@ class ResultQueueTest {
         queue.add(entry("t-1", "c", "S", 10), 10, LARGE);
         queue.add(entry("t-2", "c", "Other", 10), 10, LARGE);
         queue.add(entry("t-3", "d", "S", 10), 10, LARGE);
-        assertEquals(1, queue.cancel(new FermionMsg.Cancel("c", "S", "A", "deleted", false)));
-        assertEquals(1, queue.cancel(new FermionMsg.Cancel("c", null, "A", "deleted", false)), "no step: the whole instance");
-        assertEquals(0, queue.cancel(new FermionMsg.Cancel(null, null, "A", "deleted", false)), "no instance named: nothing");
+        assertEquals(1, queue.cancel(new FermionMsg.Cancel("c", "S", "A", "deleted", false)).size());
+        assertEquals(1, queue.cancel(new FermionMsg.Cancel("c", null, "A", "deleted", false)).size(), "no step: the whole instance");
+        assertTrue(queue.cancel(new FermionMsg.Cancel(null, null, "A", "deleted", false)).isEmpty(), "no instance named: nothing");
         assertEquals(List.of("t-3"), taskIds());
+        assertTrue(evicted.isEmpty(), "a cancel is not an eviction");
     }
 }

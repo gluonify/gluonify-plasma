@@ -75,6 +75,16 @@ public interface FermionClientConfig {
     @WithDefault("16M")
     MemorySize resultQueueBytes();
 
+    /**
+     * Bound on one send made while the client holds a lock or on the shared heartbeat thread ({@code Auth}, {@code Hello}, a {@code Start}, a
+     * {@code Result}, a replay; heartbeats and events take the smaller of this and 5 s): a connection whose peer stops reading fails the send
+     * instead of holding the reconnection, the other tasks and the application's stop back.
+     *
+     * @return the bound
+     */
+    @WithDefault("30s")
+    Duration sendTimeout();
+
     /** Period of the ping and reconnection task. */
     @WithDefault("10s")
     String reconnectInterval();

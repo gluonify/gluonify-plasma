@@ -44,9 +44,10 @@ import tools.jackson.databind.ObjectMapper;
  * <p>
  * Reconnection: everything a running task sends (heartbeats, events, its {@code Result}) goes through {@link FermionClient}'s connection of the
  * moment, not the one its command came on; a result that ends during an outage waits in the client's bounded queue and follows the next
- * {@code Hello}. A command fermion sends again for an entry ({@code taskId}) that still runs here, or whose result waits in that queue, is not
- * run a second time: a heartbeat answers it (the queued result follows the {@code Hello}). A {@code Cancel} for a task whose result is queued
- * drops that result and is acknowledged as for a task that does not run here.
+ * {@code Hello}. A command fermion sends again for an entry ({@code taskId}) that still runs here is not run a second time: a heartbeat
+ * answers it; one for an entry whose success is known here (waiting, or sent and remembered, {@link ResultOutbox}) is answered with that
+ * result. A failed entry is a retry and runs. A {@code Cancel} for a task whose result is known drops that result and is acknowledged as for a
+ * task that does not run here.
  *
  * @author David CABILLIC
  */
@@ -123,8 +124,9 @@ public class FermionClientEndpoint {
     }
 
     /**
-     * Runs a command and sends its result through the client; nothing when the same entry already runs here or its result is queued. The
-     * task stays registered until its result is sent or queued, so a resend in between finds it.
+     * Runs a command and sends its result through the client; nothing when the same entry already runs here or its success is known. A
+     * successful task stays registered until its result is sent or queued (and so known), so a resend in between finds it; a failed one is
+     * released before its result goes out, so that a retry of the same entry runs.
      */
     private void run(final FermionMsg.Command command) {
 
@@ -146,6 +148,10 @@ public class FermionClientEndpoint {
         try {
             final FermionMsg.Result result = execute(command, task);
             stop(heartbeat);
+            if (!result.success()) {
+                // a failure invites a retry under the same taskId: it must find the entry free, not be taken for a resend
+                running.remove(key, task);
+            }
             deliver(result);
         }
         finally {
@@ -156,7 +162,8 @@ public class FermionClientEndpoint {
 
     /**
      * Registers a task about to run. A task known by its entry is refused when that entry already runs here (fermion sent the command again,
-     * typically after a reconnection: answered by a heartbeat) or when its result waits for the reconnection.
+     * typically after a reconnection: answered by a heartbeat) or when its success is known here, waiting or sent (answered by that result
+     * again). The last result of an entry being a failure, the command is a retry and runs.
      */
     private boolean register(final String key, final Running task, final FermionMsg.Command command) {
 
@@ -170,9 +177,11 @@ public class FermionClientEndpoint {
             client.sendProgress(task.beat());
             return false;
         }
-        if (client.resultQueued(command.taskId())) {
+        if (client.successOf(command.taskId()) != null) {
             running.remove(key, task);
-            Log.infov("fermion-client=command correlationId={0} taskId={1} result queued, follows the hello", command.correlationId(), command.taskId());
+            Log.infov("fermion-client=command correlationId={0} taskId={1} already succeeded here, answered with its result", command.correlationId(),
+                    command.taskId());
+            client.answerWithSuccess(command.taskId());
             return false;
         }
         return true;

@@ -1,16 +1,19 @@
 package io.gluonify.plasma.fermion.client;
 
 import io.gluonify.plasma.fermion.FermionMsg;
-import io.quarkus.logging.Log;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.Iterator;
+import java.util.List;
+import java.util.function.Consumer;
 
 /**
- * The {@code Result}s of tasks that ended while the node was disconnected, oldest first, bounded in count and in bytes (UTF-8 size of the
- * frames): when a bound is passed the oldest result is dropped with a WARN and counted; a result larger than the byte bound on its own is
- * dropped at once. Not thread-safe: {@link FermionClient} calls it under its lock.
+ * Task {@code Result}s, oldest first, bounded in count and in bytes (UTF-8 size of the frames, about the heap they hold for JSON text): when a
+ * bound is passed the oldest entry is evicted and handed to the eviction callback; an entry larger than the byte bound on its own is evicted at
+ * once. Used by {@link ResultOutbox} for the results waiting for a connection and for the memory of the results sent. Not thread-safe: the
+ * outbox calls it under its lock.
  *
  * @author David CABILLIC
  */
@@ -18,24 +21,37 @@ final class ResultQueue {
 
     private final Deque<Queued> entries = new ArrayDeque<>();
 
+    private final Consumer<Queued> evicted;
+
     private long bytes;
 
     private long dropped;
 
     /**
-     * A queued result: the ids that identify its task and the frame to send.
+     * An empty queue.
+     *
+     * @param evicted called with each entry a bound evicts (never with an entry removed by {@link #poll()} or {@link #cancel})
+     */
+    ResultQueue(final Consumer<Queued> evicted) {
+
+        this.evicted = evicted;
+    }
+
+    /**
+     * A result: the ids that identify its task, whether it succeeded, and the frame to send.
      *
      * @param taskId        entry of the task, {@code null} from a fermion before {@code taskId}
      * @param correlationId instance of the task
      * @param stepId        step of the task, or {@code null}
+     * @param success       whether the task succeeded
      * @param frame         the serialized {@code Result}
      * @param size          UTF-8 size of the frame
      * @author David CABILLIC
      */
-    record Queued(String taskId, String correlationId, String stepId, String frame, long size) {
+    record Queued(String taskId, String correlationId, String stepId, boolean success, String frame, long size) {
 
         /**
-         * The queued form of a result.
+         * The entry of a result.
          *
          * @param result the result
          * @param frame  its serialized form
@@ -43,7 +59,8 @@ final class ResultQueue {
          */
         static Queued of(final FermionMsg.Result result, final String frame) {
 
-            return new Queued(result.taskId(), result.correlationId(), result.stepId(), frame, frame.getBytes(StandardCharsets.UTF_8).length);
+            return new Queued(result.taskId(), result.correlationId(), result.stepId(), result.success(), frame,
+                    frame.getBytes(StandardCharsets.UTF_8).length);
         }
 
         /**
@@ -66,16 +83,16 @@ final class ResultQueue {
     }
 
     /**
-     * Queues a result, then drops the oldest ones until both bounds hold.
+     * Adds an entry, then evicts the oldest ones until both bounds hold.
      *
-     * @param entry    the result
-     * @param maxCount bound on the number of results
+     * @param entry    the entry
+     * @param maxCount bound on the number of entries
      * @param maxBytes bound on their total UTF-8 size
      */
     void add(final Queued entry, final int maxCount, final long maxBytes) {
 
         if (entry.size() > maxBytes) {
-            drop(entry, "larger than the queue");
+            evict(entry);
             return;
         }
         entries.addLast(entry);
@@ -83,72 +100,65 @@ final class ResultQueue {
         while (entries.size() > maxCount || bytes > maxBytes) {
             final Queued oldest = entries.pollFirst();
             bytes -= oldest.size();
-            drop(oldest, "queue full");
+            evict(oldest);
         }
     }
 
-    private void drop(final Queued entry, final String reason) {
+    private void evict(final Queued entry) {
 
         dropped++;
-        Log.warnv("fermion-client=result-dropped correlationId={0} step={1} taskId={2} reason={3} dropped={4}", entry.correlationId(), entry.stepId(),
-                entry.taskId(), reason, dropped);
+        evicted.accept(entry);
     }
 
     /**
-     * The oldest result, left in the queue.
+     * The oldest entry, left in the queue.
      *
-     * @return the result, {@code null} when the queue is empty
+     * @return the entry, {@code null} when the queue is empty
      */
     Queued peek() {
 
         return entries.peekFirst();
     }
 
-    /** Removes the oldest result (once it was sent). */
-    void poll() {
+    /**
+     * Removes the oldest entry (once it was sent).
+     *
+     * @return the entry removed, {@code null} when the queue was empty
+     */
+    Queued poll() {
 
         final Queued sent = entries.pollFirst();
         if (sent != null) {
             bytes -= sent.size();
         }
+        return sent;
     }
 
     /**
-     * Whether the result of this task entry waits in the queue.
-     *
-     * @param taskId the entry
-     * @return true when it is queued
-     */
-    boolean holds(final String taskId) {
-
-        return taskId != null && entries.stream().anyMatch(e -> taskId.equals(e.taskId()));
-    }
-
-    /**
-     * Removes the results of the task a {@code Cancel} names: fermion no longer waits for them.
+     * Removes the entries of the task a {@code Cancel} names.
      *
      * @param cancel the cancel
-     * @return how many were removed
+     * @return the entries removed
      */
-    int cancel(final FermionMsg.Cancel cancel) {
+    List<Queued> cancel(final FermionMsg.Cancel cancel) {
 
-        int removed = 0;
+        final List<Queued> removed = new ArrayList<>();
         final Iterator<Queued> it = entries.iterator();
         while (it.hasNext()) {
             final Queued entry = it.next();
             if (entry.cancelledBy(cancel)) {
                 it.remove();
                 bytes -= entry.size();
-                removed++;
+                removed.add(entry);
             }
         }
         return removed;
     }
 
     /**
-     * Whether no result is queued.
+     * Whether the queue is empty.
      *
-     * @return true when the queue is empty
+     * @return true when no entry is queued
      */
     boolean isEmpty() {
 
@@ -156,7 +166,7 @@ final class ResultQueue {
     }
 
     /**
-     * Number of results queued.
+     * Number of entries.
      *
      * @return the count
      */
@@ -166,7 +176,7 @@ final class ResultQueue {
     }
 
     /**
-     * Total UTF-8 size of the results queued.
+     * Total UTF-8 size of the entries.
      *
      * @return the bytes
      */
@@ -176,7 +186,7 @@ final class ResultQueue {
     }
 
     /**
-     * Number of results dropped because a bound was passed, since start-up.
+     * Number of entries evicted by a bound since start-up.
      *
      * @return the count
      */
