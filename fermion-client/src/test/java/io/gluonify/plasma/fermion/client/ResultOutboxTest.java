@@ -1,6 +1,7 @@
 package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -63,7 +64,7 @@ class ResultOutboxTest {
 
         succeed("t-1", false);
         assertEquals(1, outbox.waiting());
-        assertTrue(outbox.successOf("t-1") != null, "known while it waits");
+        assertNotNull(outbox.successOf("t-1"), "known while it waits");
         outbox.answer(null, "t-1");
         link.open = false;
         outbox.answer(link.connection(), "t-1");
@@ -82,11 +83,11 @@ class ResultOutboxTest {
             succeed("t-" + i, true);
         }
         assertNull(outbox.successOf("t-0"), "the oldest is forgotten");
-        assertTrue(outbox.successOf("t-1") != null);
+        assertNotNull(outbox.successOf("t-1"));
         final FermionMsg.Result big = FermionMsg.Result.ok(command("t-big"), Map.of("blob", "x".repeat((int) ResultOutbox.REMEMBERED_BYTES)));
         outbox.send(link.connection(), false, big, mapper.writeValueAsString(big));
         assertNull(outbox.successOf("t-big"), "larger than the memory: sent, not remembered");
-        assertTrue(outbox.successOf("t-1") != null, "and it evicts nothing else");
+        assertNotNull(outbox.successOf("t-1"), "and it evicts nothing else");
     }
 
     @Test
@@ -99,7 +100,7 @@ class ResultOutboxTest {
         }
         assertEquals(1, small.dropped());
         assertNull(small.successOf("t-1"), "dropped: fermion resends it and it runs again");
-        assertTrue(small.successOf("t-2") != null);
+        assertNotNull(small.successOf("t-2"));
     }
 
     @Test

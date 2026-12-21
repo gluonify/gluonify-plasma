@@ -42,7 +42,7 @@ final class PlainFermionFixtures {
                 case "selfUrl" -> Optional.<String>empty();
                 case "queueSize" -> 2;
                 case "resultQueueSize" -> 100;
-                case "resultQueueBytes" -> new MemorySize(java.math.BigInteger.valueOf(1L << 24));
+                case "resultQueueBytes" -> MemorySize.of(1L << 24);
                 case "sendTimeout" -> Duration.ofSeconds(30);
                 case "reconnectInterval" -> "10s";
                 case "heartbeatInterval" -> Duration.ZERO;
