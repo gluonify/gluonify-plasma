@@ -50,6 +50,12 @@ public final class AppRoles {
     /** Bound on the length of a retired role read back (the longest is 74 characters). */
     private static final int LEGACY_MAX_LENGTH = 100;
 
+    /**
+     * Application names Higgs reserves ({@code versions}: {@code gluonify:higgs:apps:versions:read} is the global peer-read role, never the role of an
+     * application), so no role naming them is a retired name-scoped role.
+     */
+    static final java.util.Set<String> RESERVED_NAMES = java.util.Set.of("versions");
+
     private static final char SEPARATOR = ':';
 
     private static final String READ_SUFFIX = ":read";
@@ -386,7 +392,7 @@ public final class AppRoles {
         for (LegacyKind k : LegacyKind.values()) {
             final String name = k.nameIn(role);
             if (name != null) {
-                return Optional.of(new Legacy(k, name));
+                return RESERVED_NAMES.contains(name) ? Optional.empty() : Optional.of(new Legacy(k, name));
             }
         }
         return Optional.empty();

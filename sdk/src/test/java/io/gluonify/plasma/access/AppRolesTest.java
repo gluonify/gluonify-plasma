@@ -201,4 +201,11 @@ class AppRolesTest {
         assertTrue(AppIdentityHeaders.nameReused("TRUE"), "fail closed: any value present reads as reused");
         assertFalse(AppIdentityHeaders.nameReused(null));
     }
+
+    @Test
+    void theGlobalPeerReadRoleIsNotARetiredNameRole() {
+        assertTrue(AppRoles.legacy("gluonify:higgs:apps:versions:read").isEmpty(), "versions is a reserved application name in Higgs");
+        assertTrue(AppRoles.legacy("gluonify:higgs:logs:app:versions").isEmpty());
+        assertTrue(AppRoles.legacy("gluonify:higgs:apps:shop:read").isPresent());
+    }
 }
