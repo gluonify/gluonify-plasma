@@ -11,7 +11,6 @@ import java.util.List;
 import java.util.Set;
 import java.util.logging.Level;
 import java.util.logging.Logger;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -37,8 +36,6 @@ public final class WireGuard {
     private static final Pattern UP = Pattern.compile("[<,]UP[,>]");
     /** An IPv4 address with its prefix length in the output of {@code ip addr show}. */
     private static final Pattern INET = Pattern.compile("\\binet (\\S+)");
-    /** An IPv4 mesh address; the group is the network part of its /16, the prefix length given to the interface. */
-    private static final Pattern MESH_ADDRESS = Pattern.compile("(\\d{1,3}\\.\\d{1,3})\\.\\d{1,3}\\.\\d{1,3}");
 
     /** A mesh peer: public key, underlying endpoint (host:UDP port) and address in the mesh. */
     public record Peer(String id, String publicKey, String endpoint, String overlay) {}
@@ -115,7 +112,7 @@ public final class WireGuard {
      */
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
-        guard(self);
+        guardFirst();
         final Result link = commands.execute(List.of("ip", LINK, SHOW, Overlay.INTERFACE));
         if (link.status() == 0) {
             repair(link.output(), self, port);
@@ -132,12 +129,24 @@ public final class WireGuard {
         for (String k : have) if (!k.isBlank() && !want.contains(k)) run(List.of("wg", SET, Overlay.INTERFACE, "peer", k, "remove"));
     }
 
-    /** Installs the guard route; no tunnel without it. */
-    private void guard(final String self) throws IOException, InterruptedException {
+    /**
+     * Installs the guard route: the whole mesh range, unreachable by any other way than the interface. Called by a component of a machine with WireGuard at its start,
+     * before it dials or listens: after a reboot the interface only comes with the first {@link #apply}, whereas mesh addresses may be used at once. Idempotent;
+     * {@link #apply} does it too.
+     *
+     * @throws IOException if the route cannot be installed
+     * @throws InterruptedException if the command is interrupted
+     */
+    public static void guard() throws IOException, InterruptedException {
 
-        final List<String> command = guardCommand(self);
+        run(WireGuard::execute, guardCommand());
+    }
+
+    /** The guard route before the interface; no tunnel without it. */
+    private void guardFirst() throws IOException, InterruptedException {
+
         try {
-            run(command);
+            run(guardCommand());
         } catch (IOException e) {
             throw new IOException("guard route of the mesh not installed, tunnel not configured (without it, mesh traffic would leave in clear when "
                     + Overlay.INTERFACE + " goes down): " + e.getMessage(), e);
@@ -170,16 +179,10 @@ public final class WireGuard {
      * The guard route: the range the interface routes, unreachable by any other way. Not bound to the interface, so it stays when the interface goes down or is deleted;
      * {@code replace} makes it idempotent and shareable by two components of a machine. {@code unreachable} rather than {@code blackhole}: a new connection fails at
      * once with "No route to host" (a blackhole gives "Invalid argument"), and forwarded traffic is answered by an ICMP error instead of silence.
-     *
-     * @param self mesh address of this machine
-     * @return the command
-     * @throws IOException if {@code self} is not an IPv4 address: the range to protect is unknown
      */
-    static List<String> guardCommand(final String self) throws IOException {
+    static List<String> guardCommand() {
 
-        final Matcher address = MESH_ADDRESS.matcher(String.valueOf(self));
-        if (!address.matches()) throw new IOException("invalid mesh address: " + self);
-        return List.of("ip", "route", "replace", "unreachable", address.group(1) + ".0.0/16", "metric", GUARD_METRIC);
+        return List.of("ip", "route", "replace", "unreachable", Overlay.SUBNET, "metric", GUARD_METRIC);
     }
 
     static List<List<String>> createCommands(final String self, final String keyFile, final int port) {
@@ -211,6 +214,11 @@ public final class WireGuard {
     }
 
     private String run(final List<String> cmd) throws IOException, InterruptedException {
+
+        return run(commands, cmd);
+    }
+
+    private static String run(final Commands commands, final List<String> cmd) throws IOException, InterruptedException {
 
         final Result result = commands.execute(cmd);
         if (result.status() != 0) throw new IOException(String.join(" ", cmd).replaceAll("private-key \\S+", "private-key …") + " : " + result.output().trim());

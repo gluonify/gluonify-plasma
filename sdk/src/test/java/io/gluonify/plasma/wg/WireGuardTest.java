@@ -148,12 +148,9 @@ class WireGuardTest {
         assertTrue(e.getMessage().endsWith(GUARD + " : RTNETLINK answers: Operation not permitted"), e.getMessage());
     }
 
-    @Test void theGuardRouteCoversTheRangeOfTheInterface() throws Exception {
-        assertEquals(List.of("ip", "route", "replace", "unreachable", "10.99.0.0/16", "metric", "9999"), WireGuard.guardCommand("10.99.3.4"));
-        assertFalse(WireGuard.guardCommand("10.77.0.2").contains("dev"), "bound to no interface: it survives wg0");
-        for (String self : new String[] {null, "", "10.77.0.2/16", "fd00::1", "10.77.0"}) {
-            assertThrows(IOException.class, () -> WireGuard.guardCommand(self), "range unknown: " + self);
-        }
+    @Test void theGuardRouteCoversEveryMeshAddress() {
+        assertEquals(GUARD, String.join(" ", WireGuard.guardCommand()), "bound to no interface: it survives wg0");
+        for (long n : new long[] {1, 255, 65_533}) assertTrue(Overlay.address(n).startsWith(Overlay.SUBNET.replace("0.0/16", "")));
     }
 
     @Test void aFailedCommandDoesNotShowTheKeyFile() {
