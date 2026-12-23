@@ -12,6 +12,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -41,6 +42,7 @@ public final class WireGuard {
     private static final String SHOW = "show";
     private static final String REPAIRED = ": repaired";
     private static final String PEER = "peer";
+    private static final String ENDPOINT = "endpoint";
     private static final int PAUSE_MINUTES = 5;
     private static final String CONTEST_FAILURE = "another program sets the private key, the port or the address of " + Overlay.INTERFACE + " again after each repair: the mesh of this"
             + " machine does not work. Likely cause: the control-plane and the agent of this machine each manage the interface; set gluonify.strange.wireguard.shared=true"
@@ -57,11 +59,13 @@ public final class WireGuard {
     private static final int MAX_REPAIRS = 3;
     /** Time between two repairs of a contested property: long beside the cut of a few seconds that each one costs when the other program is still there. */
     static final long PAUSE_MS = PAUSE_MINUTES * 60_000L;
+    /** Longest wait for a command, which is then destroyed: they all answer in milliseconds. */
+    static final Duration TIMEOUT = Duration.ofSeconds(5);
     /**
-     * Longest wait for a command; it is then destroyed. They all answer in milliseconds, except {@code wg set} with the name of a machine in an endpoint, which waits for
-     * the resolver: 5 s is the resolver's own wait for one server. By itself {@code wg} would try a name again for more than a minute ({@link #NO_RETRY}).
+     * The same for a command with the name of a machine in an endpoint, which waits for the resolver. The C library waits 5 s for a first DNS server that is dead before it asks
+     * the second one: 12 s leave it that wait, the answer of the second and a margin. By itself {@code wg} would try again for more than a minute ({@link #NO_RETRY}).
      */
-    private static final Duration TIMEOUT = Duration.ofSeconds(5);
+    static final Duration NAME_TIMEOUT = Duration.ofSeconds(12);
     /** Variable of {@code wg}: how many times it tries again a name that cannot be resolved for now (15 by default). The next call of {@link #apply} is the retry. */
     private static final String NO_RETRY = "WG_ENDPOINT_RESOLUTION_RETRIES";
     /** What {@code ip} says of an interface that is not there; another failure tells nothing about it. */
@@ -82,10 +86,10 @@ public final class WireGuard {
     private static final Pattern MESH = Pattern.compile(Pattern.quote(Overlay.SUBNET.replace("0.0" + PREFIX, "")) + OCTET + "\\." + OCTET);
     /** The characters of an IPv6 address, with its zone and with or without brackets: it is not resolved, {@code wg} refuses it at once when it is wrong. */
     private static final Pattern IPV6 = Pattern.compile("\\[?[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*(?:%[\\w.-]{1,15})?]?");
-    /** A host name (RFC 1123): labels of 1 to 63 letters, digits and inner hyphens. */
-    private static final String LABEL = "[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?";
-    private static final Pattern HOST_NAME = Pattern.compile(LABEL + "(?:\\." + LABEL + ")*+");
-    private static final int MAX_HOST = 253;
+    /** A host name as the DNS resolves it: labels of 1 to 63 letters, digits, underscores and inner hyphens, with or without the final dot. Never an option, never a space. */
+    private static final String LABEL = "\\w(?:[\\w-]{0,61}\\w)?";
+    private static final Pattern HOST_NAME = Pattern.compile(LABEL + "(?:\\." + LABEL + ")*+\\.?");
+    private static final int MAX_HOST = 254;
     private static final Pattern PORT = Pattern.compile("\\d{1,5}");
     private static final int MAX_PORT = 65_535;
 
@@ -184,15 +188,15 @@ public final class WireGuard {
     }
 
     /**
-     * The interface is right, but some peers could not be set: the traffic with the others is carried.
+     * The interface is right, but some peers could not be set, or only without their endpoint: the traffic with the others is carried.
      */
     public static final class IncompleteMeshException extends IOException {
 
         private static final long serialVersionUID = 1L;
 
-        IncompleteMeshException(final String message, final IOException cause) {
+        IncompleteMeshException(final String message) {
 
-            super(message, cause);
+            super(message);
         }
     }
 
@@ -311,7 +315,7 @@ public final class WireGuard {
      * @param self mesh address of this machine, within {@link Overlay#SUBNET}: with another one, only the guard route is installed and the peers that must go are removed
      * @param port UDP listen port
      * @param peers the peers wanted
-     * @throws IncompleteMeshException if the interface is right but a peer could not be set; the others are
+     * @throws IncompleteMeshException if the interface is right but a peer could not be set as described; the others are
      * @throws IOException for another failure, or several in one, once the rest was done; the same failures give the same message, which the caller logs once
      * @throws InterruptedException if a command is interrupted
      */
@@ -375,13 +379,14 @@ public final class WireGuard {
 
     /**
      * Sets each peer. Those with an IP address come first, then those with a name, then the names that were slow last time; after a name that is not resolved in time the
-     * other names wait for the next call, so that a resolver that does not answer costs one wait and not one per peer.
+     * other names wait for the next call, so that a resolver that does not answer costs one wait and not one per peer. A peer whose endpoint cannot be used is set without it:
+     * it can still open the tunnel from its side, and an endpoint already known is kept.
      */
     private void setPeers(final Failures failures, final List<Peer> peers) throws InterruptedException {
 
         slow.retainAll(peers.stream().map(Peer::publicKey).toList());
         final List<Peer> order = peers.stream().sorted(Comparator.comparingInt(this::rank)).toList();
-        final Map<String, IOException> failed = new HashMap<>();
+        final Map<String, String> failed = new HashMap<>();
         boolean resolving = true;
         for (Peer p : order) {
             final boolean named = named(p.endpoint());
@@ -393,10 +398,24 @@ public final class WireGuard {
                 final boolean late = named && e instanceof CommandTimeoutException;
                 if (late && resolving) postpone(p);
                 resolving &= !late;
-                failed.put(p.publicKey(), late ? new IOException(UNRESOLVED, e) : e);
+                failed.put(p.publicKey(), withoutEndpoint(p, late ? UNRESOLVED : e.getMessage()));
             }
         }
         addFailed(failures, peers, failed);
+    }
+
+    /** Sets a peer without its endpoint, which failed for this reason; gives what to say of the peer. */
+    private String withoutEndpoint(final Peer p, final String reason) throws InterruptedException {
+
+        final String peer = PEER + " " + p.id() + " of the mesh ";
+        if (p.endpoint() == null || p.endpoint().isBlank() || !inMesh(p.overlay())) return peer + "not set: " + reason;
+        try {
+            run(peerCommand(new Peer(p.id(), p.publicKey(), null, p.overlay())));
+            return peer + "set without its endpoint: " + reason;
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "the peer fails without its endpoint too: the first reason is the one to tell", e);
+            return peer + "not set: " + reason;
+        }
     }
 
     private void postpone(final Peer p) {
@@ -406,13 +425,10 @@ public final class WireGuard {
     }
 
     /** One failure for all these peers: the first in the order of the caller, so that the same failures always give the same message. */
-    private static void addFailed(final Failures failures, final List<Peer> peers, final Map<String, IOException> failed) {
+    private static void addFailed(final Failures failures, final List<Peer> peers, final Map<String, String> failed) {
 
-        final String others = failed.size() > 1 ? " (" + failed.size() + " peers not set)" : "";
-        peers.stream().filter(p -> failed.containsKey(p.publicKey())).findFirst().ifPresent(p -> {
-            final IOException cause = failed.get(p.publicKey());
-            failures.add(new IncompleteMeshException("peer " + p.id() + " of the mesh not set: " + cause.getMessage() + others, cause));
-        });
+        final String others = failed.size() > 1 ? " (" + failed.size() + " peers have a failure)" : "";
+        peers.stream().map(p -> failed.get(p.publicKey())).filter(Objects::nonNull).findFirst().ifPresent(m -> failures.add(new IncompleteMeshException(m + others)));
     }
 
     private int rank(final Peer p) {
@@ -552,7 +568,7 @@ public final class WireGuard {
     static List<String> peerCommand(final Peer p) {
         List<String> c = new ArrayList<>(List.of("wg", SET, Overlay.INTERFACE, PEER, p.publicKey(), "allowed-ips", p.overlay() + "/32", "persistent-keepalive", "25"));
         if (p.endpoint() != null && !p.endpoint().isBlank()) {
-            c.add("endpoint");
+            c.add(ENDPOINT);
             c.add(p.endpoint());
         }
         return c;
@@ -578,7 +594,14 @@ public final class WireGuard {
 
     private static Result execute(final List<String> cmd, final String input) throws IOException, InterruptedException {
 
-        return execute(cmd, input, TIMEOUT);
+        return execute(cmd, input, limit(cmd));
+    }
+
+    /** How long a command may take: only one that ends with an endpoint may have a name to resolve. */
+    static Duration limit(final List<String> cmd) {
+
+        final int endpoint = cmd.indexOf(ENDPOINT);
+        return endpoint > 0 && named(cmd.get(endpoint + 1)) ? NAME_TIMEOUT : TIMEOUT;
     }
 
     /** Runs a command; its output is read by a thread of its own, so that a command that says nothing and does not end is still destroyed in time. */

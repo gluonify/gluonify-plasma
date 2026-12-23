@@ -450,13 +450,13 @@ class WireGuardTest {
     @Test void aFailingPeerDoesNotStopTheOthers() {
         final WireGuard wg = machine("wg set wg0 peer " + key(0));
         final IOException e = assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(0, "192.0.2.1:51820"), peer(1, "192.0.2.2:51820"))));
-        assertEquals(List.of("C", "D"), set());
+        assertEquals(List.of("C", "C", "D"), set(), "tried without its endpoint too");
         assertTrue(e.getMessage().startsWith("peer n-0 of the mesh not set: "), e.getMessage());
         assertFalse(e.getMessage().contains(key(0)), "never a key");
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"192.0.2.1:51820", "[fd00::1]:51820", "fd00::1:51820", "[fe80::1%eth0]:51820", "node-1.example.org:51820", "node1:1", "1node.example:65535"})
+    @ValueSource(strings = {"192.0.2.1:51820", "[fd00::1]:51820", "fd00::1:51820", "[fe80::1%eth0]:51820", "node-1.example.org:51820", "node1:1", "1node.example:65535", "node_1.example.org.:51820"})
     void anAddressOrAHostNameIsAnEndpoint(final String endpoint) throws Exception {
 
         machine().apply("10.77.0.2", 51820, List.of(peer(0, endpoint)));
@@ -464,41 +464,52 @@ class WireGuardTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"node 1:51820", "-node:51820", "node-:51820", "a..b:51820", "node_1:51820", ":51820", "node", "node:0", "node:65536", "node:http", "node:", "nœud:51820", "a;b:51820",
+    @ValueSource(strings = {"node 1:51820", "-node:51820", "node-:51820", "a..b:51820", ".:51820", "--help:51820", "$(id):51820", "node..:51820", ":51820", "node", "node:0", "node:65536", "node:http", "node:", "nœud:51820", "a;b:51820",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:51820"})
-    void anotherEndpointIsRefusedBeforeAnyCommand(final String endpoint) {
+    void anotherEndpointIsNeverGivenToACommand(final String endpoint) {
 
         final WireGuard wg = machine();
         final List<WireGuard.Peer> wanted = List.of(peer(0, endpoint), peer(1, null));
         final IOException e = assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, wanted));
-        assertEquals(List.of("D"), set());
-        assertTrue(e.getMessage().startsWith("peer n-0 of the mesh not set: ") && e.getMessage().contains("its endpoint"), e.getMessage());
+        assertEquals(List.of("D", "C"), set(), "set all the same, without that endpoint");
+        assertFalse(calls.stream().anyMatch(c -> c.contains("endpoint")), calls.toString());
+        assertTrue(e.getMessage().startsWith("peer n-0 of the mesh set without its endpoint: ") && e.getMessage().contains("its endpoint"), e.getMessage());
     }
 
     @Test void aHostNameIsBounded() {
         final WireGuard wg = machine();
         final String endpoint = "a.".repeat(127) + "a:51820";
         assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(0, endpoint))));
-        assertEquals(List.of(), set());
+        assertFalse(calls.stream().anyMatch(c -> c.contains("endpoint")), calls.toString());
     }
 
     @Test void aResolverThatDoesNotAnswerCostsOneWaitPerCall() {
         final List<String> tried = new ArrayList<>();
+        final Set<String> without = new HashSet<>();
         final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
             final String line = String.join(" ", command);
             if (line.contains(".example:")) {
                 tried.add(line.substring(line.indexOf("endpoint ") + 9));
                 return WireGuard.execute(List.of("sleep", "30"), "", Duration.ofMillis(50));
             }
-            if (line.contains("allowed-ips")) tried.add("other");
+            if (line.endsWith("endpoint 192.0.2.1:1")) tried.add("other");
+            if (line.endsWith("persistent-keepalive 25")) without.add(line.substring(line.indexOf("peer ") + 5, line.indexOf("peer ") + 6));
             return new WireGuard.Result(0, answer(line));
         }, () -> now);
         final List<WireGuard.Peer> wanted = List.of(peer(0, "a.example:1"), peer(1, "b.example:1"), peer(2, "192.0.2.1:1"));
         final Set<String> messages = new HashSet<>();
         for (int i = 0; i < 3; i++) messages.add(assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, wanted)).getMessage());
         assertEquals(List.of("other", "a.example:1", "other", "b.example:1", "other", "a.example:1"), tried, "the addresses first, the slow names in turn");
-        assertEquals(Set.of("peer n-0 of the mesh not set: the name of its endpoint, or of another peer's, was not resolved in time (2 peers not set)"), messages,
+        assertEquals(Set.of("peer n-0 of the mesh set without its endpoint: the name of its endpoint, or of another peer's, was not resolved in time (2 peers have a failure)"), messages,
                 "one message, which the callers log once");
+        assertEquals(Set.of("C", "D"), without, "both can still open the tunnel from their side");
+    }
+
+    @Test void onlyACommandThatResolvesANameMayWaitForASecondNameServer() {
+        assertEquals(WireGuard.NAME_TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, "node.example:51820"))));
+        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, "192.0.2.1:51820"))));
+        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, null))));
+        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(List.of("ip", "link", "show", "wg0")));
     }
 
     @Test void aCommandThatDoesNotEndIsStopped() {
