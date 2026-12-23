@@ -68,10 +68,12 @@ public final class WireGuard {
     /** An IPv4 address with its prefix length in the output of {@code ip addr show}. */
     private static final Pattern INET = Pattern.compile("\\binet (\\S+)");
 
+    /** Prefix length of the mesh range, with its slash. */
+    private static final String PREFIX = Overlay.SUBNET.substring(Overlay.SUBNET.indexOf('/'));
     private static final String OCTET = "(?:[1-9]?\\d|1\\d\\d|2[0-4]\\d|25[0-5])";
     private static final Pattern IPV4 = Pattern.compile(OCTET + "(?:\\." + OCTET + "){3}");
     /** An address of the mesh, in canonical form. */
-    private static final Pattern MESH = Pattern.compile(Pattern.quote(Overlay.SUBNET.replace("0.0/16", "")) + OCTET + "\\." + OCTET);
+    private static final Pattern MESH = Pattern.compile(Pattern.quote(Overlay.SUBNET.replace("0.0" + PREFIX, "")) + OCTET + "\\." + OCTET);
     /** The characters of an IPv6 address, with its zone and with or without brackets: it is not resolved, {@code wg} refuses it at once when it is wrong. */
     private static final Pattern IPV6 = Pattern.compile("\\[?[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*(?:%[\\w.-]{1,15})?]?");
     /** A host name (RFC 1123): labels of 1 to 63 letters, digits and inner hyphens. */
@@ -273,10 +275,10 @@ public final class WireGuard {
      */
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
-        if (!mesh(self)) throw new IOException("mesh address of this machine refused: not an address of " + Overlay.SUBNET);
+        if (!inMesh(self)) throw new IOException("mesh address of this machine refused: not an address of " + Overlay.SUBNET);
         final Failures failures = new Failures();
         final boolean guarded = failures.attempt(this::guardFirst);
-        final Link link = link(failures);
+        final Link link = readLink(failures);
         final boolean ready;
         if (link.presence() == Presence.ABSENT) {
             ready = guarded && failures.attempt(() -> create(self, port));
@@ -289,7 +291,7 @@ public final class WireGuard {
         failures.raise();
     }
 
-    private Link link(final Failures failures) throws InterruptedException {
+    private Link readLink(final Failures failures) throws InterruptedException {
 
         final List<String> show = List.of("ip", LINK, SHOW, Overlay.INTERFACE);
         try {
@@ -313,7 +315,7 @@ public final class WireGuard {
         return Overlay.validKey(p.publicKey()) && p.overlay() != null;
     }
 
-    private static boolean mesh(final String address) {
+    private static boolean inMesh(final String address) {
 
         return address != null && MESH.matcher(address).matches();
     }
@@ -387,7 +389,7 @@ public final class WireGuard {
     /** The command of a peer whose mesh address and endpoint can be given to {@code wg}: the endpoint comes from what another machine declared, and is not quoted in the refusal. */
     private static List<String> checked(final Peer p) throws IOException {
 
-        if (!mesh(p.overlay())) throw new IOException("its mesh address is not an address of " + Overlay.SUBNET);
+        if (!inMesh(p.overlay())) throw new IOException("its mesh address is not an address of " + Overlay.SUBNET);
         final String endpoint = p.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             final int colon = endpoint.lastIndexOf(':');
@@ -447,10 +449,10 @@ public final class WireGuard {
     private void repairAddress(final String self) throws IOException, InterruptedException {
 
         final List<String> addresses = INET.matcher(run(List.of("ip", "-4", ADDR, SHOW, DEV, Overlay.INTERFACE))).results().map(m -> m.group(1)).toList();
-        address.settle(addresses.equals(List.of(self + "/16")), () -> {
+        address.settle(addresses.equals(List.of(self + PREFIX)), () -> {
             run(List.of("ip", "-4", ADDR, "flush", DEV, Overlay.INTERFACE)); // before the addition: removing a first address also removes the later ones of its range
             run(addressCommand(self));
-        }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + "/16" + REPAIRED);
+        }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + PREFIX + REPAIRED);
     }
 
     private void reportContest() {
@@ -492,7 +494,7 @@ public final class WireGuard {
 
     private static List<String> addressCommand(final String self) {
 
-        return List.of("ip", ADDR, "add", self + "/16", DEV, Overlay.INTERFACE);
+        return List.of("ip", ADDR, "add", self + PREFIX, DEV, Overlay.INTERFACE);
     }
 
     /** A peer: only its mesh address is routed to it ({@code allowed-ips} as /32), keepalive to traverse NATs. */
