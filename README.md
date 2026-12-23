@@ -145,6 +145,16 @@ Flag `tls` and server TLS (2026-11-08, internal TLS stage 2, `gluonify-codex/doc
 
 Held instances (2026-12-15, follows gluonify-strange 9f09408): additive component `Msg.State.held` (instance name -> cause code; the only code is `Msg.HELD_EXIT_78` = `exit-78`, a process that exited with status 78, `EX_CONFIG`, which the agent does not start again until its deployment changes), so that gluonify-higgs and Prism show a distinct held state instead of a failure text. `null` or absent reads as empty (an older agent), the map cannot be changed; an older control-plane ignores the field (Higgs and Strange read `Msg` with the Quarkus mapper, `quarkus.jackson.fail-on-unknown-properties` false by default; plain Jackson 3 does not refuse unknown properties either). Compatibility constructor of 8 components kept; strings only, no new type for native reflection. Fixtures `sdk/src/test/resources/ws/state-held.json` and `state-previous.json`; `MsgStateHeldTest` (9).
 
+## WireGuard mesh of a machine: `WireGuard` and `Overlay`
+
+`io.gluonify.plasma.wg.WireGuard.apply` (called by gluonify-higgs and gluonify-strange with `CAP_NET_ADMIN`, through `ip` and `wg` found by `PATH`) brings `wg0` to the wanted address and peers. Since 2026-12-23 it first installs a **guard route**, at each call: `ip route replace unreachable <mesh /16> metric 9999` (the /16 of the machine's mesh address, `10.77.0.0/16` today). While `wg0` is up, the kernel's own route (metric 0) wins and nothing changes; when `wg0` goes down or is deleted, the guard stays and mesh traffic is refused by the kernel instead of leaving in clear through the default gateway.
+
+- **Fail closed**: if the route cannot be installed, `apply` throws before touching the interface or its peers ("guard route of the mesh not installed, tunnel not configured"), and the caller logs it.
+- **New connections** fail at once with "No route to host". A connection **already open** sends nothing more on the network, but Linux does not close it: it ends by the application's own timeout.
+- **Shared interface** (`gluonify.strange.wireguard.shared`): the control-plane owns the interface and the route.
+- **Removal**: never by the SDK, since another component of the machine may use the mesh. Once no component uses WireGuard: `ip link del wg0`, then `ip route del unreachable 10.77.0.0/16 metric 9999`; a reboot also removes both.
+- A machine without WireGuard never calls `apply` and gets no route. The mesh is IPv4 only.
+
 ## Sleep mode (scale-to-zero): contract
 
 x86-64 levels (`X86Levels`): additive field `AppSpec.artifactLevel` and `DeployRequest.artifactLevel` ("`amd64:v1`" to "`amd64:v4`", written by Bup with the level of its build; absent: v1, placed everywhere; validated in the constructor; `requiredX86Level(arch)`, `withArtifactLevel`, kept by the other copies) and `Msg.Host.x86Level` (processor level of the node, "v1" to "v4", announced by Strange with every state; null on arm64, macOS, Windows or for an old agent). `X86Levels.runs(nodeLevel, required)`: a node of unknown level is accepted (compatibility). Compatibility constructors kept; strings only: no new type for native reflection.
