@@ -42,7 +42,11 @@ public final class TaskCatalogue {
     public static final int MAX_PARAMS = 16;
     /** Longest value of any parameter. Every pattern has its own, lower bound; the longest is {@code seedCa} (1002 characters). */
     public static final int MAX_VALUE = 1024;
-    public static final int MAX_TOTAL = 2048;
+    /** Longest sum of the values of one task: above the longest valid {@code install-higgs} (3038 characters with its {@code seedCa}). */
+    public static final int MAX_TOTAL = 4096;
+    private static final int MAX_PORT = 65_535;
+    /** Most characters of an unknown key repeated in a refusal. */
+    private static final int MAX_KEY_SHOWN = 64;
 
     static final Pattern VERSION = ReleaseManifest.VERSION_PATTERN;
     static final Pattern BOOL = Pattern.compile("true|false");
@@ -97,7 +101,8 @@ public final class TaskCatalogue {
 
     /**
      * Validates a task for an execution mode; returns the parameters (copy). Rejects: unknown type or type not allowed in this mode, unknown or missing parameter, too long
-     * or outside the pattern, too many parameters, an authority ({@code seedCa}) for a seed that is not https.
+     * or outside the pattern, too many parameters, a seed whose port is not
+     * in 1..65535, an authority ({@code seedCa}) for a seed that is not https.
      */
     public static Map<String, String> validate(final String type, final Map<String, String> params, final String mode) {
         Type t = type == null ? null : TYPES.get(type);
@@ -113,22 +118,46 @@ public final class TaskCatalogue {
         }
         if (total > MAX_TOTAL) throw new Invalid("parameters too large");
         for (Param spec : t.params()) if (spec.required() && !out.containsKey(spec.name())) throw new Invalid("missing mandatory parameter: " + spec.name());
-        checkSeedAuthority(out);
+        checkSeed(out);
         return out;
     }
 
-    /** An authority only makes sense for an https seed: with a plain one it would be ignored, and the operator would believe the connection verified. */
-    private static void checkSeedAuthority(final Map<String, String> params) {
-        if (params.containsKey(KEY_SEED_CA) && !params.getOrDefault(KEY_SEED, "").startsWith(HTTPS)) {
-            throw new Invalid("\"" + KEY_SEED_CA + "\" needs an https \"" + KEY_SEED + "\"");
-        }
+    /**
+     * What the pattern of {@code seed} does not say: its port, when given, is in 1..65535 without a leading zero; and an authority only makes sense for an https seed (with a
+     * plain one it would be ignored, and the operator would believe the connection verified).
+     */
+    private static void checkSeed(final Map<String, String> params) {
+        final String seed = params.get(KEY_SEED);
+        if (seed == null) return; // a task without a seed: no other task takes seedCa
+        final boolean https = seed.startsWith(HTTPS);
+        final String address = https ? seed.substring(HTTPS.length()) : seed;
+        final int colon = address.indexOf(':');
+        if (colon >= 0 && !validPort(address.substring(colon + 1))) throw invalidValue(KEY_SEED);
+        if (!https && params.containsKey(KEY_SEED_CA)) throw new Invalid("\"" + KEY_SEED_CA + "\" needs an https \"" + KEY_SEED + "\"");
+    }
+
+    /** Whether one to five digits (the pattern's guarantee) are a port, written without a leading zero. */
+    private static boolean validPort(final String digits) {
+        return digits.charAt(0) != '0' && Integer.parseInt(digits) <= MAX_PORT;
+    }
+
+    private static Invalid invalidValue(final String key) {
+        return new Invalid("invalid value for \"" + key + "\"");
+    }
+
+    /** An unknown key as a refusal may show it (it ends in logs): bounded, and "?" for anything that is not visible ASCII. */
+    private static String shown(final String key) {
+        if (key == null) return "null";
+        final var out = new StringBuilder();
+        key.chars().limit(MAX_KEY_SHOWN).forEach(c -> out.append(c > ' ' && c < 0x7f ? (char) c : '?'));
+        return key.length() > MAX_KEY_SHOWN ? out.append("...").toString() : out.toString();
     }
 
     /** The length of a parameter value, once the parameter is known and the value inside its limits and pattern. */
     private static int checkedLength(final Type t, final String key, final String v) {
         Param spec = t.param(key);
-        if (spec == null) throw new Invalid("unknown parameter: " + key);
-        if (v == null || v.length() > MAX_VALUE || !spec.pattern().matcher(v).matches()) throw new Invalid("invalid value for \"" + key + "\"");
+        if (spec == null) throw new Invalid("unknown parameter: " + shown(key));
+        if (v == null || v.length() > MAX_VALUE || !spec.pattern().matcher(v).matches()) throw invalidValue(key);
         return v.length();
     }
 

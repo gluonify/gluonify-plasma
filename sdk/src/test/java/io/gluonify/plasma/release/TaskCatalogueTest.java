@@ -2,12 +2,14 @@ package io.gluonify.plasma.release;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.Test;
 
 class TaskCatalogueTest {
@@ -117,6 +119,58 @@ class TaskCatalogueTest {
         }
     }
 
+    @Test void theSeedPortIsBetween1And65535WithoutALeadingZero() {
+        for (final String origin : List.of("cp1.example.org", "https", "https://cp1.example.org")) {
+            for (final String port : List.of("1", "443", "9999", "10000", "65535")) {
+                accepted(origin + ":" + port, null);
+            }
+            for (final String port : List.of("0", "00000", "00443", "0443", "65536", "99999")) {
+                refused(origin + ":" + port, null, "invalid value for \"seed\"");
+            }
+        }
+    }
+
+    @Test void theLongestInstallHiggsFitsInTheTotal() {
+        final String host = "a".repeat(253);
+        final String address = "0".repeat(45);
+        final var p = new HashMap<String, String>();
+        p.put("version", "1234.1234.1234-" + "a".repeat(16));
+        p.put("zone", host);
+        p.put("publicIp", String.join(",", Collections.nCopies(8, address)));
+        p.put("httpUrl", "https://" + host + ":65535");
+        p.put("nodeId", "a".repeat(42));
+        p.put("advertise", host);
+        p.put("seed", "https://" + host + ":65535");
+        p.put("seedToken", "a".repeat(256));
+        p.put("seedCa", "A".repeat(1000) + "==");
+        p.put("mode", "ingress-only");
+        p.put("dnsMode", "authoritative");
+        p.put("acmeEmail", "a".repeat(64) + "@" + "a".repeat(200));
+        p.put("wireguard", "false");
+        p.put("raftTls", "false");
+        assertEquals(TaskCatalogue.TYPES.get("install-higgs").params().stream().map(TaskCatalogue.Param::name).collect(Collectors.toSet()), p.keySet());
+        assertEquals(p, TaskCatalogue.validate("install-higgs", p, B));
+        final int total = p.values().stream().mapToInt(String::length).sum();
+        assertTrue(total > 2048 && total < TaskCatalogue.MAX_TOTAL, "total " + total);
+    }
+
+    @Test void anUnknownKeyIsCleanedAndBoundedInTheRefusal() {
+        final var expected = new LinkedHashMap<String, String>();
+        expected.put("command", "command");
+        expected.put("x\n2026-12-23 INFO forged", "x?2026-12-23?INFO?forged");
+        expected.put("a\r\u001b[31m\u2028\u202e\u007f\u00e9", "a??[31m????");
+        expected.put("", "");
+        expected.put("k".repeat(64), "k".repeat(64));
+        expected.put("k".repeat(5000), "k".repeat(64) + "...");
+        expected.put(null, "null");
+        expected.forEach((key, shown) -> {
+            final var p = higgs();
+            p.put(key, "x");
+            final var e = assertThrows(TaskCatalogue.Invalid.class, () -> TaskCatalogue.validate("install-higgs", p, B));
+            assertEquals("unknown parameter: " + shown, e.getMessage());
+        });
+    }
+
     @Test void nothingAShellReadsPassesInASeedOrItsAuthority() {
         for (final String bad : List.of(" ", "\t", "\n", "\r", "\r\n", "\0", "\u001b", "\u007f", "\u0085", "\u00a0", "\u2028", "\"", "'", "`", "$", "$(id)", "${HOME}", ";", "&", "|",
                 "<", ">", "*", "\\", " --admin-token x", "\u0661", "\u00e9")) {
@@ -189,7 +243,7 @@ class TaskCatalogueTest {
         TaskCatalogue.TYPES.forEach((name, type) -> actual.put(name, described(type)));
         assertEquals(expected, actual);
         assertEquals(16, TaskCatalogue.MAX_PARAMS);
-        assertEquals(2048, TaskCatalogue.MAX_TOTAL);
+        assertEquals(4096, TaskCatalogue.MAX_TOTAL);
     }
 
     /** A task type on one line, without the two parameters of the seed's address ("!": mandatory, "*": secret). */
