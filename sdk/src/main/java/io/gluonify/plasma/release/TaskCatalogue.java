@@ -8,12 +8,16 @@ import java.util.regex.Pattern;
 
 /**
  * CLOSED catalogue of the tasks a node accepts from the control-plane (see gluonify-codex/docs/BOOTSTRAP.md). A type absent from here is refused; each parameter has a strict
- * pattern, and no unknown parameter is tolerated. A parameter is NEVER a command, a path or a URL: only a name, an address, a version or a boolean.
+ * pattern, and no unknown parameter is tolerated. A parameter is NEVER a command or a path: only a name, an address (a host, or the origin of a control-plane, never with a path), a
+ * version, a boolean, a token or a certificate.
  * The same catalogue serves the control-plane (before sending) and the node (before executing): the node does not trust the sender.
  */
 public final class TaskCatalogue {
     private static final String KEY_VERSION = "version";
     private static final String KEY_COMPONENT = "component";
+    private static final String KEY_SEED = "seed";
+    private static final String KEY_SEED_CA = "seedCa";
+    private static final String HTTPS = "https://";
     private TaskCatalogue() {}
 
     public static final String BOOTSTRAP = "bootstrap";
@@ -36,7 +40,8 @@ public final class TaskCatalogue {
     }
 
     public static final int MAX_PARAMS = 16;
-    public static final int MAX_VALUE = 512;
+    /** Longest value of any parameter. Every pattern has its own, lower bound; the longest is {@code seedCa} (1002 characters). */
+    public static final int MAX_VALUE = 1024;
     public static final int MAX_TOTAL = 2048;
 
     static final Pattern VERSION = ReleaseManifest.VERSION_PATTERN;
@@ -46,6 +51,10 @@ public final class TaskCatalogue {
     static final Pattern ADDRESS = Pattern.compile("([A-Za-z0-9][A-Za-z0-9.-]{0,251}|[0-9A-Fa-f:]{2,45})");
     static final Pattern IPS = Pattern.compile("[0-9A-Fa-f:.]{2,45}(,[0-9A-Fa-f:.]{2,45}){0,7}");
     static final Pattern HOSTPORT = Pattern.compile("[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?:\\d{1,5}");
+    /** The control-plane to join: {@code host:port} (plain), or its https origin. Matched whole ({@code matches()}); only the second form holds a slash. */
+    static final Pattern SEED = Pattern.compile(HOSTPORT.pattern() + "|" + HTTPS + HOST.pattern() + "(:\\d{1,5})?");
+    /** A certificate: standard base64 of its DER, on one line. */
+    static final Pattern CERTIFICATE = Pattern.compile("[A-Za-z0-9+/]{100,1000}={0,2}");
     static final Pattern URL = Pattern.compile("https?://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:\\d{1,5})?");
     static final Pattern TOKEN = Pattern.compile("[A-Za-z0-9._~-]{8,256}");
     static final Pattern EMAIL = Pattern.compile("[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,200}");
@@ -72,7 +81,9 @@ public final class TaskCatalogue {
         t.put("install-strange", new Type("install-strange", boot, List.of(req(KEY_VERSION, VERSION), req("role", ROLE), opt("runtime", RUNTIME),
                 opt("address", ADDRESS), opt("wireguard", BOOL)), 900));
         t.put("install-higgs", new Type("install-higgs", boot, List.of(req(KEY_VERSION, VERSION), req("zone", HOST), req("publicIp", IPS), req("httpUrl", URL),
-                req("nodeId", NAME), req("advertise", HOST), req("seed", HOSTPORT), new Param("seedToken", TOKEN, true, true), opt("mode", CP_MODE),
+                req("nodeId", NAME), req("advertise", HOST), req(KEY_SEED, SEED), new Param("seedToken", TOKEN, true, true),
+                // the authority of an https seed that no public root signs: public data, added by the control-plane at send time
+                opt(KEY_SEED_CA, CERTIFICATE), opt("mode", CP_MODE),
                 opt("dnsMode", DNS_MODE), opt("acmeEmail", EMAIL), opt("wireguard", BOOL),
                 // mutual TLS on the control-planes' Raft: the cluster's own setting, added by the control-plane at send time (every member has the same value)
                 opt("raftTls", BOOL)), 900));
@@ -86,7 +97,7 @@ public final class TaskCatalogue {
 
     /**
      * Validates a task for an execution mode; returns the parameters (copy). Rejects: unknown type or type not allowed in this mode, unknown or missing parameter, too long
-     * or outside the pattern, too many parameters.
+     * or outside the pattern, too many parameters, an authority ({@code seedCa}) for a seed that is not https.
      */
     public static Map<String, String> validate(final String type, final Map<String, String> params, final String mode) {
         Type t = type == null ? null : TYPES.get(type);
@@ -102,7 +113,15 @@ public final class TaskCatalogue {
         }
         if (total > MAX_TOTAL) throw new Invalid("parameters too large");
         for (Param spec : t.params()) if (spec.required() && !out.containsKey(spec.name())) throw new Invalid("missing mandatory parameter: " + spec.name());
+        checkSeedAuthority(out);
         return out;
+    }
+
+    /** An authority only makes sense for an https seed: with a plain one it would be ignored, and the operator would believe the connection verified. */
+    private static void checkSeedAuthority(final Map<String, String> params) {
+        if (params.containsKey(KEY_SEED_CA) && !params.getOrDefault(KEY_SEED, "").startsWith(HTTPS)) {
+            throw new Invalid("\"" + KEY_SEED_CA + "\" needs an https \"" + KEY_SEED + "\"");
+        }
     }
 
     /** The length of a parameter value, once the parameter is known and the value inside its limits and pattern. */

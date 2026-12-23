@@ -3,8 +3,11 @@ package io.gluonify.plasma.release;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import org.junit.jupiter.api.Test;
 
 class TaskCatalogueTest {
@@ -73,6 +76,131 @@ class TaskCatalogueTest {
         }
         var strange = new HashMap<>(Map.of("version", "1.2.3", "role", "worker", "raftTls", "true"));
         assertThrows(TaskCatalogue.Invalid.class, () -> TaskCatalogue.validate("install-strange", strange, B)); // only a control-plane takes it
+    }
+
+    private static final String CA = "MIIB+/09".repeat(75);
+
+    private static void accepted(final String seed, final String ca) {
+        final var p = higgs();
+        p.put("seed", seed);
+        if (ca != null) p.put("seedCa", ca);
+        assertEquals(p, TaskCatalogue.validate("install-higgs", p, B));
+    }
+
+    private static void refused(final String seed, final String ca, final String message) {
+        final var p = higgs();
+        p.put("seed", seed);
+        if (ca != null) p.put("seedCa", ca);
+        final var e = assertThrows(TaskCatalogue.Invalid.class, () -> TaskCatalogue.validate("install-higgs", p, B), seed + " / " + ca);
+        assertEquals(message, e.getMessage());
+    }
+
+    @Test void seedIsAHostPortOrAnHttpsOrigin() {
+        final String longest = "a".repeat(253);
+        for (final String seed : List.of("cp1.example.org:8081", "10.0.0.5:8081", "https:8081", longest + ":65535", "https://cp1.example.org", "https://cp1.example.org:8444",
+                "https://10.0.0.5:8444", "https://cp1", "https://" + longest + ":65535")) {
+            accepted(seed, null);
+        }
+    }
+
+    @Test void anyOtherSeedIsRefused() {
+        final String tooLong = "a".repeat(254);
+        for (final String seed : List.of("", "cp1.example.org", "http://cp1.example.org:8081", "http://cp1.example.org", "HTTPS://cp1.example.org", "ftp://cp1.example.org",
+                "https://", "https://:8444", "https:///etc", "https:/cp1.example.org", "//cp1.example.org:8444", "https://https://cp1.example.org",
+                "https://cp1.example.org/", "https://cp1.example.org:8444/join", "https://cp1.example.org/../x", "cp1.example.org:8081/x",
+                "https://cp1.example.org?a=b", "https://cp1.example.org#x", "https://cp1.example.org:8444?a", "https://cp1.example.org:8444#x",
+                "https://user@cp1.example.org", "https://user:secret@cp1.example.org:8444", "https://cp1.example.org@evil.example",
+                "https://cp1.example.org:", "https://cp1.example.org:port", "https://cp1.example.org:123456", "https://cp1.example.org:-1", "https://-x.example.org",
+                "https://CP1.example.org", "https://[2001:db8::1]:8444", "https://cp1.example.org\\x", "https://cp1_a.example.org",
+                "https://" + tooLong, "https://" + tooLong + ":8444", tooLong + ":8081", "https://" + "a".repeat(2000))) {
+            refused(seed, null, "invalid value for \"seed\"");
+        }
+    }
+
+    @Test void nothingAShellReadsPassesInASeedOrItsAuthority() {
+        for (final String bad : List.of(" ", "\t", "\n", "\r", "\r\n", "\0", "\u001b", "\u007f", "\u0085", "\u00a0", "\u2028", "\"", "'", "`", "$", "$(id)", "${HOME}", ";", "&", "|",
+                "<", ">", "*", "\\", " --admin-token x", "\u0661", "\u00e9")) {
+            for (final String seed : List.of("https://cp1.example.org" + bad, bad + "https://cp1.example.org", "https://cp1" + bad + ".example.org", "https://cp1.example.org:8444" + bad,
+                    "cp1.example.org:8081" + bad, bad + "cp1.example.org:8081")) {
+                refused(seed, null, "invalid value for \"seed\"");
+            }
+            for (final String ca : List.of(CA + bad, bad + CA, CA + bad + CA.substring(0, 100))) {
+                refused("https://cp1.example.org:8444", ca, "invalid value for \"seedCa\"");
+            }
+        }
+    }
+
+    @Test void seedCaIsOneLineOfStandardBase64() {
+        final String seed = "https://cp1.example.org:8444";
+        for (final String ca : List.of(CA, CA + "=", CA + "==", "A".repeat(100), "A".repeat(1000), "A".repeat(1000) + "==")) {
+            accepted(seed, ca);
+        }
+        for (final String ca : List.of("", "==", "A".repeat(99), "A".repeat(99) + "==", "A".repeat(1001), "A".repeat(1001) + "=", "A".repeat(1000) + "===", "A".repeat(5000), CA + "===",
+                CA + "==" + CA.substring(0, 100), CA + "=A", "=" + CA, CA + "-_", "-----BEGIN CERTIFICATE-----" + CA, "/etc/ssl/ca.pem")) {
+            refused(seed, ca, "invalid value for \"seedCa\"");
+        }
+    }
+
+    @Test void seedCaNeedsAnHttpsSeed() {
+        accepted("https://cp1.example.org", CA);
+        for (final String seed : List.of("cp1.example.org:8081", "https:8081")) {
+            refused(seed, CA, "\"seedCa\" needs an https \"seed\"");
+        }
+        final var noSeed = higgs();
+        noSeed.remove("seed");
+        noSeed.put("seedCa", CA);
+        final var e = assertThrows(TaskCatalogue.Invalid.class, () -> TaskCatalogue.validate("install-higgs", noSeed, B));
+        assertEquals("missing mandatory parameter: seed", e.getMessage());
+    }
+
+    @Test void seedCaIsPublicAndOnlyForAControlPlane() {
+        final var p = higgs();
+        p.put("seed", "https://cp1.example.org:8444");
+        p.put("seedCa", CA);
+        final var masked = TaskCatalogue.masked("install-higgs", p);
+        assertEquals(CA, masked.get("seedCa"));
+        assertEquals("***", masked.get("seedToken"));
+        final var spec = TaskCatalogue.TYPES.get("install-higgs").param("seedCa");
+        assertFalse(spec.required());
+        assertFalse(spec.secret());
+        for (final var t : TaskCatalogue.TYPES.values()) {
+            if (!t.name().equals("install-higgs")) assertNull(t.param("seedCa"), t.name());
+        }
+    }
+
+    @Test void theOtherTasksAndParametersAreUnchanged() {
+        final String version = TaskCatalogue.VERSION.pattern();
+        final var expected = new LinkedHashMap<String, String>();
+        expected.put("report-status", "[agent, bootstrap] 30");
+        expected.put("install-wireguard", "[agent, bootstrap] 600 version!=" + version);
+        expected.put("install-containerd", "[agent, bootstrap] 900 version!=" + version);
+        expected.put("install-strange", "[bootstrap] 900 version!=" + version + " role!=worker|storage runtime=process|containerd"
+                + " address=([A-Za-z0-9][A-Za-z0-9.-]{0,251}|[0-9A-Fa-f:]{2,45}) wireguard=true|false");
+        expected.put("install-higgs", "[bootstrap] 900 version!=" + version + " zone!=[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?"
+                + " publicIp!=[0-9A-Fa-f:.]{2,45}(,[0-9A-Fa-f:.]{2,45}){0,7} httpUrl!=https?://[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?(:\\d{1,5})?"
+                + " nodeId!=[a-z0-9]([-a-z0-9]{0,40}[a-z0-9])? advertise!=[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])? seedToken!*=[A-Za-z0-9._~-]{8,256}"
+                + " mode=full|ingress-only|management dnsMode=authoritative|cloudflare|external acmeEmail=[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9.-]{1,200}"
+                + " wireguard=true|false raftTls=true|false");
+        expected.put("rotate-release-key", "[agent, bootstrap] 120 version!=" + version + " finalize=true|false");
+        expected.put("update", "[agent] 900 component!=strange|higgs version!=" + version);
+        expected.put("rollback", "[agent] 300 component!=strange|higgs");
+        expected.put("uninstall", "[agent] 300 component!=strange|higgs|all purge=true|false");
+        final var actual = new LinkedHashMap<String, String>();
+        TaskCatalogue.TYPES.forEach((name, type) -> actual.put(name, described(type)));
+        assertEquals(expected, actual);
+        assertEquals(16, TaskCatalogue.MAX_PARAMS);
+        assertEquals(2048, TaskCatalogue.MAX_TOTAL);
+    }
+
+    /** A task type on one line, without the two parameters of the seed's address ("!": mandatory, "*": secret). */
+    private static String described(final TaskCatalogue.Type type) {
+        final var line = new StringBuilder(new TreeSet<>(type.modes()) + " " + type.timeoutSec());
+        for (final var p : type.params()) {
+            if (!Set.of("seed", "seedCa").contains(p.name())) {
+                line.append(' ').append(p.name()).append(p.required() ? "!" : "").append(p.secret() ? "*" : "").append('=').append(p.pattern().pattern());
+            }
+        }
+        return line.toString();
     }
 
     @Test void maskedSecrets() {
