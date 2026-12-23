@@ -320,7 +320,7 @@ class WireGuardTest {
         }
     }
 
-    @Test void aRepairThatFailsIsTriedAgain() throws Exception {
+    @Test void aRepairThatFailsIsTriedAgain() {
         inet = "";
         final WireGuard wg = machine("ip addr add");
         for (int i = 0; i < 5; i++) assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of()));
@@ -344,8 +344,8 @@ class WireGuardTest {
 
     @Test void noTunnelWithoutTheGuardRoute() {
         final WireGuard wg = machine("ip route", SHOW);
-        final List<WireGuard.Peer> peers = List.of(new WireGuard.Peer("n-1", KEY, "192.0.2.10:51820", "10.77.0.3"));
-        final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, peers));
+        final List<WireGuard.Peer> wanted = List.of(new WireGuard.Peer("n-1", KEY, "192.0.2.10:51820", "10.77.0.3"));
+        final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, wanted));
         assertEquals(List.of(GUARD, SHOW), calls, "neither interface nor peer");
         assertTrue(e.getMessage().startsWith("guard route of the mesh not installed: no tunnel is created"), e.getMessage());
         assertTrue(e.getMessage().endsWith(GUARD + " : RTNETLINK answers: Operation not permitted"), e.getMessage());

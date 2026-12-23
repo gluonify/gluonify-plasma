@@ -6,6 +6,7 @@
   - L3 (gluonify-chamber): the installer refuses `--wireguard` when a route other than `wg0`'s lies inside 10.77.0.0/16 or for the same range.
   - L4: read `ip route show 10.77.0.0/16 dev wg0` too, and restore the kernel's route when it is missing.
   - L7 (gluonify-strange): a failed `apply` marks the mesh down, and the next success closes the channel and reconnects.
+  - T1 (third pass, MEDIUM, older than round 90): with a dead first DNS server each peer given by name takes about 5 s at every call; about six of them make a Strange cycle of 30 s, Higgs's limit for declaring a node dead. Fix: a budget of about 12 s in all for the names of one call, the rest left for the next call. Until then: IP addresses for `--address`.
   - L-e: no setting for an MTU under 1380; to decide if a customer needs one.
   - L-f (gluonify-chamber): an agent without `shared` beside a control-plane fights over the key about 15 s, then once every 5 minutes; the installer sets `shared`.
   - L8 (gluonify-strange): `wg0` is only repaired after an answer of the control-plane; with the control-plane unreachable, or with a shared interface while Higgs is stopped, it stays down.
