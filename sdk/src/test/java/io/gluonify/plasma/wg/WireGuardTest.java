@@ -47,6 +47,7 @@ class WireGuardTest {
     private String flags = FLAGS_UP;
     private String key = KEY;
     private String peers = "";
+    private long now;
     private String linkFailure = "Device \"wg0\" does not exist.\n";
     private String mtu = "1380";
     private String listening = "51820";
@@ -65,7 +66,7 @@ class WireGuardTest {
         };
     }
 
-    /** Applies the wanted state, and gives the lines logged. */
+    /** Applies the wanted state, and gives the lines logged; a failure is the last one, prefixed by FAILED. */
     private List<String> logged(final WireGuard wg) throws Exception {
 
         final List<String> lines = new ArrayList<>();
@@ -93,6 +94,8 @@ class WireGuardTest {
         log.addHandler(handler);
         try {
             wg.apply("10.77.0.2", 51820, List.of());
+        } catch (IOException e) {
+            lines.add("FAILED " + e.getMessage());
         } finally {
             log.removeHandler(handler);
         }
@@ -117,7 +120,7 @@ class WireGuardTest {
             final boolean fails = List.of(failing).stream().anyMatch(line::startsWith);
             if (!fails) return new WireGuard.Result(0, answer(line));
             return line.equals(SHOW) ? new WireGuard.Result(1, linkFailure) : new WireGuard.Result(2, "RTNETLINK answers: Operation not permitted\n");
-        });
+        }, () -> now);
     }
 
     @Test void theGuardRouteComesBeforeTheInterface() throws Exception {
@@ -158,7 +161,7 @@ class WireGuardTest {
 
     @Test void anotherListenPortIsReplaced() throws Exception {
         listening = "40000";
-        assertEquals(List.of("wg0 had this machine's key and listened on port 40000 instead of 51820: repaired"), logged(machine()));
+        assertEquals(List.of("wg0 listened on port 40000 instead of 51820: repaired"), logged(machine()));
         assertEquals(List.of(GUARD, SHOW, PEERS, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
     }
 
@@ -167,7 +170,7 @@ class WireGuardTest {
             key = other;
             calls.clear();
             final List<String> lines = logged(machine());
-            assertEquals(List.of("wg0 had another private key and listened on port 51820 instead of 51820: repaired"), lines);
+            assertEquals(List.of("wg0 had another private key and listened on port 51820: repaired"), lines);
             assertEquals(List.of(GUARD, SHOW, PEERS, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
         }
     }
@@ -185,48 +188,126 @@ class WireGuardTest {
         assertEquals(KEY, machine().publicKey());
         final WireGuard failing = machine(OWN_KEY);
         assertTrue(assertThrows(IOException.class, failing::publicKey).getMessage().startsWith("wg pubkey: RTNETLINK"));
-        final WireGuard silent = new WireGuard(keyFile(), (command, input) -> new WireGuard.Result(0, "nonsense"));
+        final WireGuard silent = new WireGuard(keyFile(), (command, input) -> new WireGuard.Result(0, "nonsense"), () -> 0);
         assertEquals("wg pubkey: no public key in the answer", assertThrows(IOException.class, silent::publicKey).getMessage());
     }
 
-    @Test void aContestedInterfaceIsLeftAloneAfterThreeRepairs() throws Exception {
+    @Test void aContestedInterfaceIsRepairedEveryFiveMinutesOnly() throws Exception {
         inet = "    inet 10.77.0.5/16 scope global wg0\n";
         key = "B".repeat(43) + "=";
         final WireGuard wg = machine();
         final List<String> lines = new ArrayList<>();
         for (int i = 0; i < 20; i++) lines.addAll(logged(wg));
-        assertEquals(3, count(FLUSH));
-        assertEquals(3, count(ADD));
-        assertEquals(3, count(SET_KEY));
-        assertEquals(7, lines.size(), "three repairs of two properties, then one error: " + lines);
-        assertTrue(lines.get(6).startsWith("another program sets the private key or port, address of wg0"), lines.get(6));
-        assertTrue(lines.get(6).contains("gluonify.strange.wireguard.shared=true"), lines.get(6));
+        assertEquals(List.of(3L, 3L, 3L), List.of(count(FLUSH), count(ADD), count(SET_KEY)));
+        final List<String> failures = lines.stream().filter(l -> l.startsWith("FAILED")).toList();
+        assertEquals(17, failures.size(), "the caller sees it at each call");
+        assertEquals(1, Set.copyOf(failures).size(), "with one message, which it logs once");
+        assertTrue(failures.get(0).contains("gluonify.strange.wireguard.shared=true"), failures.get(0));
+        assertEquals(8, lines.size() - failures.size(), "three repairs of two properties, then one line for each: " + lines);
         assertFalse(String.join("", lines).contains(key), "a key is never logged");
-        inet = RIGHT_ADDRESS;
-        key = KEY;
-        assertEquals(List.of(), logged(wg));
-        inet = "";
-        assertEquals(List.of("wg0 had the address [] instead of 10.77.0.2/16: repaired"), logged(wg), "a right reading starts the repairs again");
+        now += WireGuard.PAUSE_MS;
+        for (int i = 0; i < 20; i++) assertEquals(List.of(failures.get(0)), logged(wg));
+        assertEquals(List.of(4L, 4L, 4L), List.of(count(FLUSH), count(ADD), count(SET_KEY)), "one more");
     }
 
-    @Test void aThirdRepairThatHoldsIsNotAContest() throws Exception {
+    /** One wg0 for two programs: what each one writes is what both read. */
+    private WireGuard owner(final String ownKey, final String ownAddress) {
+
+        return new WireGuard(keyFile(), (command, input) -> {
+            final String line = String.join(" ", command);
+            if (line.equals(OWN_KEY)) return new WireGuard.Result(0, ownKey);
+            if (line.contains("private-key")) key = ownKey;
+            if (line.equals(FLUSH)) inet = "";
+            if (line.startsWith("ip addr add")) inet = "    inet " + ownAddress + "/16 scope global wg0\n";
+            if (line.equals(BRING_UP)) flags = FLAGS_UP;
+            return new WireGuard.Result(0, answer(line));
+        }, () -> now);
+    }
+
+    @Test void theOwnerThatStaysAloneTakesTheInterfaceBackWithoutARestart() throws Exception {
+        final String agentKey = "B".repeat(43) + "=";
+        final WireGuard controlPlane = owner(KEY, "10.77.0.2");
+        final WireGuard agent = owner(agentKey, "10.77.0.5");
+        key = agentKey; // the first owner of an interface is the one that keeps it
+        inet = "    inet 10.77.0.5/16 scope global wg0\n";
+        int failures = 0;
+        for (int i = 0; i < 100; i++) {
+            now += 5_000;
+            if (!attempt(controlPlane, "10.77.0.2")) failures++;
+            attempt(agent, "10.77.0.5");
+        }
+        assertTrue(failures > 90, "the control-plane gave way: " + failures);
+        assertEquals(agentKey, key);
+        final List<Boolean> after = new ArrayList<>();
+        for (int i = 0; i < 70; i++) { // the agent is restarted with shared=true: it no longer touches the interface
+            now += 5_000;
+            after.add(attempt(controlPlane, "10.77.0.2"));
+        }
+        assertEquals(KEY, key);
+        assertTrue(inet.contains("10.77.0.2/16"), inet);
+        assertTrue(after.get(69));
+        inet = "";
+        assertEquals(List.of("wg0 had the address [] instead of 10.77.0.2/16: repaired"), logged(controlPlane), "back to normal repairs");
+    }
+
+    private static boolean attempt(final WireGuard wg, final String self) throws InterruptedException {
+
+        try {
+            wg.apply(self, 51820, List.of());
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
+    }
+
+    @Test void theEndOfAContestIsSaidOnceTheValueHolds() throws Exception {
+        inet = "";
+        final WireGuard wg = machine();
+        for (int i = 0; i < 5; i++) logged(wg);
+        inet = RIGHT_ADDRESS;
+        assertEquals(List.of(), logged(wg));
+        inet = "";
+        assertTrue(logged(wg).get(0).startsWith("FAILED"), "right once: the other program had not run yet");
+        inet = RIGHT_ADDRESS;
+        final List<String> lines = new ArrayList<>();
+        for (int i = 0; i < 5; i++) lines.addAll(logged(wg));
+        assertEquals(List.of("the address of wg0 is no longer set by another program"), lines);
+    }
+
+    @Test void anInterfaceThatGoesDownAgainIsAlwaysBroughtUp() throws Exception {
         final WireGuard wg = machine();
         final List<String> lines = new ArrayList<>();
         flags = FLAGS_DOWN;
-        for (int i = 0; i < 3; i++) lines.addAll(logged(wg));
+        for (int i = 0; i < 20; i++) lines.addAll(logged(wg));
+        assertEquals(20, count(BRING_UP), "never a contest: nobody loses anything");
+        assertEquals(List.of("wg0 was down: repaired", "wg0 was down: repaired", "wg0 was down: repaired",
+                "wg0 goes down again after each repair: brought up at each call, no longer logged"), lines);
         flags = FLAGS_UP;
-        lines.addAll(logged(wg));
-        assertEquals(List.of("wg0 was down: repaired", "wg0 was down: repaired", "wg0 was down: repaired"), lines);
+        assertEquals(List.of(), logged(wg));
+        flags = FLAGS_DOWN;
+        assertEquals(List.of("wg0 was down: repaired"), logged(wg));
     }
 
-    @Test void onlyTheContestedPropertyIsLeftAlone() throws Exception {
+    @Test void aContestedMtuIsNoFailureAndLeavesTheOthersAlone() throws Exception {
         mtu = "1420";
         final WireGuard wg = machine();
-        for (int i = 0; i < 20; i++) logged(wg);
+        final List<String> lines = new ArrayList<>();
+        for (int i = 0; i < 20; i++) lines.addAll(logged(wg));
         assertEquals(3, count(BRING_UP));
+        assertEquals("the MTU of wg0 is set again by another program after each repair: one repair every 5 min until it holds", lines.get(3));
+        assertEquals(4, lines.size(), lines.toString());
         listening = "40000";
         assertEquals(1, logged(wg).size());
         assertEquals(1, count(SET_KEY));
+    }
+
+    @Test void theGuardAloneIsOneCommand() throws Exception {
+        WireGuard.guard((command, input) -> {
+            calls.add(String.join(" ", command));
+            return new WireGuard.Result(0, "");
+        });
+        assertEquals(List.of(GUARD), calls);
+        assertThrows(IOException.class, () -> WireGuard.guard((command, input) -> new WireGuard.Result(2, "refused")));
     }
 
     @Test void repairsWithARightReadingInBetweenNeverStop() throws Exception {
@@ -353,7 +434,7 @@ class WireGuardTest {
         final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(1, null))));
         assertTrue(calls.containsAll(List.of(removal(0), removal(3), BRING_UP)), calls.toString());
         assertEquals(List.of("D"), set());
-        assertTrue(e.getMessage().startsWith("wg set wg0 peer … remove : "), "the first failure: " + e.getMessage());
+        assertEquals("wg set wg0 peer … remove : RTNETLINK answers: Operation not permitted; also: wg set wg0 private-key … listen-port 51820 : RTNETLINK answers: Operation not permitted", e.getMessage());
         assertFalse(e instanceof WireGuard.IncompleteMeshException);
     }
 
@@ -411,7 +492,7 @@ class WireGuardTest {
             }
             if (line.contains("allowed-ips")) tried.add("other");
             return new WireGuard.Result(0, answer(line));
-        });
+        }, () -> now);
         final List<WireGuard.Peer> wanted = List.of(peer(0, "a.example:1"), peer(1, "b.example:1"), peer(2, "192.0.2.1:1"));
         final Set<String> messages = new HashSet<>();
         for (int i = 0; i < 3; i++) messages.add(assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, wanted)).getMessage());
@@ -435,11 +516,14 @@ class WireGuardTest {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {"", "192.168.1.5", "10.78.0.2", "10.77.0.2/16", "10.77.0.256", "10.77.00.2", "10.77.0", "10x77.0.2", "fd00::1"})
-    void anAddressOutsideTheMeshIsRefusedBeforeAnyCommand(final String self) {
+    void withAnAddressOutsideTheMeshOnlyTheGuardAndTheRemovalsAreDone(final String self) {
 
+        peers = key(0) + "\n" + key(1) + "\n";
+        inet = "";
         final WireGuard wg = machine();
-        assertThrows(IOException.class, () -> wg.apply(self, 51820, List.of()));
-        assertEquals(List.of(), calls);
+        final IOException e = assertThrows(IOException.class, () -> wg.apply(self, 51820, List.of(peer(1, null), peer(2, null))));
+        assertTrue(e.getMessage().startsWith("mesh address of this machine refused"), e.getMessage());
+        assertEquals(List.of(GUARD, SHOW, PEERS, removal(0)), calls);
     }
 
     @Test void aPeerNeverGetsMoreThanItsMeshAddress() {

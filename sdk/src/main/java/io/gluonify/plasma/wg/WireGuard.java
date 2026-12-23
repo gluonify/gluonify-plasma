@@ -17,12 +17,12 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 /**
  * Management of a machine's WireGuard interface (Linux kernel, {@code ip} and {@code wg} tools of wireguard-tools): local key, interface, address, peers. Idempotent:
@@ -41,16 +41,22 @@ public final class WireGuard {
     private static final String SHOW = "show";
     private static final String REPAIRED = ": repaired";
     private static final String PEER = "peer";
+    private static final int PAUSE_MINUTES = 5;
+    private static final String CONTEST_FAILURE = "another program sets the private key, the port or the address of " + Overlay.INTERFACE + " again after each repair: the mesh of this"
+            + " machine does not work. Likely cause: the control-plane and the agent of this machine each manage the interface; set gluonify.strange.wireguard.shared=true"
+            + " (GLUONIFY_STRANGE_WIREGUARD_SHARED) for the agent and restart it alone. One repair is tried every " + PAUSE_MINUTES + " min";
     private static final String UNRESOLVED = "the name of its endpoint, or of another peer's, was not resolved in time";
     private static final String DEV = "dev";
     private static final String SET = "set";
     /** Metric of the guard route: any value above 0, the metric of the route the kernel adds with the interface's address, which must win while the tunnel is up. */
     private static final String GUARD_METRIC = "9999";
     /**
-     * Repairs in a row of one property, without reading it right in between, after which it is left as it is: another program puts its own value back, and two
+     * Repairs in a row of one property, without reading it right in between, after which the next ones are spaced ({@link #PAUSE_MS}): another program puts its own value back, and two
      * programs that correct each other every few seconds cut the tunnel for both.
      */
     private static final int MAX_REPAIRS = 3;
+    /** Time between two repairs of a contested property: long beside the cut of a few seconds that each one costs when the other program is still there. */
+    static final long PAUSE_MS = PAUSE_MINUTES * 60_000L;
     /**
      * Longest wait for a command; it is then destroyed. They all answer in milliseconds, except {@code wg set} with the name of a machine in an endpoint, which waits for
      * the resolver: 5 s is the resolver's own wait for one server. By itself {@code wg} would try a name again for more than a minute ({@link #NO_RETRY}).
@@ -120,33 +126,60 @@ public final class WireGuard {
         void run() throws IOException, InterruptedException;
     }
 
-    /** A property of the interface: repaired when it is wrong, until another program is seen to put its own value back each time. */
-    private static final class Property {
+    /**
+     * A property of the interface, repaired when it is wrong. When another program is seen to put its own value back each time, the property is contested: one repair every
+     * {@link #PAUSE_MS} only, so that the other program does not lose the tunnel every few seconds and so that this one takes over once it is alone.
+     */
+    private final class Property {
 
         private final String name;
-        /** Repairs done since the property was last read right. */
+        /** Repairs done since the property was last right. */
         private int repairs;
-        /** Read wrong again after the last repair allowed. */
+        /** Readings in a row that were right. */
+        private int right;
         private boolean contested;
+        /** When a contested property may be repaired again. */
+        private long retryAt;
 
         Property(final String name) {
 
             this.name = name;
         }
 
-        /** Repairs the property if it is wrong, and logs it, unless it is contested. */
-        void settle(final boolean right, final Action action, final Supplier<String> what) throws IOException, InterruptedException {
+        /** Takes a reading of the property, and repairs it if it is wrong, with one line per repair as long as it is not contested. */
+        void settle(final boolean ok, final Action action, final Supplier<String> what) throws IOException, InterruptedException {
 
-            if (right) {
-                repairs = 0;
-                contested = false;
-            } else if (repairs >= MAX_REPAIRS) {
-                contested = true;
-            } else {
+            right = ok ? right + 1 : 0;
+            if (ok) {
+                calm();
+            } else if (repairs < MAX_REPAIRS) {
                 action.run();
                 repairs++;
                 LOG.warning(what);
+            } else if (!contested) {
+                contested = true;
+                retryAt = clock.getAsLong() + PAUSE_MS;
+                LOG.warning(() -> "the " + name + " of " + Overlay.INTERFACE + " is set again by another program after each repair: one repair every " + PAUSE_MINUTES
+                        + " min until it holds");
+            } else if (clock.getAsLong() >= retryAt) {
+                retryAt = clock.getAsLong() + PAUSE_MS;
+                action.run();
             }
+        }
+
+        /** A contested property must be right several times in a row: between two calls of this program, the other one may not have run yet. */
+        private void calm() {
+
+            if (contested && right < MAX_REPAIRS) return;
+            if (contested) LOG.info(() -> "the " + name + " of " + Overlay.INTERFACE + " is no longer set by another program");
+            contested = false;
+            repairs = 0;
+        }
+
+        /** Whether the property was wrong at the last reading and is left so for now. */
+        boolean lost() {
+
+            return contested && right == 0;
         }
     }
 
@@ -174,10 +207,10 @@ public final class WireGuard {
         }
     }
 
-    /** The first failure of a call, thrown once everything that can still be done was done. */
+    /** The failures of a call, thrown once everything that can still be done was done. */
     private static final class Failures {
 
-        private IOException first;
+        private final List<IOException> all = new ArrayList<>();
 
         /** Runs an action, and tells whether it succeeded. */
         boolean attempt(final Action action) throws InterruptedException {
@@ -193,12 +226,18 @@ public final class WireGuard {
 
         void add(final IOException failure) {
 
-            if (first == null) first = failure;
+            all.add(failure);
         }
 
+        /** Throws the only failure as it is, or several as one whose message has them all, the same line once. */
         void raise() throws IOException {
 
-            if (first != null) throw first;
+            if (all.isEmpty()) return;
+            final IOException first = all.get(0);
+            if (all.size() == 1) throw first;
+            final IOException several = new IOException(all.stream().map(Throwable::getMessage).distinct().collect(Collectors.joining("; also: ")), first);
+            all.stream().skip(1).forEach(several::addSuppressed);
+            throw several;
         }
     }
 
@@ -212,11 +251,12 @@ public final class WireGuard {
     private final Commands commands;
     /** Public keys of the peers whose endpoint's name was not resolved in time, the latest last: they are set after the others. */
     private final List<String> slow = new ArrayList<>();
+    private final LongSupplier clock;
     private final Property tunnel = new Property("private key or port");
     private final Property address = new Property("address");
-    private final Property state = new Property("state or MTU");
-    /** The line about a contested interface was written; once until every property is read right again. */
-    private boolean reported;
+    private final Property frame = new Property("MTU");
+    /** Calls in a row that found the interface down. */
+    private int downs;
 
     /**
      * The WireGuard interface of this machine.
@@ -225,13 +265,15 @@ public final class WireGuard {
      */
     public WireGuard(final Path keyFile) {
 
-        this(keyFile, WireGuard::execute);
+        this(keyFile, WireGuard::execute, () -> System.nanoTime() / 1_000_000);
     }
 
-    WireGuard(final Path keyFile, final Commands commands) {
+    /** The same with the commands and a clock in milliseconds. */
+    WireGuard(final Path keyFile, final Commands commands, final LongSupplier clock) {
 
         this.keyFile = keyFile;
         this.commands = commands;
+        this.clock = clock;
     }
 
     /** Public key of this machine; the private key is created on the first call (0600) and never leaves the file. */
@@ -259,25 +301,26 @@ public final class WireGuard {
     /**
      * Brings the interface to: address {@code self}, listen port, and exactly these peers. The guard route comes first, at each call: a machine whose interface was
      * created by an earlier version gets it too, and a route removed by hand comes back. An existing interface that is down, or whose private key, listen port, address or
-     * MTU is not the wanted one, is repaired; each repair is logged. A property that is wrong again after three repairs in a row is left as it is, with one ERROR: another
-     * program of the machine sets it.
+     * MTU is not the wanted one, is repaired; each repair is logged. A property that is wrong again after three repairs in a row is set by another
+     * program of the machine: it is then repaired every five minutes only, and the call fails as long as it is the key, the port or the address.
      *
      * <p>A failure does not stop the rest. The peers that must go are removed first and whatever fails, guard route included: a revoked machine must not stay a peer because
      * something else is broken, and a removal opens no way in clear (the packets for that peer then have no destination inside the interface). Without the guard
      * route the interface is neither created, repaired nor given a peer: a repair takes the address away for an instant, when only that route keeps the traffic in.
      *
-     * @param self mesh address of this machine, within {@link Overlay#SUBNET}: another one is refused before any command
+     * @param self mesh address of this machine, within {@link Overlay#SUBNET}: with another one, only the guard route is installed and the peers that must go are removed
      * @param port UDP listen port
      * @param peers the peers wanted
      * @throws IncompleteMeshException if the interface is right but a peer could not be set; the others are
-     * @throws IOException for another failure, the first one, once the rest was done
+     * @throws IOException for another failure, or several in one, once the rest was done; the same failures give the same message, which the caller logs once
      * @throws InterruptedException if a command is interrupted
      */
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
-        if (!inMesh(self)) throw new IOException("mesh address of this machine refused: not an address of " + Overlay.SUBNET);
         final Failures failures = new Failures();
-        final boolean guarded = failures.attempt(this::guardFirst);
+        final boolean known = inMesh(self);
+        if (!known) failures.add(new IOException("mesh address of this machine refused, not an address of " + Overlay.SUBNET + ": only the guard route and the removals are done"));
+        final boolean guarded = failures.attempt(this::guardFirst) && known;
         final Link link = readLink(failures);
         final boolean ready;
         if (link.presence() == Presence.ABSENT) {
@@ -413,7 +456,12 @@ public final class WireGuard {
      */
     public static void guard() throws IOException, InterruptedException {
 
-        run(WireGuard::execute, guardCommand());
+        guard(WireGuard::execute);
+    }
+
+    static void guard(final Commands commands) throws IOException, InterruptedException {
+
+        run(commands, guardCommand());
     }
 
     /** The guard route before the interface; no tunnel without it. */
@@ -432,18 +480,33 @@ public final class WireGuard {
 
         failures.attempt(() -> repairTunnel(port));
         failures.attempt(() -> repairAddress(self));
-        final boolean up = UP.matcher(link).find();
-        failures.attempt(() -> state.settle(up && MTU_SHOWN.matcher(link).find(), () -> run(UP_COMMAND),
-                () -> Overlay.INTERFACE + (up ? " had another MTU than " + MTU : " was down") + REPAIRED));
-        reportContest();
+        failures.attempt(() -> repairState(link));
+        if (tunnel.lost() || address.lost()) failures.add(new IOException(CONTEST_FAILURE));
+    }
+
+    /**
+     * A down interface is brought up at each call: that is never a contest. No component of the platform takes it down, and bringing it up takes nothing from another program,
+     * whereas a key or an address written again is taken from the one that wrote it. Only the lines are limited.
+     */
+    private void repairState(final String link) throws IOException, InterruptedException {
+
+        if (UP.matcher(link).find()) {
+            downs = 0;
+            frame.settle(MTU_SHOWN.matcher(link).find(), () -> run(UP_COMMAND), () -> Overlay.INTERFACE + " had another MTU than " + MTU + REPAIRED);
+            return;
+        }
+        run(UP_COMMAND);
+        downs++;
+        if (downs <= MAX_REPAIRS) LOG.warning(Overlay.INTERFACE + " was down" + REPAIRED);
+        else if (downs == MAX_REPAIRS + 1) LOG.warning(Overlay.INTERFACE + " goes down again after each repair: brought up at each call, no longer logged");
     }
 
     private void repairTunnel(final int port) throws IOException, InterruptedException {
 
         final boolean ownKey = derivedKey().equals(run(List.of("wg", SHOW, Overlay.INTERFACE, "public-key")).strip());
         final String listening = run(List.of("wg", SHOW, Overlay.INTERFACE, "listen-port")).strip();
-        tunnel.settle(ownKey && listening.equals(String.valueOf(port)), () -> run(keyCommand(keyFile.toString(), port)), () -> Overlay.INTERFACE + " had "
-                + (ownKey ? "this machine's key" : "another private key") + " and listened on port " + listening + " instead of " + port + REPAIRED);
+        tunnel.settle(ownKey && listening.equals(String.valueOf(port)), () -> run(keyCommand(keyFile.toString(), port)), () -> Overlay.INTERFACE
+                + (ownKey ? "" : " had another private key and") + " listened on port " + listening + (ownKey ? " instead of " + port : "") + REPAIRED);
     }
 
     private void repairAddress(final String self) throws IOException, InterruptedException {
@@ -453,18 +516,6 @@ public final class WireGuard {
             run(List.of("ip", "-4", ADDR, "flush", DEV, Overlay.INTERFACE)); // before the addition: removing a first address also removes the later ones of its range
             run(addressCommand(self));
         }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + PREFIX + REPAIRED);
-    }
-
-    private void reportContest() {
-
-        final List<String> contested = Stream.of(tunnel, address, state).filter(p -> p.contested).map(p -> p.name).toList();
-        if (!contested.isEmpty() && !reported) {
-            LOG.severe(() -> "another program sets the " + String.join(", ", contested) + " of " + Overlay.INTERFACE + " again after each repair: left as it is, the mesh of this"
-                    + " machine may not work. Likely cause: the control-plane and the agent of this machine each manage the interface; set"
-                    + " gluonify.strange.wireguard.shared=true (GLUONIFY_STRANGE_WIREGUARD_SHARED) for the agent and restart it. Repairs resume once the interface is read"
-                    + " right, or at a restart of this process");
-        }
-        reported = !contested.isEmpty();
     }
 
     // ---------- pure functions (tested)
