@@ -1,6 +1,7 @@
 package io.gluonify.plasma.wg;
 
 import java.io.IOException;
+import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -32,10 +33,16 @@ public final class WireGuard {
     private static final String SET = "set";
     /** Metric of the guard route: any value above 0, the metric of the route the kernel adds with the interface's address, which must win while the tunnel is up. */
     private static final String GUARD_METRIC = "9999";
+    /** MTU of the interface: 1500 less the 80 bytes of WireGuard over IPv6, and a margin for the paths below 1500 (VXLAN, cloud networks). */
+    private static final String MTU = "1380";
+    private static final Pattern MTU_SHOWN = Pattern.compile("\\bmtu " + MTU + "\\b");
     /** The administrative state in the flags of {@code ip link show}: {@code <POINTOPOINT,NOARP,UP,LOWER_UP>}. */
     private static final Pattern UP = Pattern.compile("[<,]UP[,>]");
     /** An IPv4 address with its prefix length in the output of {@code ip addr show}. */
     private static final Pattern INET = Pattern.compile("\\binet (\\S+)");
+
+    /** The last command of a creation, and the repair of an interface that is down or has another MTU. */
+    private static final List<String> UP_COMMAND = List.of("ip", LINK, SET, Overlay.INTERFACE, "mtu", MTU, "up");
 
     /** A mesh peer: public key, underlying endpoint (host:UDP port) and address in the mesh. */
     public record Peer(String id, String publicKey, String endpoint, String overlay) {}
@@ -56,11 +63,12 @@ public final class WireGuard {
          * Runs a command to its end.
          *
          * @param command the command and its arguments
+         * @param input its standard input
          * @return its outcome
          * @throws IOException if it cannot be started
          * @throws InterruptedException if the wait is interrupted
          */
-        Result execute(List<String> command) throws IOException, InterruptedException;
+        Result execute(List<String> command, String input) throws IOException, InterruptedException;
     }
 
     private final Path keyFile;
@@ -91,18 +99,23 @@ public final class WireGuard {
             Files.writeString(tmp, priv + "\n", StandardCharsets.UTF_8);
             Files.move(tmp, keyFile, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
         }
-        Process p = new ProcessBuilder("wg", "pubkey").redirectErrorStream(true).start();
-        p.getOutputStream().write(Files.readString(keyFile, StandardCharsets.UTF_8).getBytes(StandardCharsets.UTF_8));
-        p.getOutputStream().close();
-        String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8).strip();
-        if (p.waitFor() != 0 || !Overlay.validKey(out)) throw new IOException("wg pubkey: " + out);
-        return out;
+        return derivedKey();
+    }
+
+    /** The public key of the key file, which must exist. */
+    private String derivedKey() throws IOException, InterruptedException {
+
+        final Result result = commands.execute(List.of("wg", "pubkey"), Files.readString(keyFile, StandardCharsets.UTF_8));
+        final String key = result.output().strip();
+        if (result.status() != 0) throw new IOException("wg pubkey: " + key);
+        if (!Overlay.validKey(key)) throw new IOException("wg pubkey: no public key in the answer");
+        return key;
     }
 
     /**
      * Brings the interface to: address {@code self}, listen port, and exactly these peers. The guard route comes first, at each call: a machine whose interface was
-     * created by an earlier version gets it too, and a route removed by hand comes back. An existing interface that is down, or whose address or listen port is not the
-     * wanted one, is repaired; each repair is logged.
+     * created by an earlier version gets it too, and a route removed by hand comes back. An existing interface that is down, or whose private key, listen port, address or
+     * MTU is not the wanted one, is repaired; each repair is logged.
      *
      * @param self mesh address of this machine
      * @param port UDP listen port
@@ -113,7 +126,7 @@ public final class WireGuard {
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
         guardFirst();
-        final Result link = commands.execute(List.of("ip", LINK, SHOW, Overlay.INTERFACE));
+        final Result link = commands.execute(List.of("ip", LINK, SHOW, Overlay.INTERFACE), "");
         if (link.status() == 0) {
             repair(link.output(), self, port);
         } else {
@@ -153,13 +166,15 @@ public final class WireGuard {
         }
     }
 
-    /** Brings an existing interface back to its listen port, its address and its state; the state last, as at the creation. */
+    /** Brings an existing interface back to its private key, its listen port, its address and its state; the state last, as at the creation. */
     private void repair(final String link, final String self, final int port) throws IOException, InterruptedException {
 
+        final boolean ownKey = derivedKey().equals(run(List.of("wg", SHOW, Overlay.INTERFACE, "public-key")).strip());
         final String listening = run(List.of("wg", SHOW, Overlay.INTERFACE, "listen-port")).strip();
-        if (!listening.equals(String.valueOf(port))) {
-            run(keyCommand(keyFile.toString(), port)); // with the key: a creation interrupted before this command left neither
-            LOG.log(Level.WARNING, "{0} listened on port {1} instead of {2}: repaired", new Object[] {Overlay.INTERFACE, listening, String.valueOf(port)});
+        if (!ownKey || !listening.equals(String.valueOf(port))) {
+            run(keyCommand(keyFile.toString(), port));
+            LOG.log(Level.WARNING, "{0} had {1} and listened on port {2} instead of {3}: repaired",
+                    new Object[] {Overlay.INTERFACE, ownKey ? "this machine's key" : "another private key", listening, String.valueOf(port)});
         }
         final List<String> addresses = INET.matcher(run(List.of("ip", "-4", ADDR, SHOW, DEV, Overlay.INTERFACE))).results().map(m -> m.group(1)).toList();
         if (!addresses.equals(List.of(self + "/16"))) {
@@ -167,9 +182,10 @@ public final class WireGuard {
             run(addressCommand(self));
             LOG.log(Level.WARNING, "{0} had the address {1} instead of {2}/16: repaired", new Object[] {Overlay.INTERFACE, addresses, self});
         }
-        if (!UP.matcher(link).find()) {
-            run(List.of("ip", LINK, SET, Overlay.INTERFACE, "up"));
-            LOG.log(Level.WARNING, "{0} was down: brought up", Overlay.INTERFACE);
+        final boolean up = UP.matcher(link).find();
+        if (!up || !MTU_SHOWN.matcher(link).find()) {
+            run(UP_COMMAND);
+            LOG.log(Level.WARNING, up ? "{0} had another MTU than {1}: repaired" : "{0} was down: brought up", new Object[] {Overlay.INTERFACE, MTU});
         }
     }
 
@@ -190,7 +206,7 @@ public final class WireGuard {
                 List.of("ip", LINK, "add", Overlay.INTERFACE, "type", "wireguard"),
                 keyCommand(keyFile, port),
                 addressCommand(self),
-                List.of("ip", LINK, SET, Overlay.INTERFACE, "mtu", "1380", "up"));
+                UP_COMMAND);
     }
 
     private static List<String> keyCommand(final String keyFile, final int port) {
@@ -220,14 +236,17 @@ public final class WireGuard {
 
     private static String run(final Commands commands, final List<String> cmd) throws IOException, InterruptedException {
 
-        final Result result = commands.execute(cmd);
+        final Result result = commands.execute(cmd, "");
         if (result.status() != 0) throw new IOException(String.join(" ", cmd).replaceAll("private-key \\S+", "private-key …") + " : " + result.output().trim());
         return result.output();
     }
 
-    private static Result execute(final List<String> cmd) throws IOException, InterruptedException {
+    private static Result execute(final List<String> cmd, final String input) throws IOException, InterruptedException {
 
         final Process p = new ProcessBuilder(cmd).redirectErrorStream(true).start();
+        try (OutputStream in = p.getOutputStream()) {
+            in.write(input.getBytes(StandardCharsets.UTF_8));
+        }
         final String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         return new Result(p.waitFor(), out);
     }

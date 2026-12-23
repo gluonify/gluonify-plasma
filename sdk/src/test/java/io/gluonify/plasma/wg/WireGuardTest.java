@@ -3,6 +3,8 @@ package io.gluonify.plasma.wg;
 import static org.junit.jupiter.api.Assertions.*;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
@@ -11,6 +13,7 @@ import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.logging.SimpleFormatter;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 class WireGuardTest {
     static final String KEY = "A".repeat(43) + "=";
@@ -19,27 +22,35 @@ class WireGuardTest {
     private static final String PEERS = "wg show wg0 peers";
     private static final String PORT = "wg show wg0 listen-port";
     private static final String ADDRESS = "ip -4 addr show dev wg0";
-    private static final String BRING_UP = "ip link set wg0 up";
+    private static final String BRING_UP = "ip link set wg0 mtu 1380 up";
     private static final String SET_KEY = "wg set wg0 private-key wg.key listen-port 51820";
+    private static final String OWN_KEY = "wg pubkey";
+    private static final String SHOWN_KEY = "wg show wg0 public-key";
     private static final String FLUSH = "ip -4 addr flush dev wg0";
     private static final String ADD = "ip addr add 10.77.0.2/16 dev wg0";
     private static final String FLAGS_UP = "POINTOPOINT,NOARP,UP,LOWER_UP";
     private static final String FLAGS_DOWN = "POINTOPOINT,NOARP";
+
+    @TempDir Path dir;
 
     /** The commands run, in order. */
     private final List<String> calls = new ArrayList<>();
 
     /** What the interface of the machine is, when it exists. */
     private String flags = FLAGS_UP;
+    private String key = KEY;
+    private String mtu = "1380";
     private String listening = "51820";
     private String inet = "    inet 10.77.0.2/16 scope global wg0\n";
 
     private String answer(final String line) {
 
         return switch (line) {
-            case SHOW -> "7: wg0: <" + flags + "> mtu 1380 qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/none\n";
+            case SHOW -> "7: wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/none\n";
+            case OWN_KEY -> KEY + "\n";
+            case SHOWN_KEY -> key + "\n";
             case PORT -> listening + "\n";
-            case ADDRESS -> "7: wg0: <" + flags + "> mtu 1380 qdisc noqueue state UNKNOWN group default qlen 1000\n" + inet;
+            case ADDRESS -> "7: wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN group default qlen 1000\n" + inet;
             default -> "";
         };
     }
@@ -78,11 +89,20 @@ class WireGuardTest {
         return lines;
     }
 
+    private Path keyFile() {
+
+        try {
+            return Files.writeString(dir.resolve("wg.key"), "private\n");
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     /** A machine where the commands starting with one of these fail. */
     private WireGuard machine(final String... failing) {
 
-        return new WireGuard(Path.of("wg.key"), command -> {
-            final String line = String.join(" ", command);
+        return new WireGuard(keyFile(), (command, input) -> {
+            final String line = String.join(" ", command).replace(dir + "/", "");
             calls.add(line);
             final boolean fails = List.of(failing).stream().anyMatch(line::startsWith);
             return new WireGuard.Result(fails ? 2 : 0, fails ? "RTNETLINK answers: Operation not permitted\n" : answer(line));
@@ -99,18 +119,18 @@ class WireGuardTest {
         final WireGuard wg = machine();
         wg.apply("10.77.0.2", 51820, List.of());
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, PORT, ADDRESS, PEERS, GUARD, SHOW, PORT, ADDRESS, PEERS), calls, "created by an earlier version, or removed by hand");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, PEERS, GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, PEERS), calls, "created by an earlier version, or removed by hand");
     }
 
     @Test void anInterfaceUpAndRightIsOnlyRead() throws Exception {
         assertEquals(List.of(), logged(machine()), "no line at each call");
-        assertEquals(List.of(GUARD, SHOW, PORT, ADDRESS, PEERS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, PEERS), calls);
     }
 
     @Test void anInterfaceDownIsBroughtUp() throws Exception {
         flags = FLAGS_DOWN;
         assertEquals(List.of("wg0 was down: brought up"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, PORT, ADDRESS, BRING_UP, PEERS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP, PEERS), calls);
     }
 
     @Test void aCarrierWithoutTheUpFlagIsDown() throws Exception {
@@ -122,21 +142,50 @@ class WireGuardTest {
     @Test void anotherAddressIsReplaced() throws Exception {
         inet = "    inet 10.77.0.9/16 scope global wg0\n    inet 10.77.0.2/16 scope global secondary wg0\n";
         assertEquals(List.of("wg0 had the address [10.77.0.9/16, 10.77.0.2/16] instead of 10.77.0.2/16: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, PORT, ADDRESS, FLUSH, ADD, PEERS), calls, "removed first: the kernel removes the later ones with the first");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, FLUSH, ADD, PEERS), calls, "removed first: the kernel removes the later ones with the first");
     }
 
     @Test void anotherListenPortIsReplaced() throws Exception {
         listening = "40000";
-        assertEquals(List.of("wg0 listened on port 40000 instead of 51820: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, PORT, SET_KEY, ADDRESS, PEERS), calls);
+        assertEquals(List.of("wg0 had this machine's key and listened on port 40000 instead of 51820: repaired"), logged(machine()));
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, PEERS), calls);
+    }
+
+    @Test void anotherPrivateKeyIsReplacedAndNeverLogged() throws Exception {
+        for (String other : new String[] {"B".repeat(43) + "=", "(none)"}) {
+            key = other;
+            calls.clear();
+            final List<String> lines = logged(machine());
+            assertEquals(List.of("wg0 had another private key and listened on port 51820 instead of 51820: repaired"), lines);
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, PEERS), calls);
+        }
+    }
+
+    @Test void anotherMtuIsReplaced() throws Exception {
+        for (String other : new String[] {"1420", "13800"}) {
+            mtu = other;
+            calls.clear();
+            assertEquals(List.of("wg0 had another MTU than 1380: repaired"), logged(machine()));
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP, PEERS), calls);
+        }
+    }
+
+    @Test void thePublicKeyIsReadFromTheAnswerOfWg() throws Exception {
+        assertEquals(KEY, machine().publicKey());
+        final WireGuard failing = machine(OWN_KEY);
+        assertTrue(assertThrows(IOException.class, failing::publicKey).getMessage().startsWith("wg pubkey: RTNETLINK"));
+        final WireGuard silent = new WireGuard(keyFile(), (command, input) -> new WireGuard.Result(0, "nonsense"));
+        assertEquals("wg pubkey: no public key in the answer", assertThrows(IOException.class, silent::publicKey).getMessage());
     }
 
     @Test void anInterruptedCreationIsFinished() throws Exception {
         flags = FLAGS_DOWN;
+        mtu = "1420";
+        key = "(none)";
         listening = "0";
         inet = "";
         machine().apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP, PEERS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP, PEERS), calls);
     }
 
     @Test void noTunnelWithoutTheGuardRoute() {
