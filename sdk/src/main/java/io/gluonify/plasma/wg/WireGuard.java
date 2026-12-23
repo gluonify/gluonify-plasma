@@ -70,6 +70,8 @@ public final class WireGuard {
 
     private static final String OCTET = "(?:[1-9]?\\d|1\\d\\d|2[0-4]\\d|25[0-5])";
     private static final Pattern IPV4 = Pattern.compile(OCTET + "(?:\\." + OCTET + "){3}");
+    /** An address of the mesh, in canonical form. */
+    private static final Pattern MESH = Pattern.compile(Pattern.quote(Overlay.SUBNET.replace("0.0/16", "")) + OCTET + "\\." + OCTET);
     /** The characters of an IPv6 address, with its zone and with or without brackets: it is not resolved, {@code wg} refuses it at once when it is wrong. */
     private static final Pattern IPV6 = Pattern.compile("\\[?[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*(?:%[\\w.-]{1,15})?]?");
     /** A host name (RFC 1123): labels of 1 to 63 letters, digits and inner hyphens. */
@@ -262,7 +264,7 @@ public final class WireGuard {
      * something else is broken, and a removal opens no way in clear (the packets for that peer then have no destination inside the interface). Without the guard
      * route the interface is neither created, repaired nor given a peer: a repair takes the address away for an instant, when only that route keeps the traffic in.
      *
-     * @param self mesh address of this machine
+     * @param self mesh address of this machine, within {@link Overlay#SUBNET}: another one is refused before any command
      * @param port UDP listen port
      * @param peers the peers wanted
      * @throws IncompleteMeshException if the interface is right but a peer could not be set; the others are
@@ -271,6 +273,7 @@ public final class WireGuard {
      */
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
+        if (!mesh(self)) throw new IOException("mesh address of this machine refused: not an address of " + Overlay.SUBNET);
         final Failures failures = new Failures();
         final boolean guarded = failures.attempt(this::guardFirst);
         final Link link = link(failures);
@@ -308,6 +311,11 @@ public final class WireGuard {
     private static boolean usable(final Peer p) {
 
         return Overlay.validKey(p.publicKey()) && p.overlay() != null;
+    }
+
+    private static boolean mesh(final String address) {
+
+        return address != null && MESH.matcher(address).matches();
     }
 
     private void removeOthers(final Failures failures, final List<Peer> peers) throws InterruptedException {
@@ -376,9 +384,10 @@ public final class WireGuard {
         return host.length() > MAX_HOST || !IPV4.matcher(host).matches() && !IPV6.matcher(host).matches();
     }
 
-    /** The command of a peer whose endpoint can be given to {@code wg}: it comes from what another machine declared, and is not quoted in the refusal. */
+    /** The command of a peer whose mesh address and endpoint can be given to {@code wg}: the endpoint comes from what another machine declared, and is not quoted in the refusal. */
     private static List<String> checked(final Peer p) throws IOException {
 
+        if (!mesh(p.overlay())) throw new IOException("its mesh address is not an address of " + Overlay.SUBNET);
         final String endpoint = p.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             final int colon = endpoint.lastIndexOf(':');

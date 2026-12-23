@@ -18,6 +18,7 @@ import java.util.logging.SimpleFormatter;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 class WireGuardTest {
@@ -429,5 +430,23 @@ class WireGuardTest {
     @Test void aCommandReadsItsInputAndDoesNotRetryNames() throws Exception {
         assertEquals(new WireGuard.Result(0, "in"), WireGuard.execute(List.of("cat"), "in", Duration.ofSeconds(20)));
         assertEquals(new WireGuard.Result(3, "0\n"), WireGuard.execute(List.of("sh", "-c", "echo $WG_ENDPOINT_RESOLUTION_RETRIES >&2; exit 3"), "ignored", Duration.ofSeconds(20)));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"", "192.168.1.5", "10.78.0.2", "10.77.0.2/16", "10.77.0.256", "10.77.00.2", "10.77.0", "10x77.0.2", "fd00::1"})
+    void anAddressOutsideTheMeshIsRefusedBeforeAnyCommand(final String self) {
+
+        final WireGuard wg = machine();
+        assertThrows(IOException.class, () -> wg.apply(self, 51820, List.of()));
+        assertEquals(List.of(), calls);
+    }
+
+    @Test void aPeerNeverGetsMoreThanItsMeshAddress() {
+        final WireGuard wg = machine();
+        final List<WireGuard.Peer> wanted = List.of(new WireGuard.Peer("n-0", key(0), null, "10.77.0.0/0,10.77.0.3"), peer(1, null));
+        final IOException e = assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, wanted));
+        assertEquals(List.of("D"), set());
+        assertEquals("peer n-0 of the mesh not set: its mesh address is not an address of 10.77.0.0/16", e.getMessage());
     }
 }
