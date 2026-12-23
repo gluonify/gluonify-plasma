@@ -28,6 +28,7 @@ class WireGuardTest {
     private static final String SHOWN_KEY = "wg show wg0 public-key";
     private static final String FLUSH = "ip -4 addr flush dev wg0";
     private static final String ADD = "ip addr add 10.77.0.2/16 dev wg0";
+    private static final String RIGHT_ADDRESS = "    inet 10.77.0.2/16 scope global wg0\n";
     private static final String FLAGS_UP = "POINTOPOINT,NOARP,UP,LOWER_UP";
     private static final String FLAGS_DOWN = "POINTOPOINT,NOARP";
 
@@ -41,7 +42,7 @@ class WireGuardTest {
     private String key = KEY;
     private String mtu = "1380";
     private String listening = "51820";
-    private String inet = "    inet 10.77.0.2/16 scope global wg0\n";
+    private String inet = RIGHT_ADDRESS;
 
     private String answer(final String line) {
 
@@ -129,7 +130,7 @@ class WireGuardTest {
 
     @Test void anInterfaceDownIsBroughtUp() throws Exception {
         flags = FLAGS_DOWN;
-        assertEquals(List.of("wg0 was down: brought up"), logged(machine()));
+        assertEquals(List.of("wg0 was down: repaired"), logged(machine()));
         assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP, PEERS), calls);
     }
 
@@ -176,6 +177,68 @@ class WireGuardTest {
         assertTrue(assertThrows(IOException.class, failing::publicKey).getMessage().startsWith("wg pubkey: RTNETLINK"));
         final WireGuard silent = new WireGuard(keyFile(), (command, input) -> new WireGuard.Result(0, "nonsense"));
         assertEquals("wg pubkey: no public key in the answer", assertThrows(IOException.class, silent::publicKey).getMessage());
+    }
+
+    @Test void aContestedInterfaceIsLeftAloneAfterThreeRepairs() throws Exception {
+        inet = "    inet 10.77.0.5/16 scope global wg0\n";
+        key = "B".repeat(43) + "=";
+        final WireGuard wg = machine();
+        final List<String> lines = new ArrayList<>();
+        for (int i = 0; i < 20; i++) lines.addAll(logged(wg));
+        assertEquals(3, count(FLUSH));
+        assertEquals(3, count(ADD));
+        assertEquals(3, count(SET_KEY));
+        assertEquals(7, lines.size(), "three repairs of two properties, then one error: " + lines);
+        assertTrue(lines.get(6).startsWith("another program sets the private key or port, address of wg0"), lines.get(6));
+        assertTrue(lines.get(6).contains("gluonify.strange.wireguard.shared=true"), lines.get(6));
+        assertFalse(String.join("", lines).contains(key), "a key is never logged");
+        inet = RIGHT_ADDRESS;
+        key = KEY;
+        assertEquals(List.of(), logged(wg));
+        inet = "";
+        assertEquals(List.of("wg0 had the address [] instead of 10.77.0.2/16: repaired"), logged(wg), "a right reading starts the repairs again");
+    }
+
+    @Test void aThirdRepairThatHoldsIsNotAContest() throws Exception {
+        final WireGuard wg = machine();
+        final List<String> lines = new ArrayList<>();
+        flags = FLAGS_DOWN;
+        for (int i = 0; i < 3; i++) lines.addAll(logged(wg));
+        flags = FLAGS_UP;
+        lines.addAll(logged(wg));
+        assertEquals(List.of("wg0 was down: repaired", "wg0 was down: repaired", "wg0 was down: repaired"), lines);
+    }
+
+    @Test void onlyTheContestedPropertyIsLeftAlone() throws Exception {
+        mtu = "1420";
+        final WireGuard wg = machine();
+        for (int i = 0; i < 20; i++) logged(wg);
+        assertEquals(3, count(BRING_UP));
+        listening = "40000";
+        assertEquals(1, logged(wg).size());
+        assertEquals(1, count(SET_KEY));
+    }
+
+    @Test void repairsWithARightReadingInBetweenNeverStop() throws Exception {
+        final WireGuard wg = machine();
+        for (int i = 0; i < 10; i++) {
+            flags = FLAGS_DOWN;
+            assertEquals(List.of("wg0 was down: repaired"), logged(wg));
+            flags = FLAGS_UP;
+            assertEquals(List.of(), logged(wg));
+        }
+    }
+
+    @Test void aRepairThatFailsIsTriedAgain() throws Exception {
+        inet = "";
+        final WireGuard wg = machine("ip addr add");
+        for (int i = 0; i < 5; i++) assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of()));
+        assertEquals(5, count(ADD), "no other program: the cause is the failure, which the caller logs");
+    }
+
+    private long count(final String command) {
+
+        return calls.stream().filter(command::equals).count();
     }
 
     @Test void anInterruptedCreationIsFinished() throws Exception {
