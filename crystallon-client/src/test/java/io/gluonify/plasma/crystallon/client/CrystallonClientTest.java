@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.crystallon.Check;
 import java.io.IOException;
+import java.lang.reflect.Proxy;
 import java.net.Authenticator;
 import java.net.CookieHandler;
 import java.net.ProxySelector;
@@ -393,10 +394,26 @@ class CrystallonClientTest {
         assertEquals(1, counting.sent.get());
     }
 
+    @Test
+    void aGivenHttpClientWhoseAnswersDoNotTellTheirRequestIsUsedToo() {
+        final CountingHttpClient silent = new CountingHttpClient();
+        silent.tellsRequest = false;
+
+        assertTrue(fake.client().httpClient(silent).build().byId("t1").render(Map.of()).bytes().length > 0);
+    }
+
+    /** The same answer, whose {@code request()} is null. */
+    @SuppressWarnings("unchecked")
+    private static <T> HttpResponse<T> silent(final HttpResponse<T> answer) {
+        return (HttpResponse<T>) Proxy.newProxyInstance(HttpResponse.class.getClassLoader(), new Class<?>[] {HttpResponse.class},
+                (proxy, method, args) -> "request".equals(method.getName()) ? null : method.invoke(answer, args));
+    }
+
     /** An HTTP client that counts the sends and delegates to the JDK client. */
     private static final class CountingHttpClient extends HttpClient {
         final AtomicInteger sent = new AtomicInteger();
         private final HttpClient real = HttpClient.newHttpClient();
+        private boolean tellsRequest = true;
 
         @Override public Optional<CookieHandler> cookieHandler() { return real.cookieHandler(); }
         @Override public Optional<Duration> connectTimeout() { return real.connectTimeout(); }
@@ -411,7 +428,8 @@ class CrystallonClientTest {
         @Override
         public <T> HttpResponse<T> send(final HttpRequest request, final HttpResponse.BodyHandler<T> handler) throws IOException, InterruptedException {
             sent.incrementAndGet();
-            return real.send(request, handler);
+            final HttpResponse<T> answer = real.send(request, handler);
+            return tellsRequest ? answer : silent(answer);
         }
 
         @Override

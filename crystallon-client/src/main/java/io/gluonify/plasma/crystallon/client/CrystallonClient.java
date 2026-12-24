@@ -226,6 +226,19 @@ public final class CrystallonClient {
     private record Answer(HttpResponse<?> head, BoundedBody.Body body) {
     }
 
+    /** Within the timeout, body included. */
+    private Answer exchange(final HttpRequest request) throws IOException, InterruptedException {
+        if (configuredHttp == null) {
+            // the size is BoundedBody's: it depends on the status
+            final HttpResponse<BoundedBody.Body> response = BoundedExchange.send(http(), request, BoundedBody.handler(maxPdfBytes), Long.MAX_VALUE);
+            return new Answer(response, response.body());
+        }
+        // a given client may wrap send only (a trace, a test); on Java 17 an interruption then waits for the timeout, see BoundedExchange.read
+        final long started = System.nanoTime();
+        final HttpResponse<InputStream> response = http().send(request, HttpResponse.BodyHandlers.ofInputStream());
+        return new Answer(response, BoundedExchange.read(request, response, started, in -> BoundedBody.read(response, in, maxPdfBytes)));
+    }
+
     private Answer post(final String pathAndQuery, final String accept, final Object requestBody) {
         final byte[] payload = json.write(requestBody);
         final HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + pathAndQuery)).timeout(timeout)
@@ -241,9 +254,7 @@ public final class CrystallonClient {
             }
         }
         try {
-            final long started = System.nanoTime();
-            final HttpResponse<InputStream> response = http().send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
-            return new Answer(response, BoundedExchange.read(response, started, in -> BoundedBody.read(response, in, maxPdfBytes)));
+            return exchange(request.build());
         }
         catch (final HttpTimeoutException e) {
             throw new CrystallonException(0, null, "Crystallon did not answer within " + timeout, null, e);
