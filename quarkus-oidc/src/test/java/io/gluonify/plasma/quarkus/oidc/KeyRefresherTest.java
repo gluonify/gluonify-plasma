@@ -1,0 +1,127 @@
+package io.gluonify.plasma.quarkus.oidc;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.quarkus.oidc.AccessTokenCredential;
+import io.quarkus.oidc.TenantIdentityProvider;
+import io.quarkus.security.AuthenticationFailedException;
+import io.quarkus.security.identity.SecurityIdentity;
+import io.smallrye.mutiny.Uni;
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.logging.Level;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The timer without Quarkus: what it logs, that one tenant's failure does not keep the others from being read, and that nothing survives its stop.
+ *
+ * @author David CABILLIC
+ */
+class KeyRefresherTest {
+
+    private static final String TENANT = "Default";
+
+    private static final String OTHER = "other";
+
+    private static final Duration LONG = Duration.ofHours(1);
+
+    private static final Duration SHORT = Duration.ofMillis(20);
+
+    private final KeyReads reads = new KeyReads();
+
+    private static Uni<SecurityIdentity> refused() {
+
+        return Uni.createFrom().failure(new AuthenticationFailedException(new IllegalStateException("unknown key")));
+    }
+
+    private TenantIdentityProvider provider(final Runnable read) {
+
+        return token -> {
+            read.run();
+            return refused();
+        };
+    }
+
+    @Test
+    void oneLinePerOutageAndOneAtItsEnd() {
+
+        final List<Boolean> usable = new CopyOnWriteArrayList<>(List.of(true, false, false, true, true, false));
+        final TenantIdentityProvider tenant = provider(() -> {
+            reads.asked(TENANT);
+            if (Boolean.TRUE.equals(usable.removeFirst())) {
+                reads.usable(TENANT);
+            }
+        });
+        try (CapturedLog log = new CapturedLog(TENANT); KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, tenant), reads, LONG, LONG)) {
+            final int[][] expected = {{0, 0}, {1, 0}, {1, 0}, {1, 1}, {1, 1}, {2, 1}};
+            for (final int[] lines : expected) {
+                refresher.refreshAll();
+                assertEquals(lines[0], log.count(Level.WARNING));
+                assertEquals(lines[1], log.count(Level.INFO));
+            }
+        }
+    }
+
+    @Test
+    void aReadSkippedByTheForcedIntervalIsNoOutageButAProviderNeverReadIs() {
+
+        try (CapturedLog log = new CapturedLog(TENANT);
+            KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, provider(() -> { })), reads, LONG, LONG)) {
+            reads.asked(TENANT);
+            reads.usable(TENANT);
+            refresher.refreshAll();
+            assertEquals(0, log.count(Level.WARNING));
+        }
+        try (CapturedLog log = new CapturedLog(OTHER);
+            KeyRefresher refresher = new KeyRefresher(Map.of(OTHER, provider(() -> { })), reads, LONG, LONG)) {
+            refresher.refreshAll();
+            assertEquals(1, log.count(Level.WARNING));
+        }
+    }
+
+    @Test
+    void aTenantThatNeverAnswersDoesNotKeepTheOthersFromBeingRead() throws InterruptedException {
+
+        final CountDownLatch read = new CountDownLatch(3);
+        final TenantIdentityProvider silent = token -> Uni.createFrom().nothing();
+        final Map<String, TenantIdentityProvider> tenants = Map.of("silent", silent, TENANT, provider(read::countDown));
+        try (KeyRefresher refresher = new KeyRefresher(tenants, reads, SHORT, SHORT)) {
+            refresher.start();
+            assertTrue(read.await(20, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void theTimerStopsEvenDuringAReadAndLogsNothing() throws InterruptedException {
+
+        final CountDownLatch reading = new CountDownLatch(1);
+        final AtomicReference<Thread> timer = new AtomicReference<>();
+        final TenantIdentityProvider silent = token -> {
+            timer.set(Thread.currentThread());
+            reading.countDown();
+            return Uni.createFrom().nothing();
+        };
+        try (CapturedLog log = new CapturedLog(TENANT)) {
+            try (KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, silent), reads, SHORT, LONG)) {
+                refresher.start();
+                assertTrue(reading.await(20, TimeUnit.SECONDS));
+                assertEquals(KeyRefresher.THREAD, timer.get().getName());
+            }
+            KeyControl.await(() -> !timer.get().isAlive(), "the timer's thread ended");
+            assertEquals(0, log.count(Level.WARNING));
+        }
+    }
+
+    @Test
+    void theProbeIsAJwtForQuarkusNotAnOpaqueToken() {
+
+        assertEquals(3, KeyRefresher.PROBE.split("\\.").length);
+        assertEquals(KeyRefresher.PROBE, new AccessTokenCredential(KeyRefresher.PROBE).getToken());
+    }
+}

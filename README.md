@@ -1,6 +1,6 @@
 # Gluonify Plasma — parent POM, SDK and clients
 
-Maven parent POM of the Gluonify components (`io.gluonify.plasma:gluonify-plasma`: Quarkus platform, versions) and shared libraries, twelve modules:
+Maven parent POM of the Gluonify components (`io.gluonify.plasma:gluonify-plasma`: Quarkus platform, versions) and shared libraries, thirteen modules:
 
 | Module (`io.gluonify.plasma:…`) | Content | Java |
 |---|---|---|
@@ -11,6 +11,7 @@ Maven parent POM of the Gluonify components (`io.gluonify.plasma:gluonify-plasma
 | `gluonify-plasma-gdown` (`gdown-client/`) | gDown over Bolt: `GdownDriver.create()` (a Neo4j driver without configuration: the platform's Bolt address, the confined account of the application's dedicated database on the platform, else the application's token as a bearer token re-read before it expires, the internal root trusted), `GdownDriver.database()`, `WideNumbers` (integers beyond 64 bits and `FLOAT128`/`FLOAT256` as `BigInteger`/`BigDecimal`, parameters as text with `CAST`), converters for Neo4j-OGM and Spring Data Neo4j; the Neo4j driver, OGM and SDN are never transitive; markers `gdown` and `gdown-database` (a dedicated database inferred by Bup); [README](gdown-client/README.md) | 17 |
 | `gluonify-plasma-testing` (`testing/`) | `GluonifyTestServices`: in-memory fake Crystallon for application tests; [README](testing/README.md) | 17 |
 | `gluonify-plasma-quarkus-tls` (`quarkus-tls/`) | `GluonifyInternalTls`: the Quarkus TLS configuration `gluonify-internal` (system roots plus the cluster's root), registered only when `GLUONIFY_CA_FILE` is usable; `name()` gives it to a client. `GluonifyServerTls`: the port over TLS from the platform's pair. `InternalRootConfigSourceFactory`: `gluonify-root` for the OIDC tenants towards Charm. Marker `META-INF/gluonify/tls` | 21 |
+| `gluonify-plasma-quarkus-oidc` (`quarkus-oidc/`) | the signing keys of a service on `quarkus-oidc` read again every five minutes, for every tenant: a key its provider has withdrawn is refused, an unusable answer erases nothing; nothing to write in the application: see [Signing keys of a `quarkus-oidc` service](#signing-keys-of-a-quarkus-oidc-service-gluonify-plasma-quarkus-oidc-since-2026-12-24) | 21 |
 | `gluonify-plasma-quarkus` (`quarkus/`) | `@Reserve` CDI producers (`CrystallonClient`): nothing to write in a Quarkus application; [README](quarkus/README.md) | 21 |
 | `gluonify-plasma-console` (`console/`) | `ConsoleIndex`: serves a Quinoa console's `index.html` with `<base href>` from the `X-Forwarded-Prefix` the Gluonify proxy sends when it strips a prefix (`/` without it; only plain path segments are taken), so that a console built with relative assets (Vite `base: './'`, the kit's `appBase()`) is served by one binary at the root and under `/<name>/` alike; nothing to write in the application (the bean comes with the jar); an application whose REST layer serves the page itself on the console's routes (404 fallback) calls `ConsoleIndex.withBase(html, forwardedPrefix)` for the same base; the page is never cached, the hashed assets are; not packaged (dev mode): every request goes through | 21 |
 | `gluonify-plasma-logging` (`logging/`) | **internal, not published**: `@LoggingFilter` `gluonify-jws-redaction` (`JwsRedactionFilter`) that replaces anything shaped like a JWT/JWS (`eyJ…`, bounded expression) in the formatted message of every record with `<redacted JWS>`, never drops a record; on by default on the console, file and syslog handlers of a service that depends on it (its `META-INF/microprofile-config.properties`, ordinal 100). Defence in depth: the services keep `io.quarkus.oidc.runtime.OidcProvider` at ERROR as well | 25 |
@@ -142,6 +143,28 @@ HttpResponse<byte[]> answer = BoundedExchange.send(client, host.request(uri).tim
 
 An IPv4-mapped text (`::ffff:8.8.8.8`) is the IPv4 address itself for the JDK, and is judged as such. Left public: the AS112 and AMT ranges (`192.31.196.0/24`, `192.52.193.0/24`, `192.175.48.0/24`, `2620:4f:8000::/48`), which are reachable from the Internet and lead to nothing internal. A NAT64 prefix chosen by an operator inside its own public space cannot be recognised.
 
+
+## Signing keys of a `quarkus-oidc` service (`gluonify-plasma-quarkus-oidc`, since 2026-12-24)
+
+Quarkus (4.0.1) reads its provider's key set again only for a token whose `kid` it does not know: a key withdrawn by Charm stays accepted until such a token arrives or the service restarts, and an empty key set erases the known keys. One dependency, `io.gluonify.plasma:gluonify-plasma-quarkus-oidc`, changes that; nothing to write.
+
+| Supported | How |
+|---|---|
+| A withdrawn key is refused although every token names a known `kid` | `KeyRefresh` has the key set of each tenant read again every `gluonify.oidc.key-refresh-interval`, on its own thread, never in a request: at most one interval after the withdrawal, plus the forced interval when a request had the set read just before. The first read comes in the second half of the first interval, at random, so that services started together do not read together |
+| An unusable answer erases nothing | `KeySetFilter`, on every read whoever caused it: an answer that is not JSON, or without a signature key, is a failed read, so the known keys stay; the next good answer replaces the set whole. One WARN when a tenant's keys can no longer be read, one INFO when they can again |
+| A read is bounded, body included | a third of `gluonify.oidc.key-read-timeout` to connect, a third for the headers, a third for the body (1 MiB at most). Limit: a provider that sends the headers and not one byte of the body holds the connection, and the request that caused the read, until it closes (Vert.x offers no hook there); the periodic read gives up in time |
+| Every tenant | the default one, `on-behalf-of` and `portal` (named by the module), and each tenant whose `TenantIdentityProvider` the application injects (`@Inject @Tenant("name")`): Quarkus makes that object only for an injection point. A tenant left out is named by a WARN at start. Not covered: tenants created by code (`TenantConfigResolver`, the `Oidc` event), and those with `jwks.resolve-early=false` (WARN at start) |
+| OIDC off | `quarkus.oidc.enabled=false`: the beans are not built; `tenant-enabled=false`: the tenant is skipped |
+
+| Property | Default | Role |
+|---|---|---|
+| `gluonify.oidc.key-refresh-interval` | `5M` | time between two reads of a tenant's keys |
+| `gluonify.oidc.key-read-timeout` | `10S` | longest time a read may take, whoever caused it |
+| `quarkus.oidc[.<tenant>].token.forced-jwk-refresh-interval` | `10S` (Quarkus: `10M`) | shortest time between two reads of a tenant's keys, the periodic one included. At Quarkus' ten minutes the periodic read would be skipped one time out of two and a new key arriving after it refused for up to ten minutes; and one forged token naming an unknown `kid` just before a rotation would have the new tokens refused for as long. A WARN at start when it is not below the refresh interval |
+| `quarkus.log.category."io.quarkus.oidc.runtime.OidcProvider".level` | `ERROR` (Quarkus: inherited) | that category prints every refused token at WARN, so two lines per periodic read; every service of the platform already sets this level |
+
+The two `quarkus.*` defaults have the ordinal 100: a value of the service or of its operator wins. How the periodic read works: it presents an unsigned token that names a key nobody publishes to the tenant's `TenantIdentityProvider` (the public API of Quarkus, which has no call to reload the keys); the token is always refused, and causes the read. With a provider that announces an introspection endpoint (Charm does not), Quarkus also sends it that token, unless `token.allow-jwt-introspection=false`. The keys have no maximum age: while the provider cannot be read, the known ones stay accepted (`plan.md`).
+
 ## gDown Bolt for applications: contract (since 2026-10-13)
 
 `io.gluonify.plasma.GdownBolt`: port `7687`, key `gdown:bolt` of the desired-state service table, variables `GLUONIFY_GDOWN_BOLT_URL` and `GLUONIFY_GDOWN_CA_FILE`
@@ -159,6 +182,7 @@ An application no longer writes `uses` by hand for the services it reaches throu
 | `gluonify-plasma-gdown` | `gdown`; and **`META-INF/gluonify/gdown-database`** (since 2026-12-04, SDK version after 0.7.5) | gDown Bolt driver and converters (Bup also infers `gdown` from the Neo4j driver, OGM, SDN and `quarkus-neo4j`); the second marker, outside `services/`, makes Bup infer `gdownDatabase: true` (a dedicated database, its confined account and `GLUONIFY_GDOWN_DATABASE\|USER\|PASSWORD`) unless `gdownDatabase` is declared; `GdownDriver` presents that database's confined account, whose home database it is: see [gdown-client/README.md](gdown-client/README.md#markers-read-by-the-builder) |
 | `gluonify-plasma-quarkus` | none | its producers go through `crystallon-client`, which it brings in: the marker comes from that jar |
 | `gluonify-plasma-console` | none | serves the console's own page, reaches no service |
+| `gluonify-plasma-quarkus-oidc` | none | reads the keys of the identity provider the application already uses |
 | `gluonify-plasma-services` | none | generic resolution, reaches no service by itself |
 | `gluonify-plasma-logging` | none | a log filter, reaches no service |
 | `gluonify-plasma-testing` | **none, never** | test dependency: a service is never inferred from tests (and Bup only reads the runtime scope) |

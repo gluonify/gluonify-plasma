@@ -1,0 +1,87 @@
+package io.gluonify.plasma.quarkus.oidc;
+
+import io.quarkus.arc.Arc;
+import io.quarkus.arc.properties.IfBuildProperty;
+import io.quarkus.oidc.Tenant;
+import io.quarkus.oidc.TenantIdentityProvider;
+import io.quarkus.runtime.ShutdownEvent;
+import io.quarkus.runtime.StartupEvent;
+import jakarta.enterprise.event.Observes;
+import jakarta.inject.Inject;
+import jakarta.inject.Singleton;
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import org.eclipse.microprofile.config.Config;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.jboss.logging.Logger;
+
+/**
+ * Reads the signing keys of the service's OIDC tenants again every five minutes ({@value OidcTenants#REFRESH_INTERVAL}), from the start of the application to its end, so that a key
+ * withdrawn by the provider is refused although every token names a known key. Absent from a build without OIDC ({@code quarkus.oidc.enabled=false}).
+ *
+ * @author David CABILLIC
+ */
+@Singleton
+@IfBuildProperty(name = "quarkus.oidc.enabled", stringValue = "true", enableIfMissing = true)
+public class KeyRefresh {
+
+    private static final Logger LOG = Logger.getLogger(KeyRefresh.class);
+
+    /** Quarkus makes a tenant's provider only for an injection point that names it: these two are the named tenants of the platform's own services. */
+    @Inject
+    @Tenant("on-behalf-of")
+    TenantIdentityProvider onBehalfOf;
+
+    @Inject
+    @Tenant("portal")
+    TenantIdentityProvider portal;
+
+    @Inject
+    TenantIdentityProvider defaultTenant;
+
+    @Inject
+    KeyReads reads;
+
+    @Inject
+    Config config;
+
+    @ConfigProperty(name = OidcTenants.REFRESH_INTERVAL, defaultValue = "5M")
+    Duration interval;
+
+    @ConfigProperty(name = KeySetFilter.READ_TIMEOUT, defaultValue = KeySetFilter.READ_TIMEOUT_DEFAULT)
+    Duration timeout;
+
+    private KeyRefresher refresher;
+
+    void onStart(@Observes final StartupEvent event) {
+
+        final Map<String, TenantIdentityProvider> refreshed = new TreeMap<>();
+        OidcTenants.of(config.getPropertyNames()).forEach((name, prefix) -> {
+            if (OidcTenants.active(config, prefix)) {
+                final Optional<TenantIdentityProvider> provider = provider(name);
+                provider.ifPresent(p -> refreshed.put(name, p));
+                OidcTenants.problem(config, prefix, provider.isPresent(), interval).ifPresent(problem -> LOG.warnf("OIDC tenant %s: %s", name, problem));
+            }
+        });
+        if (!refreshed.isEmpty()) {
+            refresher = new KeyRefresher(refreshed, reads, interval, timeout);
+            refresher.start();
+        }
+    }
+
+    void onStop(@Observes final ShutdownEvent event) {
+
+        if (refresher != null) {
+            refresher.close();
+        }
+    }
+
+    /** The provider of a tenant, a bean named after it when something injects it: the two above, or a class of the application. */
+    private Optional<TenantIdentityProvider> provider(final String name) {
+
+        return OidcTenants.DEFAULT.equals(name) ? Optional.of(defaultTenant)
+            : Optional.ofNullable(Arc.container().<TenantIdentityProvider>instance(name).get());
+    }
+}

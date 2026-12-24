@@ -1,0 +1,133 @@
+package io.gluonify.plasma.quarkus.oidc;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import io.quarkus.oidc.AccessTokenCredential;
+import io.quarkus.oidc.Tenant;
+import io.quarkus.oidc.TenantIdentityProvider;
+import io.quarkus.test.junit.QuarkusTest;
+import io.quarkus.test.junit.QuarkusTestProfile;
+import io.quarkus.test.junit.TestProfile;
+import io.smallrye.mutiny.Uni;
+import jakarta.inject.Inject;
+import java.time.Duration;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.IntStream;
+import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+/**
+ * Tokens with an unknown {@code kid} under the module's own default of {@code forced-jwk-refresh-interval}, the periodic read being far away (one day).
+ *
+ * @author David CABILLIC
+ */
+@QuarkusTest
+@TestProfile(UnknownKidOidcTest.FarRefresh.class)
+class UnknownKidOidcTest {
+
+    private static final String MAIN = "main";
+
+    private static final String OTHER = "other";
+
+    private static final String SLOW = "slow";
+
+    private static final int REQUESTS = 20;
+
+    @ConfigProperty(name = KeyServer.BASE)
+    String server;
+
+    @ConfigProperty(name = "quarkus.oidc.token.forced-jwk-refresh-interval")
+    Duration forced;
+
+    @ConfigProperty(name = "quarkus.oidc.other.token.forced-jwk-refresh-interval")
+    Duration forcedOther;
+
+    @Inject
+    TenantIdentityProvider tenant;
+
+    @Inject
+    @Tenant(SLOW)
+    TenantIdentityProvider slow;
+
+    @Inject
+    @Tenant(OTHER)
+    TenantIdentityProvider other;
+
+    /**
+     * Two tenants without a forced interval of their own, and one with a short one.
+     *
+     * @author David CABILLIC
+     */
+    public static class FarRefresh implements QuarkusTestProfile {
+
+        @Override
+        public Map<String, String> getConfigOverrides() {
+
+            return new HashMap<>(Map.of("gluonify.oidc.key-refresh-interval", "24H", "gluonify.oidc.key-read-timeout", "1.5S",
+                "quarkus.oidc.slow.auth-server-url", "${gluonify.test.key-server}/realms/slow", "quarkus.oidc.slow.token.issuer", "any",
+                "quarkus.oidc.slow.token.forced-jwk-refresh-interval", "0.05S",
+                "quarkus.oidc.auth-server-url", "${gluonify.test.key-server}/realms/main", "quarkus.oidc.token.issuer", "any",
+                "quarkus.oidc.other.auth-server-url", "${gluonify.test.key-server}/realms/other", "quarkus.oidc.other.token.issuer", "any"));
+        }
+
+        @Override
+        public List<TestResourceEntry> testResources() {
+
+            return List.of(new TestResourceEntry(KeyServer.class));
+        }
+    }
+
+    @Test
+    void theModuleSuppliesTheForcedInterval() {
+
+        assertEquals(Duration.ofSeconds(10), forced);
+        assertEquals(Duration.ofSeconds(10), forcedOther);
+    }
+
+    @Test
+    void aNewKeyIsAcceptedAtOnceForOneRead() {
+
+        final KeyControl control = new KeyControl(server);
+        assertTrue(control.accepted(other, "a"));
+        final int before = control.publish(OTHER, "a,b");
+        assertTrue(control.accepted(other, "b"));
+        assertEquals(before + 1, control.reads(OTHER));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {KeyServer.EMPTY, KeyServer.STALLED, KeyServer.DRIP})
+    void theRequestThatCausedAnUnusableReadIsAnsweredAndTheKnownKeysStay(final String unusable) {
+
+        final KeyControl control = new KeyControl(server);
+        control.publish(SLOW, "a");
+        assertTrue(control.accepted(slow, "a"));
+        final int before = control.publish(SLOW, unusable);
+        KeyControl.await(() -> {
+            assertFalse(control.accepted(slow, "never-published"));
+            return control.reads(SLOW) > before;
+        }, "a read caused by the request, once the forced interval is over");
+        assertTrue(control.accepted(slow, "a"));
+    }
+
+    @Test
+    void manyUnknownKidsAtOnceCostOneReadPerForcedInterval() {
+
+        final KeyControl control = new KeyControl(server);
+        assertTrue(control.accepted(tenant, "a"));
+        final int before = control.reads(MAIN);
+        final List<Uni<Boolean>> requests = IntStream.range(0, REQUESTS).mapToObj(i -> control.token("unknown-" + i % 2))
+            .map(token -> tenant.authenticate(new AccessTokenCredential(token)).map(identity -> true).onFailure().recoverWithItem(false)).toList();
+        final List<Boolean> accepted = Uni.join().all(requests).andFailFast().await().atMost(Duration.ofSeconds(20));
+        assertFalse(accepted.contains(true));
+        assertEquals(before + 1, control.reads(MAIN), "one read for all");
+        assertFalse(control.accepted(tenant, "unknown-1"));
+        assertEquals(before + 1, control.reads(MAIN), "none before the forced interval is over");
+        assertTrue(control.accepted(tenant, "a"));
+    }
+}

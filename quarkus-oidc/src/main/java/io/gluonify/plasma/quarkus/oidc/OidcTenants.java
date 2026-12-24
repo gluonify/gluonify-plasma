@@ -1,0 +1,90 @@
+package io.gluonify.plasma.quarkus.oidc;
+
+import java.time.Duration;
+import java.util.Map;
+import java.util.Optional;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import org.eclipse.microprofile.config.Config;
+
+/**
+ * The OIDC tenants a configuration names, and the properties the module reads or supplies for each.
+ *
+ * @author David CABILLIC
+ */
+final class OidcTenants {
+
+    /** Name Quarkus gives the tenant without a name. */
+    static final String DEFAULT = "Default";
+
+    /** Property suffix of a tenant's shortest time between two reads of its key set. */
+    static final String FORCED_INTERVAL = ".token.forced-jwk-refresh-interval";
+
+    /** Property of the time between two reads of a tenant's keys. */
+    static final String REFRESH_INTERVAL = "gluonify.oidc.key-refresh-interval";
+
+    /** Property suffix of a tenant's provider. */
+    private static final String AUTH_SERVER = ".auth-server-url";
+
+    private static final String DEFAULT_PREFIX = "quarkus.oidc";
+
+    /** {@code quarkus.oidc.<name>.auth-server-url}, the name quoted or not. */
+    private static final Pattern NAMED = Pattern.compile("(quarkus\\.oidc\\.(?:\"([^\"]++)\"|([A-Za-z0-9_-]++)))\\.auth-server-url");
+
+    private OidcTenants() {
+    }
+
+    /**
+     * The tenants of a configuration: the default one, always (Quarkus may read its address from the environment alone), and the named ones.
+     *
+     * @param names The configuration's property names
+     * @return The property prefix of each tenant ({@code quarkus.oidc.portal}) by its name
+     */
+    static Map<String, String> of(final Iterable<String> names) {
+
+        final Map<String, String> out = new TreeMap<>();
+        out.put(DEFAULT, DEFAULT_PREFIX);
+        for (final String name : names) {
+            final Matcher m = NAMED.matcher(name);
+            if (m.matches()) {
+                out.put(m.group(2) == null ? m.group(3) : m.group(2), m.group(1));
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Whether the service uses a tenant.
+     *
+     * @param config The configuration
+     * @param prefix The tenant's property prefix
+     * @return True when it has a provider and is not disabled
+     */
+    static boolean active(final Config config, final String prefix) {
+
+        return config.getOptionalValue(prefix + AUTH_SERVER, String.class).isPresent()
+            && config.getOptionalValue(prefix + ".tenant-enabled", Boolean.class).orElse(true);
+    }
+
+    /**
+     * What keeps a tenant's withdrawn keys accepted longer than announced, for the log.
+     *
+     * @param config   The configuration
+     * @param prefix   The tenant's property prefix
+     * @param injected Whether Quarkus made the tenant's provider
+     * @param interval Time between two reads of its keys
+     * @return The problem, empty when there is none
+     */
+    static Optional<String> problem(final Config config, final String prefix, final boolean injected, final Duration interval) {
+
+        if (!injected) {
+            return Optional.of("its keys are not read again periodically: inject its TenantIdentityProvider (@Tenant) somewhere in the application");
+        }
+        if (!config.getOptionalValue(prefix + ".jwks.resolve-early", Boolean.class).orElse(true)) {
+            return Optional.of("with jwks.resolve-early=false the periodic read does not drop a withdrawn key");
+        }
+        return config.getOptionalValue(prefix + FORCED_INTERVAL, Duration.class).filter(forced -> forced.compareTo(interval) >= 0)
+            .map(forced -> "its token.forced-jwk-refresh-interval (" + forced + ") is not below " + REFRESH_INTERVAL + " (" + interval + "): reads are skipped");
+    }
+}
