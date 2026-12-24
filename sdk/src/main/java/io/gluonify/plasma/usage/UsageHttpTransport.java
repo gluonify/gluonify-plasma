@@ -129,7 +129,8 @@ final class UsageHttpTransport implements UsageEmitter.Transport {
     private synchronized HttpClient client() {
 
         if (client == null) {
-            client = GluonifyTls.builder(timeout, HttpClient.Redirect.NEVER).build();
+            // over HTTP/2, giving up the rest of a long error body may fail the exchange and lose its status
+            client = GluonifyTls.builder(timeout, HttpClient.Redirect.NEVER).version(HttpClient.Version.HTTP_1_1).build();
         }
         return client;
     }
