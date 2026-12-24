@@ -344,9 +344,14 @@ public final class BoundedExchange {
     /**
      * The failure of an exchange as an {@link IOException}. An {@link IllegalArgumentException}, bare or behind {@link IOException}s, is the JDK's
      * refusal of a redirection, which quotes its address: neither its text nor itself as a cause is kept. A subclass is not the JDK's, and is kept.
+     *
+     * @param failure what went wrong; null when a client's own future gives an exception without a cause: the request may then have been carried out
      */
     static IOException failure(final Throwable failure) {
 
+        if (failure == null) {
+            return new IOException("the call failed for an unknown reason: the request may have been carried out");
+        }
         Throwable cause = failure;
         while ((cause instanceof CompletionException || cause instanceof UncheckedIOException) && cause.getCause() != null) {
             cause = cause.getCause();

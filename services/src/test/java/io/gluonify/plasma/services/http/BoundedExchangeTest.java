@@ -696,6 +696,14 @@ class BoundedExchangeTest {
     }
 
     @Test
+    void aFailureWithoutACauseIsUnknownAndNeverSaidNotDone() {
+
+        final IOException e = BoundedExchange.failure(null);
+        assertEquals("the call failed for an unknown reason: the request may have been carried out", e.getMessage());
+        assertEquals(IOException.class, e.getClass(), "neither a refusal nor a deadline");
+    }
+
+    @Test
     void aRefusedRedirectionIsRecognisedBehindAnyWrapper() {
 
         final IllegalArgumentException jdk = new IllegalArgumentException("http://internal.host/?sig=" + SECRET);

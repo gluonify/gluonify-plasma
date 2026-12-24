@@ -88,14 +88,19 @@ public final class PublicAddress {
     }
 
     /** A range: its name, the length of its prefix in bits, and the bytes the prefix covers. */
-    private record Range(String name, int bits, int... prefix) {
+    private record Range(String name, int bits, List<Integer> prefix) {
+
+        Range(final String name, final int bits, final Integer... prefix) {
+
+            this(name, bits, List.of(prefix));
+        }
 
         boolean contains(final byte[] address) {
 
-            for (int i = 0; i < prefix.length; i++) {
+            for (int i = 0; i < prefix.size(); i++) {
                 final int kept = Math.min(8, bits - 8 * i);
                 final int mask = 0xff << 8 - kept & 0xff;
-                if ((address[i] & mask) != prefix[i]) {
+                if ((address[i] & mask) != prefix.get(i)) {
                     return false;
                 }
             }

@@ -41,7 +41,7 @@ public final class CheckedHost {
     private static final Pattern NUMERIC = Pattern.compile("[0-9.]+|\\[.*");
 
     /** In a host of digits and dots: the JDK reads 0177.0.0.1 as 177.0.0.1, other programs (curl, git) as 127.0.0.1. */
-    private static final Pattern LEADING_ZERO = Pattern.compile("(?:^|\\.)0[0-9]");
+    private static final Pattern LEADING_ZERO = Pattern.compile("(?:^|\\.)0\\d");
 
     private final String host;
     private final List<InetAddress> addresses;
