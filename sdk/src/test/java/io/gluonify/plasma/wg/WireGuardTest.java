@@ -256,14 +256,14 @@ class WireGuardTest {
         }
         assertTrue(failures > 90, "the control-plane gave way: " + failures);
         assertEquals(agentKey, key);
-        final List<Boolean> after = new ArrayList<>();
+        final List<Boolean> alone = new ArrayList<>();
         for (int i = 0; i < 70; i++) { // the agent is restarted with shared=true: it no longer touches the interface
             now += 5_000;
-            after.add(attempt(controlPlane, "10.77.0.2"));
+            alone.add(attempt(controlPlane, "10.77.0.2"));
         }
         assertEquals(KEY, key);
         assertTrue(inet.contains("10.77.0.2/16"), inet);
-        assertTrue(after.get(69));
+        assertTrue(alone.get(69));
         inet = "";
         assertEquals(List.of("wg0 had the address [] instead of 10.77.0.2/16: repaired"), logged(controlPlane), "back to normal repairs");
     }
