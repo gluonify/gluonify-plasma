@@ -100,7 +100,7 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 | `request(name, address)` | the start of a request; a missing or malformed address is refused under its setting's name, never quoted |
 | `header(request, name, value)` | a header the JDK refuses (a line break in a token) is refused under its name; the JDK's own exception quotes the value, so it is not even a cause |
 | `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream`, `ofLines` and `ofPublisher` are refused, since they end with the headers. It uses `HttpClient.sendAsync` |
-| `sendThrough(client, request, handler, maxBytes)` | the same by `HttpClient.send`, for a client given by an application, which may wrap that method only (a trace, a test) |
+| `sendThrough(client, request, handler, maxBytes)` | the same by `HttpClient.send`, for a client given by an application, which may wrap that method only (a trace, a test). Its deadline holds only if the client's executor has a free thread and the handler does not block; prefer `send` for a client of your own. A fake client must answer with the body of the handler it is given: a stream is refused, by an `IllegalArgumentException` that says so |
 | `read(request, answer, started, reader)` | a body received as a stream: look at the status first, or read only the beginning. What is left of the timeout since `started` (`System.nanoTime()` at the call) covers the reader. On Java 17 the JDK's stream swallows an interruption: the reader then ends at the deadline |
 
 | Exception (all are `IOException`) | Meaning |
@@ -109,7 +109,7 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 | `AnswerTooLargeException` | longer than `maxBytes`; `status()` gives the HTTP status. A cut answer is never returned |
 | `RequestRefusedException` | a header or an address that cannot be sent |
 | `HostRefusedException` (a `RequestRefusedException`) | a customer's host with an address that is not public |
-| any other | the exchange failed |
+| any other | the exchange failed. A `ProtocolException` of the JDK may quote a malformed line of the PEER's answer, never a header or an address of the request |
 
 The connection (over HTTP/2, the stream) is released in every case, and an interruption is an `InterruptedException` (`read` on Java 17 excepted). No method creates a thread: `send` waits on the caller's, `sendThrough` and `read` use the JDK's single timer thread.
 

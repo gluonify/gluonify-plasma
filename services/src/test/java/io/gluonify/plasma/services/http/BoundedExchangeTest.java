@@ -694,4 +694,26 @@ class BoundedExchangeTest {
         final CompletionException bare = new CompletionException("no cause", null);
         assertSame(bare, BoundedExchange.failure(bare).getCause());
     }
+
+    @Test
+    void aRefusedRedirectionIsRecognisedBehindAnyWrapper() {
+
+        final IllegalArgumentException jdk = new IllegalArgumentException("http://internal.host/?sig=" + SECRET);
+        final Throwable completion = new IOException(new CompletionException(new IOException(jdk)));
+        final Throwable unchecked = new IOException(new UncheckedIOException(new IOException(jdk)));
+        for (final Throwable failure : List.of(completion, unchecked)) {
+            assertFalse(trace(BoundedExchange.failure(failure)).contains(SECRET));
+        }
+    }
+
+    @Test
+    void aFakeClientThatIgnoresTheHandlerIsToldWhatToDo() throws Exception {
+
+        final HttpResponse.BodyHandler<InputStream> stream = BodyHandlers.ofInputStream();
+        try (RawServer server = new RawServer(TEN + "0123456789", RawServer.Then.CLOSE)) {
+            final HttpRequest request = request(server, LONG);
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> BoundedExchange.sendThrough(client, request, stream, 100));
+            assertTrue(e.getMessage().contains("a fake client must answer with the body of the handler it is given"), e.getMessage());
+        }
+    }
 }

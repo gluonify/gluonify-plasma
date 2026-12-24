@@ -24,13 +24,15 @@ import java.util.regex.Pattern;
 import java.util.stream.BaseStream;
 
 /**
- * An HTTP call bounded in time and in size. The JDK's {@link HttpRequest#timeout()} ends with the headers: a server that sends them, then stalls or trickles its
+ * An HTTP call bounded in time and in size: {@link #send} for a client of one's own (the one to prefer), {@link #sendThrough} for a client given by an
+ * application, {@link #read} only for a body received as a stream (the status first, or the beginning only); on Java 17 an interruption does not end
+ * {@code read} before the deadline. The JDK's {@link HttpRequest#timeout()} ends with the headers: a server that sends them, then stalls or trickles its
  * body, would hold the caller for ever. Here the timeout of the request covers the headers <b>and</b> the body.
  *
  * <p>What a caller tells apart, without reading a message: {@link HttpTimeoutException} (the deadline has passed), {@link AnswerTooLargeException},
  * {@link RequestRefusedException} (a header or an address that cannot be sent), any other {@link IOException} (the exchange failed). The connection (over
- * HTTP/2, the stream) is released in every case, an interruption included. No thread is created: {@link #send} waits on the caller's own, {@link #read} uses
- * the JDK's single timer thread.
+ * HTTP/2, the stream) is released in every case, an interruption included. No thread is created: {@link #send} waits on the caller's own, {@link #sendThrough} and
+ * {@link #read} use the JDK's single timer thread.
  *
  * <p>The version is the client's, and the JDK's default is HTTP/2. There, a deadline or a size resets one stream of a connection that other calls share, and a
  * server may close that connection after many resets (its protection against floods), which fails the innocent calls too: for short calls to the services of the
@@ -44,7 +46,8 @@ public final class BoundedExchange {
 
     private static final String NEGATIVE = "a negative size";
 
-    private static final String STREAM = "a body handler that gives a stream (ofInputStream, ofLines, ofPublisher): use ofInputStream and read";
+    private static final String STREAM = "a body handler that gives a stream (ofInputStream, ofLines, ofPublisher): use ofInputStream and read;"
+            + " a fake client must answer with the body of the handler it is given";
 
     /** A header name that can be quoted in a message (RFC 9110 token). */
     private static final Pattern HEADER_NAME = Pattern.compile("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}");
@@ -165,7 +168,8 @@ public final class BoundedExchange {
 
     /**
      * The same as {@link #send}, by {@link HttpClient#send}: for a client given by an application, which may wrap that method only (a trace, a test). The
-     * deadline of the body is the JDK's single timer thread's.
+     * deadline of the body is the JDK's single timer thread's. It holds only if the client can work: with an executor that has no free thread, or a handler that
+     * blocks, the call ends late, where {@link #send} would end in time.
      *
      * @param client   the client
      * @param request  the request, with a timeout
@@ -357,7 +361,7 @@ public final class BoundedExchange {
     private static boolean refusal(final Throwable failure) {
 
         Throwable cause = failure;
-        while (cause instanceof IOException) {
+        while (cause instanceof IOException || cause instanceof CompletionException || cause instanceof UncheckedIOException) {
             cause = cause.getCause();
         }
         return cause != null && cause.getClass().equals(IllegalArgumentException.class);
