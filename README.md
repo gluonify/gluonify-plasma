@@ -99,8 +99,8 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 |---|---|
 | `request(name, address)` | the start of a request; a missing or malformed address is refused under its setting's name, never quoted |
 | `header(request, name, value)` | a header the JDK refuses (a line break in a token) is refused under its name; the JDK's own exception quotes the value, so it is not even a cause |
-| `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream` and `ofLines` are refused, since they end with the headers. It uses `sendAsync`: a client that wraps `send` only is called with `send`, then `read` |
-| `read(answer, started, reader)` | a body received as a stream: look at the status first, or read only the beginning. What is left of the timeout since `started` (`System.nanoTime()` at the call) covers the reader |
+| `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream`, `ofLines` and `ofPublisher` are refused, since they end with the headers. It uses `sendAsync`: a client that wraps `send` only is called with `send`, then `read` |
+| `read(request, answer, started, reader)` | a body received as a stream: look at the status first, or read only the beginning. What is left of the timeout since `started` (`System.nanoTime()` at the call) covers the reader. On Java 17 the JDK's stream swallows an interruption: the reader then ends at the deadline |
 
 | Exception (all are `IOException`) | Meaning |
 |---|---|
@@ -110,18 +110,22 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 | `HostRefusedException` (a `RequestRefusedException`) | a customer's host with an address that is not public |
 | any other | the exchange failed |
 
-The connection is released in every case, and an interruption is always an `InterruptedException`. No thread is created per call: `send` waits on the caller's thread, `read` uses the JDK's single timer thread.
+The connection (over HTTP/2, the stream) is released in every case, and an interruption is an `InterruptedException` (`read` on Java 17 excepted). `send` and `read` create no thread: `send` waits on the caller's thread, `read` uses the JDK's single timer thread.
+
+**Prefer HTTP/1.1 for short calls to the services of the platform** (`HttpClient.newBuilder().version(HTTP_1_1)`; the JDK's default is HTTP/2): over HTTP/2 each deadline or size resets a stream of a shared connection, and a server closes that connection after too many resets (seen with Vert.x: 300 calls that timed out together), which fails the innocent calls too.
 
 **`PublicAddress` and `CheckedHost`**: the rule for an address a service fetches on a customer's request (a remote image, a client document).
 
 ```java
 CheckedHost host = CheckedHost.of(uri);                       // resolved once, every address checked
-HttpClient client = host.client(Duration.ofSeconds(5));       // for this host only
+HttpClient client = host.client(Duration.ofSeconds(5));       // one for all the calls to this host, never one per call
 HttpResponse<byte[]> answer = BoundedExchange.send(client, host.request(uri).timeout(limit).build(), BodyHandlers.ofByteArray(), MAX_BYTES);
 ```
 
-- A host is refused when ONE of its addresses is not public; the first address is then called, without a second try at the next. The call goes to the checked address itself, so a name that changes after the check (DNS rebinding) leads nowhere else. The certificate must be the host's; a certificate of the bare address is refused. No redirection is followed.
+- Each client has its own threads (about two), kept until it is closed or garbage collected. From Java 21 on, as in every service of the platform, close it: `try (HttpClient client = host.client(...)) { ... }`; on Java 17, the target of the SDK, `HttpClient` has no `close()`.
+- A host is refused when ONE of its addresses is not public; the first address is then called, without a second try at the next. The call goes to the checked address itself, so a name that changes after the check (DNS rebinding) leads nowhere else. The certificate must be the host's; a certificate of the bare address is refused. No redirection is followed: a service that follows one calls `CheckedHost.of` again for it.
 - **The JVM must start with `-Djdk.httpclient.allowRestrictedHeaders=host`** (`CheckedHost.HOST_PROPERTY`), because the request carries the host's name in its `Host` header. Without it `request` is refused. **Not yet tried in a native executable**: the first service that adopts it checks it there.
+- `PublicAddress` alone checks an address and nothing else: DNS rebinding and redirections stay open. Another program (git, curl) must be given the checked ADDRESS, never the text: `0177.0.0.1` is 177.0.0.1 for the JDK and 127.0.0.1 for them (`CheckedHost` refuses a number with a leading zero).
 - `PublicAddress.refusal(address)` gives the range, for the service's log only: told to the customer, it would describe the internal network.
 
 | Refused | Why |
@@ -251,10 +255,10 @@ Python versions (`PythonVersions`, gluonify-codex/python.md § 3 bis.2): additiv
 
 ### The organization claim in three states: `OrganizationClaim` (since 2026-12-24, round 90)
 
-`io.gluonify.plasma.access.OrganizationClaim.of(jwt.getClaimNames(), jwt::getClaim, claimName)` answers `Absent`, `Named(name)` or `Unusable`: present, but null, blank, a number, a boolean, an object, an empty or nested list, or a list whose first value is not a text. A service that takes the third state for the first gives such a token its default organization, or the platform's view; a `switch` over the sealed type does not compile until it handles it.
+`io.gluonify.plasma.access.OrganizationClaim.of(jwt.getClaimNames(), jwt::getClaim, claimName)` answers `Absent`, `Named(name)` or `Unusable`: present, but null, blank, a number, a boolean, an object, or a list that does not hold exactly one text. A service that takes the third state for the first gives such a token its default organization, or the platform's view; a `switch` over the sealed type does not compile until it handles it.
 
 - Presence is decided by the claim NAMES: the JWT library answers an absent claim with a standard name (`groups`) by an empty set.
-- A list counts for its first value. `CustomerAccess.organization` is stricter (exactly one value) and is unchanged.
+- A list counts only when it holds ONE organization, as in `CustomerAccess.organization`: with several, nothing says which one the token acts for.
 - `identifier()` also makes a text that is no organization identifier unusable (`Organizations.isValid`).
 - No JWT nor JSON library is needed: plain Java values, JSON-P and Jackson values are read. No message ever has the content of a token.
 
