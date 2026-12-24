@@ -3,7 +3,6 @@ package io.gluonify.plasma.quarkus.oidc;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.oidc.common.OidcEndpoint;
 import io.quarkus.runtime.annotations.RegisterForReflection;
-import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
@@ -38,6 +37,10 @@ public class KeySetFilter extends ProviderReadFilter {
     /** The key types Quarkus loads. */
     private static final Set<String> KEY_TYPES = Set.of("RSA", "EC", "OKP");
 
+    /** A key that names another algorithm is for encryption, whether it states its use or not. */
+    private static final Set<String> SIGNATURE_ALGORITHMS =
+        Set.of("RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA", "Ed25519", "Ed448");
+
     private final KeyReads reads;
 
     /**
@@ -45,15 +48,21 @@ public class KeySetFilter extends ProviderReadFilter {
      *
      * @param reads   Where the reads are counted
      * @param gate    Admits the readers
-     * @param vertx   Gives the timer of the body
+     * @param reader  Reads the key set
      * @param timeout Longest time a read may take, body included
      */
     @Inject
-    public KeySetFilter(final KeyReads reads, final ReadGate gate, final Vertx vertx,
+    public KeySetFilter(final KeyReads reads, final ReadGate gate, final ProviderReader reader,
         @ConfigProperty(name = READ_TIMEOUT, defaultValue = READ_TIMEOUT_DEFAULT) final Duration timeout) {
 
-        super("key set", gate, vertx, timeout);
+        super("key set", gate, reader, timeout);
         this.reads = reads;
+    }
+
+    @Override
+    RuntimeException refusal(final String tenant) {
+
+        return reads.available(tenant) ? new KeyReadException("the keys were read a moment ago") : new KeysUnavailableException();
     }
 
     @Override
@@ -63,11 +72,16 @@ public class KeySetFilter extends ProviderReadFilter {
     }
 
     @Override
-    void answered(final String tenant, final Buffer body) {
+    void check(final Buffer body) {
 
-        if (body == null || !usable(body.toString())) {
+        if (!usable(body.toString())) {
             throw new KeyReadException("the provider's key set holds no usable key");
         }
+    }
+
+    @Override
+    void accepted(final String tenant) {
+
         reads.usable(tenant);
     }
 
@@ -89,6 +103,7 @@ public class KeySetFilter extends ProviderReadFilter {
 
     private static boolean usable(final JsonWebKey key) {
 
-        return KEY_TYPES.contains(key.getKeyType()) && (key.getUse() == null || SIGNATURE.equals(key.getUse()));
+        final boolean signature = key.getAlgorithm() == null || SIGNATURE_ALGORITHMS.contains(key.getAlgorithm());
+        return KEY_TYPES.contains(key.getKeyType()) && signature && (key.getUse() == null || SIGNATURE.equals(key.getUse()));
     }
 }

@@ -18,14 +18,17 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jboss.logging.Logger;
 
 /**
- * Reads the signing keys of the service's OIDC tenants again every five minutes ({@value OidcTenants#REFRESH_INTERVAL}), from the start of the application to its end, so that a key
- * withdrawn by the provider is refused although every token names a known key. Absent from a build without OIDC ({@code quarkus.oidc.enabled=false}).
+ * Reads the signing keys of the service's OIDC tenants again every five minutes ({@value OidcTenants#REFRESH_INTERVAL}), from the start of the application to its
+ * end, so that a key withdrawn by the provider is refused although every token names a known key. Absent from a build without OIDC ({@code quarkus.oidc.enabled=false}).
  *
  * @author David CABILLIC
  */
 @Singleton
 @IfBuildProperty(name = "quarkus.oidc.enabled", stringValue = "true", enableIfMissing = true)
 public class KeyRefresh {
+
+    /** The periodic read of a tenant that is not ready reads two documents; each is bounded by itself, this only keeps a surprise from stopping the others. */
+    private static final int DOCUMENTS = 3;
 
     private static final Logger LOG = Logger.getLogger(KeyRefresh.class);
 
@@ -70,7 +73,7 @@ public class KeyRefresh {
             }
         });
         if (!refreshed.isEmpty()) {
-            refresher = new KeyRefresher(refreshed, reads, interval, timeout);
+            refresher = new KeyRefresher(refreshed, reads, gate, interval, timeout.multipliedBy(DOCUMENTS));
             refresher.start();
         }
     }

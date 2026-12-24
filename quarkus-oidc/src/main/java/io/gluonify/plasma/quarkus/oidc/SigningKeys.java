@@ -2,8 +2,13 @@ package io.gluonify.plasma.quarkus.oidc;
 
 import io.quarkus.oidc.OIDCException;
 import io.quarkus.security.AuthenticationFailedException;
+import io.vertx.core.VertxException;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.io.IOException;
+import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.concurrent.TimeoutException;
 import org.jose4j.jwt.consumer.InvalidJwtException;
 import org.jose4j.lang.UnresolvableKeyException;
 
@@ -16,6 +21,13 @@ import org.jose4j.lang.UnresolvableKeyException;
  */
 @Singleton
 public class SigningKeys {
+
+    /**
+     * The failures that come from the provider. The last one is what Quarkus leaves of a key it did not find and was not allowed to read again: it asks the provider
+     * about the token, and the provider announces no address for that.
+     */
+    private static final List<Class<? extends Exception>> UNREAD =
+        List.of(OIDCException.class, VertxException.class, IOException.class, TimeoutException.class, NoSuchElementException.class);
 
     private final KeyReads reads;
 
@@ -54,6 +66,7 @@ public class SigningKeys {
         boolean judged = false;
         boolean unread = false;
         for (Throwable t = failure; t != null; t = t.getCause()) {
+            final Throwable failed = t;
             if (t instanceof KeysUnavailableException) {
                 return true;
             }
@@ -61,7 +74,7 @@ public class SigningKeys {
                 return !reads.available(tenant);
             }
             judged = judged || t instanceof InvalidJwtException;
-            unread = t instanceof OIDCException || !(t instanceof AuthenticationFailedException);
+            unread = unread || UNREAD.stream().anyMatch(cause -> cause.isInstance(failed));
         }
         return unread && !judged && !reads.available(tenant);
     }

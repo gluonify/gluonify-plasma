@@ -31,32 +31,35 @@ import org.junit.jupiter.params.provider.ValueSource;
 @TestProfile(UnknownKidOidcTest.FarRefresh.class)
 class UnknownKidOidcTest {
 
-    private static final String MAIN = "main";
+    private static final String MAIN_REALM = "main";
 
-    private static final String OTHER = "other";
+    private static final String OTHER_REALM = "other";
 
-    private static final String SLOW = "slow";
+    private static final String SLOW_REALM = "slow";
 
     private static final int REQUESTS = 20;
 
     @ConfigProperty(name = KeyServer.BASE)
     String server;
 
-    @ConfigProperty(name = "quarkus.oidc.token.forced-jwk-refresh-interval")
+    @ConfigProperty(name = "gluonify.oidc.read-interval.quarkus.oidc")
     Duration forced;
 
-    @ConfigProperty(name = "quarkus.oidc.other.token.forced-jwk-refresh-interval")
+    @ConfigProperty(name = "gluonify.oidc.read-interval.quarkus.oidc.other")
     Duration forcedOther;
+
+    @ConfigProperty(name = "quarkus.oidc.other.token.forced-jwk-refresh-interval")
+    Duration ofQuarkus;
 
     @Inject
     TenantIdentityProvider tenant;
 
     @Inject
-    @Tenant(SLOW)
+    @Tenant(SLOW_REALM)
     TenantIdentityProvider slow;
 
     @Inject
-    @Tenant(OTHER)
+    @Tenant(OTHER_REALM)
     TenantIdentityProvider other;
 
     /**
@@ -88,6 +91,7 @@ class UnknownKidOidcTest {
 
         assertEquals(Duration.ofSeconds(10), forced);
         assertEquals(Duration.ofSeconds(10), forcedOther);
+        assertEquals(Duration.ofMillis(1), ofQuarkus);
     }
 
     @Test
@@ -95,22 +99,22 @@ class UnknownKidOidcTest {
 
         final KeyControl control = new KeyControl(server);
         assertTrue(control.accepted(other, "a"));
-        final int before = control.publish(OTHER, "a,b");
+        final int before = control.publish(OTHER_REALM, "a,b");
         assertTrue(control.accepted(other, "b"));
-        assertEquals(before + 1, control.reads(OTHER));
+        assertEquals(before + 1, control.reads(OTHER_REALM));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {KeyServer.EMPTY, KeyServer.STALLED, KeyServer.DRIP})
+    @ValueSource(strings = {KeyServer.EMPTY, KeyServer.STALLED, KeyServer.DRIP, KeyServer.SILENT_FOR_EVER})
     void theRequestThatCausedAnUnusableReadIsAnsweredAndTheKnownKeysStay(final String unusable) {
 
         final KeyControl control = new KeyControl(server);
-        control.publish(SLOW, "a");
+        control.publish(SLOW_REALM, "a");
         assertTrue(control.accepted(slow, "a"));
-        final int before = control.publish(SLOW, unusable);
+        final int before = control.publish(SLOW_REALM, unusable);
         KeyControl.await(() -> {
             assertFalse(control.accepted(slow, "never-published"));
-            return control.reads(SLOW) > before;
+            return control.reads(SLOW_REALM) > before;
         }, "a read caused by the request, once the forced interval is over");
         assertTrue(control.accepted(slow, "a"));
     }
@@ -120,14 +124,14 @@ class UnknownKidOidcTest {
 
         final KeyControl control = new KeyControl(server);
         assertTrue(control.accepted(tenant, "a"));
-        final int before = control.reads(MAIN);
+        final int before = control.reads(MAIN_REALM);
         final List<Uni<Boolean>> requests = IntStream.range(0, REQUESTS).mapToObj(i -> control.token("unknown-" + i % 2))
             .map(token -> tenant.authenticate(new AccessTokenCredential(token)).map(identity -> true).onFailure().recoverWithItem(false)).toList();
         final List<Boolean> accepted = Uni.join().all(requests).andFailFast().await().atMost(Duration.ofSeconds(20));
         assertFalse(accepted.contains(true));
-        assertEquals(before + 1, control.reads(MAIN), "one read for all");
+        assertEquals(before + 1, control.reads(MAIN_REALM), "one read for all");
         assertFalse(control.accepted(tenant, "unknown-1"));
-        assertEquals(before + 1, control.reads(MAIN), "none before the forced interval is over");
+        assertEquals(before + 1, control.reads(MAIN_REALM), "none before the forced interval is over");
         assertTrue(control.accepted(tenant, "a"));
     }
 }

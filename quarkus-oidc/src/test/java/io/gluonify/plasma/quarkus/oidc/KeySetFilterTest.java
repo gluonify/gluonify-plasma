@@ -2,11 +2,13 @@ package io.gluonify.plasma.quarkus.oidc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.quarkus.oidc.common.OidcRequestContextProperties;
-import io.quarkus.oidc.common.OidcResponseFilter.OidcResponseContext;
+import io.quarkus.oidc.common.OidcRequestFilter.OidcRequestFilterContext;
+import io.quarkus.oidc.common.OidcResponseFilter.OidcResponseFilterContext;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import java.time.Duration;
@@ -30,9 +32,10 @@ class KeySetFilterTest {
 
     private final KeySetFilter filter = new KeySetFilter(reads, new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
 
-    private void answer(final int status, final Buffer body) {
+    private void answer(final int status, final Map<String, Object> properties) {
 
-        filter.filter(new OidcResponseContext(new OidcRequestContextProperties(Map.of("tenant-id", TENANT)), status, MultiMap.caseInsensitiveMultiMap(), body));
+        filter.filter(new OidcResponseFilterContext(new OidcRequestContextProperties(properties), status, MultiMap.caseInsensitiveMultiMap(), null)).await()
+            .indefinitely();
     }
 
     @Test
@@ -47,21 +50,38 @@ class KeySetFilterTest {
 
         assertFalse(KeySetFilter.usable("{\"keys\":[]}"));
         assertFalse(KeySetFilter.usable("{\"keys\":[{" + POINT + ",\"use\":\"enc\"}]}"), "an encryption key");
+        assertFalse(KeySetFilter.usable("{\"keys\":[{" + POINT + ",\"alg\":\"ECDH-ES\"}]}"), "an encryption key that does not state its use");
+        assertTrue(KeySetFilter.usable("{\"keys\":[{" + POINT + ",\"alg\":\"ES256\"}]}"));
         assertFalse(KeySetFilter.usable("{\"keys\":[{\"kty\":\"oct\",\"k\":\"AAAA\"}]}"), "a shared secret");
         assertFalse(KeySetFilter.usable("{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\"}]}"), "a key without its point");
         assertThrows(KeyReadException.class, () -> KeySetFilter.usable("{}"));
     }
 
     @Test
-    void onlyAUsableAnswerIsCounted() {
+    void anAnswerIsCountedWhenQuarkusTakesIt() {
 
-        answer(200, Buffer.buffer("{\"keys\":[{" + POINT + "}]}"));
+        final Map<String, Object> tenant = Map.of("tenant-id", TENANT);
+        assertThrows(KeyReadException.class, () -> answer(500, tenant));
+        assertThrows(KeyReadException.class, () -> answer(302, tenant));
+        assertEquals(new KeyReads.Count(0, 0), reads.of(TENANT));
+        answer(200, tenant);
         assertEquals(new KeyReads.Count(0, 1), reads.of(TENANT));
-        answer(302, null);
-        assertThrows(KeyReadException.class, () -> answer(500, null));
-        final Buffer empty = Buffer.buffer("{\"keys\":[]}");
-        assertThrows(KeyReadException.class, () -> answer(200, empty));
-        assertThrows(KeyReadException.class, () -> answer(200, null));
-        assertEquals(new KeyReads.Count(0, 1), reads.of(TENANT));
+    }
+
+    @Test
+    void anotherOidcClientOfTheApplicationIsLeftAlone() {
+
+        answer(500, Map.of());
+        final OidcRequestFilterContext request = new OidcRequestFilterContext(null, null, new OidcRequestContextProperties(Map.of()));
+        assertNull(filter.filter(request).await().indefinitely());
+    }
+
+    @Test
+    void aDiscoveryDocumentIsAJsonObject() {
+
+        final DiscoveryFilter discovery = new DiscoveryFilter(new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
+        discovery.check(Buffer.buffer("{}"));
+        final Buffer page = Buffer.buffer("<html>maintenance</html>");
+        assertFalse(assertThrows(KeyReadException.class, () -> discovery.check(page)).getMessage().contains("<"));
     }
 }

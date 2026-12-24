@@ -8,8 +8,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.quarkus.oidc.OIDCException;
 import io.quarkus.security.AuthenticationFailedException;
+import io.vertx.core.VertxException;
 import java.net.ConnectException;
 import java.util.List;
+import java.util.NoSuchElementException;
+import java.util.concurrent.TimeoutException;
 import org.jose4j.jwt.consumer.ErrorCodeValidator;
 import org.jose4j.jwt.consumer.ErrorCodes;
 import org.jose4j.jwt.consumer.InvalidJwtException;
@@ -48,10 +51,14 @@ class SigningKeysTest {
         reads.asked(TENANT);
         reads.usable(TENANT);
         assertFalse(keys.unavailable(TENANT, unknownKey()));
+        assertFalse(keys.unavailable(TENANT, wrapped(new KeyReadException("read a moment ago"))));
         reads.asked(TENANT);
         assertTrue(keys.unavailable(TENANT, unknownKey()), "being read, or failed");
         assertTrue(keys.unavailable(TENANT, wrapped(new ConnectException())));
         assertTrue(keys.unavailable(TENANT, new OIDCException("not ready")));
+        assertTrue(keys.unavailable(TENANT, wrapped(new VertxException("closed"))));
+        assertTrue(keys.unavailable(TENANT, wrapped(new TimeoutException())));
+        assertTrue(keys.unavailable(TENANT, wrapped(new NoSuchElementException())), "an unknown key, the provider announcing no introspection");
         assertTrue(keys.unavailable(TENANT, new KeysUnavailableException()));
     }
 
@@ -62,6 +69,9 @@ class SigningKeysTest {
         assertFalse(keys.unavailable(TENANT, wrapped(new InvalidJwtException("signature", List.of(), null))));
         assertFalse(keys.unavailable(TENANT, wrapped(new InvalidJwtException("signature", ERROR, new IllegalStateException(), null))));
         assertFalse(keys.unavailable(TENANT, new AuthenticationFailedException("no such scheme")));
+        assertFalse(keys.unavailable(TENANT, wrapped(new IllegalStateException())), "the failure of another authentication mechanism");
+        final OIDCException around = new OIDCException("refused", new InvalidJwtException("expired", List.of(), null));
+        assertFalse(keys.unavailable(TENANT, wrapped(around)), "the token was judged");
     }
 
     @Test

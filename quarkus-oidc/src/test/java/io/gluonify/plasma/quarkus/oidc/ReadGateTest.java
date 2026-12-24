@@ -27,7 +27,7 @@ class ReadGateTest {
     private final AtomicLong now = new AtomicLong(Long.MAX_VALUE - 5);
 
     private final ReadGate gate = new ReadGate(new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(
-        Map.of("quarkus.oidc.portal.auth-server-url", "http://charm", "quarkus.oidc.portal.token.forced-jwk-refresh-interval", "PT20S"), "service", 250)).build(),
+        Map.of("quarkus.oidc.portal.auth-server-url", "http://charm", "gluonify.oidc.read-interval.quarkus.oidc.portal", "PT20S"), "service", 250)).build(),
         Duration.ofSeconds(5), now::get);
 
     private void after(final long seconds) {
@@ -50,12 +50,17 @@ class ReadGateTest {
     void theIntervalRunsFromTheEndOfTheRead() {
 
         gate.start();
+        assertFalse(gate.closed(TENANT));
         assertTrue(gate.enter(TENANT, KEYS));
+        assertTrue(gate.closed(TENANT));
+        assertFalse(gate.closed("other"));
         after(4);
         gate.leave(TENANT, KEYS);
         after(19);
+        assertTrue(gate.closed(TENANT));
         assertFalse(gate.enter(TENANT, KEYS), "23 seconds after the start, 19 after the end");
         after(1);
+        assertFalse(gate.closed(TENANT));
         assertTrue(gate.enter(TENANT, KEYS));
     }
 

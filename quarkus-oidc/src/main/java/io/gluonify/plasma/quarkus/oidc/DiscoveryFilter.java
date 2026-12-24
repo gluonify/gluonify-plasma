@@ -3,8 +3,9 @@ package io.gluonify.plasma.quarkus.oidc;
 import io.quarkus.arc.Unremovable;
 import io.quarkus.oidc.common.OidcEndpoint;
 import io.quarkus.runtime.annotations.RegisterForReflection;
-import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.json.DecodeException;
+import io.vertx.core.json.JsonObject;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.time.Duration;
@@ -26,14 +27,20 @@ public class DiscoveryFilter extends ProviderReadFilter {
      * The filter of the application.
      *
      * @param gate    Admits the readers
-     * @param vertx   Gives the timer of the body
+     * @param reader  Reads the document
      * @param timeout Longest time a read may take, body included
      */
     @Inject
-    public DiscoveryFilter(final ReadGate gate, final Vertx vertx,
+    public DiscoveryFilter(final ReadGate gate, final ProviderReader reader,
         @ConfigProperty(name = KeySetFilter.READ_TIMEOUT, defaultValue = KeySetFilter.READ_TIMEOUT_DEFAULT) final Duration timeout) {
 
-        super("discovery document", gate, vertx, timeout);
+        super("discovery document", gate, reader, timeout);
+    }
+
+    @Override
+    RuntimeException refusal(final String tenant) {
+
+        return new KeysUnavailableException();
     }
 
     @Override
@@ -43,8 +50,19 @@ public class DiscoveryFilter extends ProviderReadFilter {
     }
 
     @Override
-    void answered(final String tenant, final Buffer body) {
+    void check(final Buffer body) {
 
-        // Quarkus refuses a document it cannot use.
+        try {
+            new JsonObject(body);
+        }
+        catch (final DecodeException e) {
+            throw new KeyReadException("the provider's discovery document is not a JSON object", e);
+        }
+    }
+
+    @Override
+    void accepted(final String tenant) {
+
+        // See above.
     }
 }

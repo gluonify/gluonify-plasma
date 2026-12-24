@@ -14,8 +14,8 @@ import java.security.GeneralSecurityException;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
 import java.security.Signature;
-import java.security.interfaces.RSAPublicKey;
-import java.util.Arrays;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
 import java.util.Base64;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -60,6 +60,21 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
     /** Answer: the headers, then nothing. */
     static final String SILENT = "silent";
 
+    /** Answer: the headers, then nothing, the connection kept until the server stops. */
+    static final String SILENT_FOR_EVER = "silent-for-ever";
+
+    /** Answer: a redirection to another server, which publishes other keys. */
+    static final String MOVED = "moved";
+
+    /** Answer: the next publication, once it is made. */
+    static final String LATE = "late-answer";
+
+    /** The realm of the other server. */
+    static final String ELSEWHERE = "elsewhere";
+
+    /** The key of the other server. */
+    static final String STRANGER = "stranger";
+
     /** Answer: one byte at a time, never silent for long and never finished. */
     static final String DRIP = "drip";
 
@@ -75,15 +90,18 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
     /** A realm that starts with an empty set. */
     static final String LATE_REALM = "late";
 
-    private static final String CONTROL = "/control/";
+    private static final String CONTROL_PATH = "/control/";
 
-    private static final String SIGN = "/sign/";
+    private static final String SIGN_PATH = "/sign/";
 
-    private static final String REALMS = "/realms/";
+    private static final String REALMS_PATH = "/realms/";
 
-    private static final String CERTS = "/certs";
+    private static final String CERTS_PATH = "/certs";
 
-    private static final String START = "{\"keys\":[";
+    private static final String OPENING = "{\"keys\":[";
+
+    /** The largest answer the module accepts. */
+    private static final int ANSWER_LIMIT = 256 * 1024;
 
     private static final int ANNOUNCED = 4096;
 
@@ -101,21 +119,30 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
 
     private HttpServer server;
 
+    private HttpServer elsewhere;
+
     @Override
     public Map<String, String> start() {
 
         try {
             server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+            elsewhere = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
         }
         catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
         final String base = "http://127.0.0.1:" + server.getAddress().getPort();
         server.setExecutor(threads);
-        server.createContext(REALMS, exchange -> realm(exchange, base));
-        server.createContext(CONTROL, this::control);
-        server.createContext(SIGN, this::sign);
+        server.createContext(REALMS_PATH, exchange -> realm(exchange, base));
+        server.createContext(CONTROL_PATH, this::control);
+        server.createContext(SIGN_PATH, this::sign);
         server.start();
+        elsewhere.setExecutor(threads);
+        elsewhere.createContext("/", exchange -> {
+            reads.merge(ELSEWHERE, 1, Integer::sum);
+            answer(exchange, keySet(STRANGER));
+        });
+        elsewhere.start();
         return Map.of(BASE, base);
     }
 
@@ -125,6 +152,7 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
         stopped.countDown();
         if (server != null) {
             server.stop(0);
+            elsewhere.stop(0);
         }
         threads.shutdownNow();
     }
@@ -132,19 +160,24 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
     private void realm(final HttpExchange exchange, final String base) throws IOException {
 
         final String path = exchange.getRequestURI().getPath();
-        final String name = path.substring(REALMS.length()).split("/")[0];
-        if (path.endsWith(CERTS)) {
+        final String name = path.substring(REALMS_PATH.length()).split("/")[0];
+        if (path.endsWith(CERTS_PATH)) {
             document(exchange, name, this::keySet);
         }
         else {
-            final String realm = base + REALMS + name;
-            document(exchange, DISCOVERY + name, what -> "{\"issuer\":\"" + realm + "\",\"jwks_uri\":\"" + realm + CERTS + "\"}");
+            final String realm = base + REALMS_PATH + name;
+            document(exchange, DISCOVERY + name, what -> "{\"issuer\":\"" + realm + "\",\"jwks_uri\":\"" + realm + CERTS_PATH + "\"}");
         }
     }
 
     /** Answers one of the unusable answers when the test asked for it, else the document. */
     private void document(final HttpExchange exchange, final String realm, final UnaryOperator<String> good) throws IOException {
 
+        if ("HEAD".equals(exchange.getRequestMethod())) {
+            exchange.sendResponseHeaders(200, -1);
+            exchange.close();
+            return;
+        }
         reads.merge(realm, 1, Integer::sum);
         final String what = published.getOrDefault(realm, realm.startsWith(DISCOVERY + COLD_REALM) ? BROKEN : "a");
         switch (what) {
@@ -155,21 +188,31 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
             case EMPTY -> answer(exchange, "{\"keys\":[]}");
             case NO_KEYS -> answer(exchange, "{}");
             case NOT_JSON -> answer(exchange, "<html>maintenance</html>");
-            case CUT -> unfinished(exchange, START, () -> { });
+            case CUT -> unfinished(exchange, OPENING, () -> { });
             case SILENT -> unfinished(exchange, "", () -> hold(realm, what, () -> { }));
-            case STALLED -> unfinished(exchange, START, () -> hold(realm, what, () -> { }));
-            case DRIP -> unfinished(exchange, START, () -> hold(realm, what, () -> {
+            case SILENT_FOR_EVER -> unfinished(exchange, "", stopped::await);
+            case MOVED -> {
+                exchange.getResponseHeaders().add("Location", "http://127.0.0.1:" + elsewhere.getAddress().getPort() + "/keys");
+                exchange.sendResponseHeaders(302, -1);
+                exchange.close();
+            }
+            case LATE -> {
+                pause(realm, what);
+                answer(exchange, good.apply(published.get(realm)));
+            }
+            case STALLED -> unfinished(exchange, OPENING, () -> hold(realm, what, () -> { }));
+            case DRIP -> unfinished(exchange, OPENING, () -> hold(realm, what, () -> {
                 exchange.getResponseBody().write(' ');
                 exchange.getResponseBody().flush();
             }));
-            case HUGE -> answer(exchange, " ".repeat(BoundedBody.MAX_BYTES) + good.apply("a"));
+            case HUGE -> answer(exchange, " ".repeat(ANSWER_LIMIT) + good.apply("a"));
             default -> answer(exchange, good.apply(what));
         }
     }
 
     private String keySet(final String kids) {
 
-        return Stream.of(kids.split(",")).map(this::jwk).collect(Collectors.joining(",", START, "]}"));
+        return Stream.of(kids.split(",")).map(this::jwk).collect(Collectors.joining(",", OPENING, "]}"));
     }
 
     /** A step between the start of an unfinished body and the end of its connection. */
@@ -203,9 +246,19 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
         }
     }
 
+    private void pause(final String realm, final String what) throws IOException {
+
+        try {
+            hold(realm, what, () -> { });
+        }
+        catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void control(final HttpExchange exchange) throws IOException {
 
-        final String name = exchange.getRequestURI().getPath().substring(CONTROL.length());
+        final String name = exchange.getRequestURI().getPath().substring(CONTROL_PATH.length());
         final String what = exchange.getRequestURI().getQuery();
         if (what != null) {
             published.put(name, what);
@@ -215,11 +268,11 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
 
     private void sign(final HttpExchange exchange) throws IOException {
 
-        final String kid = exchange.getRequestURI().getPath().substring(SIGN.length());
+        final String kid = exchange.getRequestURI().getPath().substring(SIGN_PATH.length());
         final String claims = new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8);
-        final String body = b64("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}") + "." + b64(claims);
+        final String body = b64("{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"" + kid + "\"}") + "." + b64(claims);
         try {
-            final Signature signature = Signature.getInstance("SHA256withRSA");
+            final Signature signature = Signature.getInstance("SHA256withECDSAinP1363Format");
             signature.initSign(key(kid).getPrivate());
             signature.update(body.getBytes(StandardCharsets.US_ASCII));
             answer(exchange, body + "." + Base64.getUrlEncoder().withoutPadding().encodeToString(signature.sign()));
@@ -237,8 +290,8 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
     private static KeyPair generate() {
 
         try {
-            final KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-            generator.initialize(2048);
+            final KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+            generator.initialize(new ECGenParameterSpec("secp256r1"));
             return generator.generateKeyPair();
         }
         catch (final GeneralSecurityException e) {
@@ -248,16 +301,19 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
 
     private String jwk(final String kid) {
 
-        final RSAPublicKey key = (RSAPublicKey) key(kid).getPublic();
-        return "{\"kty\":\"RSA\",\"use\":\"sig\",\"alg\":\"RS256\",\"kid\":\"" + kid + "\",\"n\":\"" + unsigned(key.getModulus()) + "\",\"e\":\""
-            + unsigned(key.getPublicExponent()) + "\"}";
+        final ECPublicKey key = (ECPublicKey) key(kid).getPublic();
+        return "{\"kty\":\"EC\",\"crv\":\"P-256\",\"use\":\"sig\",\"alg\":\"ES256\",\"kid\":\"" + kid + "\",\"x\":\"" + coordinate(key.getW().getAffineX())
+            + "\",\"y\":\"" + coordinate(key.getW().getAffineY()) + "\"}";
     }
 
-    private static String unsigned(final BigInteger value) {
+    /** A coordinate on 32 bytes. */
+    private static String coordinate(final BigInteger value) {
 
         final byte[] bytes = value.toByteArray();
-        final int skip = bytes.length > 1 && bytes[0] == 0 ? 1 : 0;
-        return Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOfRange(bytes, skip, bytes.length));
+        final byte[] out = new byte[32];
+        final int length = Math.min(bytes.length, out.length);
+        System.arraycopy(bytes, bytes.length - length, out, out.length - length, length);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(out);
     }
 
     private static String b64(final String text) {

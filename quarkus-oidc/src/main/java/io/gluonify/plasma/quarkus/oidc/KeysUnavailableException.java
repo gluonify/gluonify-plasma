@@ -2,7 +2,7 @@ package io.gluonify.plasma.quarkus.oidc;
 
 /**
  * A token that names a key the service cannot establish, because the identity provider cannot be read: nothing says that the token is bad, the caller should try
- * again. Answered 503 with {@code Retry-After} by this module.
+ * again. Answered 503 with {@code Retry-After} by this module. Without a stack trace: a refused request must stay cheap.
  *
  * @author David CABILLIC
  */
@@ -24,7 +24,7 @@ public class KeysUnavailableException extends RuntimeException {
     /** The provider is being read by another request, or was a moment ago. */
     KeysUnavailableException() {
 
-        super(MESSAGE);
+        this(null);
     }
 
     /**
@@ -34,6 +34,6 @@ public class KeysUnavailableException extends RuntimeException {
      */
     KeysUnavailableException(final Throwable cause) {
 
-        super(MESSAGE, cause);
+        super(MESSAGE, cause, false, false);
     }
 }

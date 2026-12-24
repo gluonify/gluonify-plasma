@@ -8,7 +8,7 @@ import io.vertx.ext.web.RoutingContext;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
-import java.util.Objects;
+import org.eclipse.microprofile.config.Config;
 
 /**
  * The answer of a request whose bearer token could not be judged, because the provider's keys cannot be read: 503 with {@code Retry-After} instead of the 401 of
@@ -30,15 +30,19 @@ public class KeysUnavailableRoute {
 
     private final SigningKeys keys;
 
+    private final Config config;
+
     /**
      * The route of the application.
      *
-     * @param keys Tells a bad token from keys that cannot be read
+     * @param keys   Tells a bad token from keys that cannot be read
+     * @param config Names the tenants
      */
     @Inject
-    public KeysUnavailableRoute(final SigningKeys keys) {
+    public KeysUnavailableRoute(final SigningKeys keys, final Config config) {
 
         this.keys = keys;
+        this.config = config;
     }
 
     void add(@Observes final Router router) {
@@ -52,7 +56,7 @@ public class KeysUnavailableRoute {
         final boolean authentication =
             failure instanceof AuthenticationFailedException || failure instanceof OIDCException || failure instanceof KeysUnavailableException;
         if (authentication && !request.response().headWritten()
-            && keys.unavailable(Objects.requireNonNullElse(request.get(TENANT_ID), OidcTenants.DEFAULT), failure)) {
+            && keys.unavailable(tenant(request), failure)) {
             request.response().headers().remove(CHALLENGE).set(HttpHeaders.CONTENT_TYPE, "application/json")
                 .set(HttpHeaders.RETRY_AFTER, String.valueOf(KeysUnavailableException.RETRY_AFTER_SECONDS));
             request.response().setStatusCode(KeysUnavailableException.STATUS).end(KeysUnavailableException.BODY);
@@ -60,5 +64,12 @@ public class KeysUnavailableRoute {
         else {
             request.next();
         }
+    }
+
+    /** The tenant that judged the request. Quarkus takes a name from a session cookie as well, known or not: an unknown one is judged by the default tenant. */
+    private String tenant(final RoutingContext request) {
+
+        final String name = request.get(TENANT_ID);
+        return name != null && OidcTenants.of(config.getPropertyNames()).containsKey(name) ? name : OidcTenants.DEFAULT;
     }
 }

@@ -38,6 +38,14 @@ class KeysUnavailableOidcTest {
 
     private static final String BROKEN = "broken";
 
+    /** Realm of the default tenant. */
+    private static final String MAIN_REALM = "main";
+
+    /** Tenant whose interval is one second. */
+    private static final String WINDOW = "window";
+
+    private static final long WINDOW_NANOS = Duration.ofSeconds(1).toNanos();
+
     private static final String KNOWN = "a";
 
     private static final String UNKNOWN = "never-published";
@@ -74,15 +82,16 @@ class KeysUnavailableOidcTest {
         public Map<String, String> getConfigOverrides() {
 
             final Map<String, String> config = new HashMap<>(Map.of("gluonify.oidc.key-refresh-interval", "24H", "gluonify.oidc.key-read-timeout", "30S",
-                "quarkus.oidc.tenant-enabled", "false", "quarkus.http.auth.permission.guarded.paths", "/guarded/*",
+                "quarkus.oidc.auth-server-url", "${gluonify.test.key-server}/realms/main", "quarkus.oidc.token.issuer", "any",
+                "quarkus.oidc.token.forced-jwk-refresh-interval", "0.05S", "quarkus.http.auth.permission.guarded.paths", "/guarded/*",
                 "quarkus.http.auth.permission.guarded.policy", "authenticated"));
-            for (final String name : List.of(STALL, BROKEN, KeyServer.COLD_REALM + KeyServer.BROKEN, KeyServer.COLD_REALM + KeyServer.HUGE,
+            for (final String name : List.of(STALL, BROKEN, WINDOW, KeyServer.COLD_REALM + KeyServer.BROKEN, KeyServer.COLD_REALM + KeyServer.HUGE,
                 KeyServer.COLD_REALM + KeyServer.STALLED, GuardedResource.RELAY)) {
                 config.put("quarkus.oidc." + name + ".auth-server-url", "${gluonify.test.key-server}/realms/" + name);
                 config.put("quarkus.oidc." + name + ".token.issuer", "any");
                 config.put("quarkus.oidc." + name + ".tenant-paths", "/" + GUARDED + name);
                 if (!STALL.equals(name)) {
-                    config.put("quarkus.oidc." + name + ".token.forced-jwk-refresh-interval", "0.05S");
+                    config.put("quarkus.oidc." + name + ".token.forced-jwk-refresh-interval", WINDOW.equals(name) ? "1S" : "0.05S");
                 }
             }
             return config;
@@ -163,6 +172,43 @@ class KeysUnavailableOidcTest {
         KeyControl.await(() -> status(BROKEN, control.token(UNKNOWN)) == BAD_TOKEN, "a read that succeeds");
         final HttpResponse<String> refused = bearer(BROKEN, control.token(UNKNOWN)).join();
         assertEquals("Bearer", refused.headers().firstValue("WWW-Authenticate").orElse("none"));
+    }
+
+    @Test
+    void theDefaultTenantAnswersTheSameWayWhateverTheCookies() {
+
+        assertEquals(200, status(MAIN_REALM, control.token(KNOWN)));
+        KeyControl.await(() -> status(MAIN_REALM, control.token(UNKNOWN)) == BAD_TOKEN, "a read that succeeds");
+        final HttpRequest foreign = HttpRequest.newBuilder(service.resolve(GUARDED + MAIN_REALM)).header("Cookie", "q_session_nobody=1")
+            .header("Authorization", "Bearer " + control.token(UNKNOWN)).timeout(PATIENCE).build();
+        assertEquals(BAD_TOKEN, http.sendAsync(foreign, HttpResponse.BodyHandlers.ofString()).join().statusCode());
+        final int before = control.publish(MAIN_REALM, KeyServer.BROKEN);
+        KeyControl.await(() -> status(MAIN_REALM, control.token(UNKNOWN)) == UNAVAILABLE && control.reads(MAIN_REALM) > before, "a read that fails");
+        assertUnavailable(bearer(MAIN_REALM, control.token(UNKNOWN)).join());
+        assertEquals(BAD_TOKEN, status(MAIN_REALM, badlySigned()));
+    }
+
+    @Test
+    void anUnknownKeyJustAfterASlowReadIsABadTokenAndTheNextReadIsNotPutOff() {
+
+        assertEquals(200, status(WINDOW, control.token(KNOWN)));
+        final int before = control.publish(WINDOW, KeyServer.LATE);
+        final long start = System.nanoTime();
+        final CompletableFuture<HttpResponse<String>> slow = bearer(WINDOW, control.token(UNKNOWN));
+        KeyControl.await(() -> control.reads(WINDOW) > before && System.nanoTime() - start > WINDOW_NANOS, "a read longer than the interval");
+        control.publish(WINDOW, KNOWN);
+        assertEquals(BAD_TOKEN, slow.join().statusCode());
+        assertEquals(BAD_TOKEN, status(WINDOW, control.token(UNKNOWN)), "Charm answers: the token is bad");
+        control.publish(WINDOW, "a,b");
+        KeyControl.await(() -> status(WINDOW, control.token("b")) == 200, "a new key after the interval");
+    }
+
+    @Test
+    void aRouteAnswersAHeadLikeAGet() {
+
+        final HttpRequest head = HttpRequest.newBuilder(service.resolve(GUARDED + STALL)).method("HEAD", HttpRequest.BodyPublishers.noBody())
+            .header("Authorization", "Bearer " + control.token(KNOWN)).timeout(PATIENCE).build();
+        assertEquals(200, http.sendAsync(head, HttpResponse.BodyHandlers.ofString()).join().statusCode(), "Charm's key set is a route of the same REST layer");
     }
 
     @ParameterizedTest

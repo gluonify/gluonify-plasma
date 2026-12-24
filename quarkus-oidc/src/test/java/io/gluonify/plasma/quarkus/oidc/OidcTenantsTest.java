@@ -26,7 +26,11 @@ class OidcTenantsTest {
 
     private static final String PORTAL_SERVER = "quarkus.oidc.portal.auth-server-url";
 
-    private static final String PORTAL_FORCED = "quarkus.oidc.portal.token.forced-jwk-refresh-interval";
+    private static final String GATE = "gluonify.oidc.read-interval.quarkus.oidc";
+
+    private static final String GATE_PORTAL = "gluonify.oidc.read-interval.quarkus.oidc.portal";
+
+    private static final String LEVEL = ForcedIntervalConfigSourceFactory.REFUSED_TOKENS_LEVEL;
 
     private static final String CHARM = "http://charm";
 
@@ -40,12 +44,17 @@ class OidcTenantsTest {
     }
 
     @Test
-    void theServiceMayGiveItsOwnForcedInterval() {
+    void theServiceMayGiveItsOwnIntervalAndTheGateAloneCountsIt() {
 
-        assertEquals("10S", value(Map.of(), FORCED));
-        assertEquals("10S", value(Map.of(PORTAL_SERVER, CHARM), PORTAL_FORCED));
-        assertEquals("ERROR", value(Map.of(), ForcedIntervalConfigSourceFactory.REFUSED_TOKENS_LEVEL));
-        assertEquals("1M", value(Map.of(FORCED, "1M"), FORCED), "any other source wins, application.properties (250) included");
+        assertEquals("10S", value(Map.of(), GATE));
+        assertEquals("10S", value(Map.of(PORTAL_SERVER, CHARM), GATE_PORTAL));
+        assertEquals("1M", value(Map.of(FORCED, "1M"), GATE));
+        assertEquals("30S", value(Map.of(FORCED, "${gluonify.portal.refresh:30S}"), GATE), "a value that refers to another");
+        assertEquals("10S", value(Map.of(FORCED, "PT0.001S"), GATE), "what a build recorded of this source");
+        assertEquals("PT0.001S", value(Map.of(FORCED, "1M"), FORCED), "Quarkus never refuses");
+        assertEquals("PT0.001S", value(Map.of(PORTAL_SERVER, CHARM), "quarkus.oidc.portal.token.forced-jwk-refresh-interval"));
+        assertEquals("ERROR", value(Map.of(), LEVEL));
+        assertEquals("WARN", value(Map.of(LEVEL, "WARN"), LEVEL), "any other source wins");
     }
 
     @Test
@@ -60,9 +69,10 @@ class OidcTenantsTest {
     void whatKeepsAWithdrawnKeyAcceptedIsNamed() {
 
         assertEquals(Optional.empty(), problem(Map.of(), true));
-        assertEquals(Optional.empty(), problem(Map.of(PORTAL_FORCED, "PT4M59S"), true));
-        assertTrue(problem(Map.of(PORTAL_FORCED, "PT5M"), true).orElseThrow().contains("forced-jwk-refresh-interval (PT5M)"));
+        assertEquals(Optional.empty(), problem(Map.of(GATE_PORTAL, "PT4M59S"), true));
+        assertTrue(problem(Map.of(GATE_PORTAL, "PT5M"), true).orElseThrow().contains("forced-jwk-refresh-interval (PT5M)"));
         assertTrue(problem(Map.of("quarkus.oidc.portal.jwks.resolve-early", "false"), true).orElseThrow().contains("resolve-early"));
+        assertTrue(problem(Map.of("quarkus.oidc.portal.proxy.host", "proxy"), true).orElseThrow().contains("proxy"));
         assertTrue(problem(Map.of(), false).orElseThrow().contains("TenantIdentityProvider"));
     }
 
@@ -78,7 +88,7 @@ class OidcTenantsTest {
 
     private static String value(final Map<String, String> service, final String name) {
 
-        return new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(service, "service", 250))
+        return new SmallRyeConfigBuilder().addDefaultInterceptors().withSources(new PropertiesConfigSource(service, "service", 250))
             .withSources(new ForcedIntervalConfigSourceFactory()).build().getConfigValue(name).getValue();
     }
 }

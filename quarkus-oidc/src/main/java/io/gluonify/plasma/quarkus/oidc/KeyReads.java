@@ -1,8 +1,11 @@
 package io.gluonify.plasma.quarkus.oidc;
 
+import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.LongSupplier;
 
 /**
  * How many times each tenant's key set was asked for, and how many answers were usable: noted by {@link KeySetFilter} for every read, whoever caused it, and
@@ -19,6 +22,28 @@ public class KeyReads {
 
     /** Whether the last read of each tenant's keys succeeded: false as soon as one starts. */
     private final Map<String, Boolean> available = new ConcurrentHashMap<>();
+
+    /** When each tenant's keys were last read with success, in the clock's time. */
+    private final Map<String, Long> read = new ConcurrentHashMap<>();
+
+    private final LongSupplier clock;
+
+    /** The reads of the application. */
+    @Inject
+    public KeyReads() {
+
+        this(System::nanoTime);
+    }
+
+    /**
+     * Reads with their own clock.
+     *
+     * @param clock Nanoseconds
+     */
+    KeyReads(final LongSupplier clock) {
+
+        this.clock = clock;
+    }
 
     /**
      * The reads of a tenant's key set since the start.
@@ -53,8 +78,22 @@ public class KeyReads {
      */
     void usable(final String tenant) {
 
+        read.put(tenant, clock.getAsLong());
         available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
+    }
+
+    /**
+     * Whether a tenant's keys must be read again.
+     *
+     * @param tenant The tenant's name
+     * @param age    Age of the last good read from which they must
+     * @return True when that read is as old, or when there was none
+     */
+    boolean older(final String tenant, final Duration age) {
+
+        final Long last = read.get(tenant);
+        return last == null || clock.getAsLong() - last >= age.toNanos();
     }
 
     /**

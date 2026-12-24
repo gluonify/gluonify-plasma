@@ -55,6 +55,18 @@ final class OidcTenants {
     }
 
     /**
+     * The property prefix of a tenant.
+     *
+     * @param config The configuration
+     * @param tenant The tenant's name
+     * @return Its prefix, the default tenant's when the configuration does not name it
+     */
+    static String prefix(final Config config, final String tenant) {
+
+        return of(config.getPropertyNames()).getOrDefault(tenant, DEFAULT_PREFIX);
+    }
+
+    /**
      * Whether the service uses a tenant.
      *
      * @param config The configuration
@@ -84,7 +96,10 @@ final class OidcTenants {
         if (!config.getOptionalValue(prefix + ".jwks.resolve-early", Boolean.class).orElse(true)) {
             return Optional.of("with jwks.resolve-early=false the periodic read does not drop a withdrawn key");
         }
-        return config.getOptionalValue(prefix + FORCED_INTERVAL, Duration.class).filter(forced -> forced.compareTo(interval) >= 0)
+        if (config.getOptionalValue(prefix + ".proxy.host", String.class).isPresent()) {
+            return Optional.of("the module reads its keys without the proxy of quarkus.oidc");
+        }
+        return config.getOptionalValue(ReadGate.INTERVAL_OF + prefix, Duration.class).filter(forced -> forced.compareTo(interval) >= 0)
             .map(forced -> "its token.forced-jwk-refresh-interval (" + forced + ") is not below " + REFRESH_INTERVAL + " (" + interval + "): reads are skipped");
     }
 }

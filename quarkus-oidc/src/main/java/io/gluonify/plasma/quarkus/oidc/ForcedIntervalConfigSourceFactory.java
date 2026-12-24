@@ -6,14 +6,17 @@ import io.smallrye.config.common.MapBackedConfigSource;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.UnaryOperator;
 import org.eclipse.microprofile.config.spi.ConfigSource;
 
 /**
- * The shared default of {@code quarkus.oidc[.<tenant>].token.forced-jwk-refresh-interval}, {@value #INTERVAL} instead of Quarkus' ten minutes, for every tenant.
- * Every read of a key set, the periodic one included, is refused by Quarkus until that interval has passed since the previous one: at ten minutes the periodic
- * read would be skipped or would delay a new key, and one forged token naming an unknown key just before a rotation would have the new tokens refused for ten
- * minutes. And the level ERROR for Quarkus' category of refused tokens, as every service of the platform sets it: at WARN it prints each refused token, so two
- * lines for each periodic read, whose token is always refused. Low ordinal: any value of the service or of its operator wins.
+ * One clock for the reads of the keys. Quarkus counts {@code quarkus.oidc[.<tenant>].token.forced-jwk-refresh-interval} from the start of a read, {@link ReadGate}
+ * from its end: a request between the two used up the interval of Quarkus without a read. So the value of the service or of its operator, else {@value #INTERVAL}
+ * instead of Quarkus' ten minutes, goes to the gate, and Quarkus receives {@value #NONE}, above every other source. At ten minutes one forged token naming an
+ * unknown key just before a rotation would have the new tokens refused for as long.
+ *
+ * <p>And, below every other source, the level ERROR for Quarkus' category of refused tokens, as every service of the platform sets it: at WARN it prints each
+ * refused token, so two lines for each periodic read, whose token is always refused.
  *
  * @author David CABILLIC
  */
@@ -22,30 +25,50 @@ public final class ForcedIntervalConfigSourceFactory implements ConfigSourceFact
     /** The default. */
     static final String INTERVAL = "10S";
 
+    /** What Quarkus receives: the gate alone decides. */
+    static final String NONE = "PT0.001S";
+
     /** Level of the category where Quarkus prints the tokens it refuses. */
     static final String REFUSED_TOKENS_LEVEL = "quarkus.log.category.\"io.quarkus.oidc.runtime.OidcProvider\".level";
 
-    private static final int ORDINAL = 100;
+    private static final int LOWEST = 100;
+
+    private static final int HIGHEST = 1000;
 
     @Override
     public Iterable<ConfigSource> getConfigSources(final ConfigSourceContext context) {
 
-        return List.of(new MapBackedConfigSource("gluonify-oidc-keys", properties(context::iterateNames), ORDINAL) {
-
-            private static final long serialVersionUID = 1L;
-        });
+        final Map<String, String> intervals = intervals(context::iterateNames, name -> context.getValue(name).getValue());
+        return List.of(new Source("gluonify-oidc-intervals", intervals, HIGHEST), new Source("gluonify-oidc-log", Map.of(REFUSED_TOKENS_LEVEL, "ERROR"), LOWEST));
     }
 
     /**
-     * The defaults of a configuration's tenants.
+     * The intervals of a configuration's tenants.
      *
-     * @param names The configuration's property names
-     * @return One property per tenant, and the level of the category that logs the refused tokens
+     * @param names    The configuration's property names
+     * @param settings Reads a property, null when absent
+     * @return For each tenant what the gate reads and what Quarkus reads
      */
-    static Map<String, String> properties(final Iterable<String> names) {
+    static Map<String, String> intervals(final Iterable<String> names, final UnaryOperator<String> settings) {
 
-        final Map<String, String> out = new TreeMap<>(Map.of(REFUSED_TOKENS_LEVEL, "ERROR"));
-        OidcTenants.of(names).values().forEach(prefix -> out.put(prefix + OidcTenants.FORCED_INTERVAL, INTERVAL));
+        final Map<String, String> out = new TreeMap<>();
+        for (final String prefix : OidcTenants.of(names).values()) {
+            // A build records what this source gave it as the application's own default: NONE is nobody's setting.
+            final String forced = settings.apply(prefix + OidcTenants.FORCED_INTERVAL);
+            out.put(ReadGate.INTERVAL_OF + prefix, forced == null || NONE.equals(forced) ? INTERVAL : forced);
+            out.put(prefix + OidcTenants.FORCED_INTERVAL, NONE);
+        }
         return out;
+    }
+
+    /** Properties of the module. */
+    private static final class Source extends MapBackedConfigSource {
+
+        private static final long serialVersionUID = 1L;
+
+        private Source(final String name, final Map<String, String> properties, final int ordinal) {
+
+            super(name, properties, ordinal);
+        }
     }
 }

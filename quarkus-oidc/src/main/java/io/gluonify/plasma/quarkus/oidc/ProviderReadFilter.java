@@ -3,34 +3,34 @@ package io.gluonify.plasma.quarkus.oidc;
 import io.quarkus.oidc.common.OidcRequestContextProperties;
 import io.quarkus.oidc.common.OidcRequestFilter;
 import io.quarkus.oidc.common.OidcResponseFilter;
-import io.vertx.core.Vertx;
+import io.smallrye.mutiny.Uni;
 import io.vertx.core.buffer.Buffer;
+import io.vertx.core.http.HttpMethod;
+import io.vertx.ext.web.client.HttpRequest;
 import java.time.Duration;
 
 /**
- * Every read of one document of the provider, whoever caused it: one reader at a time, bounded in time and in size, its end told to the {@link ReadGate}.
+ * Every read of one document of the provider, whoever caused it: one reader at a time, the document read and judged by the module, then handed to Quarkus as the
+ * answer of its own request, turned into a {@code HEAD}. A failure at any step is a failed read for Quarkus.
  *
  * @author David CABILLIC
  */
 abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilter {
 
-    /** Name of the tenant among the properties Quarkus gives a filter. */
+    /** Name of the tenant among the properties Quarkus gives a filter; absent for another OIDC client of the application. */
     private static final String TENANT_ID = "tenant-id";
 
     private static final int OK = 200;
 
-    /** First status that is an error: a redirection is followed by Quarkus. */
-    private static final int ERROR = 400;
-
+    /** The time of a read is cut in three: two parts for the document, one for the {@code HEAD}. */
     private static final int PARTS = 3;
 
     private final String document;
 
     private final ReadGate gate;
 
-    private final Vertx vertx;
+    private final ProviderReader reader;
 
-    /** The share of the time of each part of a read. */
     private final Duration part;
 
     /**
@@ -38,45 +38,58 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
      *
      * @param document What it reads
      * @param gate     Admits the readers
-     * @param vertx    Gives the timer of the body
+     * @param reader   Reads the document
      * @param timeout  Longest time a read may take, body included
      */
-    ProviderReadFilter(final String document, final ReadGate gate, final Vertx vertx, final Duration timeout) {
+    ProviderReadFilter(final String document, final ReadGate gate, final ProviderReader reader, final Duration timeout) {
 
         this.document = document;
         this.gate = gate;
-        this.vertx = vertx;
+        this.reader = reader;
         this.part = timeout.dividedBy(PARTS);
     }
 
-    /**
-     * Refuses a second reader, and bounds the read: a third of the time to connect, a third for the response's headers (the time-out of Vert.x, which ends
-     * there), a third for the body.
-     */
     @Override
-    public void filter(final OidcRequestContext context) {
+    public Uni<Void> filter(final OidcRequestFilterContext context) {
 
         final String tenant = tenant(context.contextProperties());
+        return tenant == null ? Uni.createFrom().voidItem() : Uni.createFrom().deferred(() -> read(tenant, context.request().getDelegate()));
+    }
+
+    private Uni<Void> read(final String tenant, final HttpRequest<Buffer> request) {
+
         if (!gate.enter(tenant, document)) {
-            throw new KeysUnavailableException();
+            return Uni.createFrom().failure(refusal(tenant));
         }
         asked(tenant);
-        context.request().getDelegate().timeout(Math.max(1, part.toMillis())).as(new BoundedBody(vertx, part, () -> gate.leave(tenant, document)));
+        return Uni.createFrom().completionStage(() -> reader.read(tenant, request, part.multipliedBy(PARTS - 1L)).toCompletionStage()).invoke(body -> {
+            check(body);
+            request.method(HttpMethod.HEAD).followRedirects(false).timeout(Math.max(1, part.toMillis())).as(new KnownBody(body));
+        }).onFailure().invoke(e -> gate.leave(tenant, document)).replaceWithVoid();
     }
 
-    /** Refuses an error and an unusable answer. */
     @Override
-    public void filter(final OidcResponseContext context) {
+    public Uni<Void> filter(final OidcResponseFilterContext context) {
 
         final String tenant = tenant(context.requestProperties());
+        if (tenant == null) {
+            return Uni.createFrom().voidItem();
+        }
         gate.leave(tenant, document);
-        if (context.statusCode() >= ERROR) {
-            throw new KeyReadException("the provider answers " + context.statusCode() + " for its " + document);
+        if (context.statusCode() != OK) {
+            return Uni.createFrom().failure(new KeyReadException("the provider answers with the status " + context.statusCode() + " to a HEAD of its " + document));
         }
-        if (context.statusCode() == OK) {
-            answered(tenant, context.responseBody());
-        }
+        accepted(tenant);
+        return Uni.createFrom().voidItem();
     }
+
+    /**
+     * Why a second reader is refused, decided now: a moment later the read in progress may be over.
+     *
+     * @param tenant The tenant's name
+     * @return The failure
+     */
+    abstract RuntimeException refusal(String tenant);
 
     /**
      * A read starts.
@@ -86,12 +99,18 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
     abstract void asked(String tenant);
 
     /**
-     * A complete answer, status 200. Throws a {@link KeyReadException} when it is not usable.
+     * Judges a complete answer. Throws a {@link KeyReadException} when Quarkus must not see it.
+     *
+     * @param body The answer
+     */
+    abstract void check(Buffer body);
+
+    /**
+     * Quarkus takes the answer.
      *
      * @param tenant The tenant's name
-     * @param body   The answer, null when it is empty
      */
-    abstract void answered(String tenant, Buffer body);
+    abstract void accepted(String tenant);
 
     private static String tenant(final OidcRequestContextProperties properties) {
 

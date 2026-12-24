@@ -8,6 +8,7 @@ import java.util.Base64;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
@@ -17,7 +18,8 @@ import org.jboss.logging.Logger;
 /**
  * Has the tenants' key sets read again periodically, on its own thread. Quarkus has no call for that, but reads the set again for a token that names an unknown
  * key: this presents one, unsigned, through the public {@link TenantIdentityProvider}. The token is always refused; what counts is the read, observed by
- * {@link KeySetFilter}. One line in the log when a tenant's keys can no longer be read, one when they can again.
+ * {@link KeySetFilter}. It looks every {@link #LONGEST_TICK} and reads the tenants whose last good read is old enough, so that a read that failed is made again as soon as the
+ * {@link ReadGate} allows it. One line in the log when a tenant's keys can no longer be read, one when they can again.
  *
  * @author David CABILLIC
  */
@@ -27,7 +29,16 @@ final class KeyRefresher implements AutoCloseable {
     static final String THREAD = "gluonify-oidc-keys";
 
     /** The token that names a key nobody publishes. */
-    static final String PROBE = part("{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":\"gluonify-key-refresh\"}") + "." + part("{}") + "." + part("unsigned");
+    static final String PROBE = part("{\"alg\":\"ES256\",\"typ\":\"JWT\",\"kid\":\"gluonify-key-refresh\"}") + "." + part("{}") + "." + part("unsigned");
+
+    /** Longest time between two looks at the age of the last good reads. */
+    private static final Duration LONGEST_TICK = Duration.ofSeconds(5);
+
+    /** A refresh interval shorter than a few ticks has a shorter tick. */
+    private static final int TICKS = 4;
+
+    /** Part of the interval, in percent, drawn at random: services started together do not go on reading together. */
+    private static final int SPREAD = 10;
 
     private static final Logger LOG = Logger.getLogger(KeyRefresher.class);
 
@@ -35,7 +46,12 @@ final class KeyRefresher implements AutoCloseable {
 
     private final KeyReads reads;
 
-    private final Duration interval;
+    private final ReadGate gate;
+
+    private final Duration tick;
+
+    /** Age of the last good read from which a tenant is read: a tick less than the interval, so that the next good one comes within it. */
+    private final Duration age;
 
     private final Duration patience;
 
@@ -50,28 +66,43 @@ final class KeyRefresher implements AutoCloseable {
      *
      * @param tenants  The tenants to refresh
      * @param reads    The reads observed
-     * @param interval Time between two reads of a tenant's keys
+     * @param gate     Tells when a tenant may be read
+     * @param interval Time between two good reads of a tenant's keys, positive
      * @param patience Longest wait for one tenant
      */
-    KeyRefresher(final Map<String, TenantIdentityProvider> tenants, final KeyReads reads, final Duration interval, final Duration patience) {
+    KeyRefresher(final Map<String, TenantIdentityProvider> tenants, final KeyReads reads, final ReadGate gate, final Duration interval, final Duration patience) {
 
+        if (!interval.isPositive()) {
+            throw new IllegalArgumentException(OidcTenants.REFRESH_INTERVAL + " must be positive: " + interval);
+        }
         this.tenants = Map.copyOf(tenants);
         this.reads = reads;
-        this.interval = interval;
+        this.gate = gate;
         this.patience = patience;
+        final Duration part = interval.dividedBy(TICKS);
+        this.tick = part.compareTo(LONGEST_TICK) < 0 ? part : LONGEST_TICK;
+        this.age = interval.minus(tick).multipliedBy(100L - ThreadLocalRandom.current().nextInt(SPREAD)).dividedBy(100);
     }
 
-    /** Starts the timer. The first read comes after a random part of the interval, its second half, so that services started together do not read together. */
+    /** Starts the timer. */
     void start() {
 
-        final long period = interval.toNanos();
-        timer.scheduleAtFixedRate(this::refreshAll, period / 2 + ThreadLocalRandom.current().nextLong(period / 2), period, TimeUnit.NANOSECONDS);
+        timer.scheduleWithFixedDelay(this::refreshAll, tick.toNanos(), tick.toNanos(), TimeUnit.NANOSECONDS);
     }
 
-    /** Reads every tenant's keys again. */
+    /** Reads again the keys of every tenant whose last good read is old enough. */
     void refreshAll() {
 
-        tenants.forEach(this::refresh);
+        tenants.forEach((name, tenant) -> {
+            if (reads.older(name, age) && !gate.closed(name)) {
+                // An error of the JVM, such as a class missing from a native executable, would end the timer without a word: it stays in this future.
+                CompletableFuture.runAsync(() -> refresh(name, tenant), Runnable::run).whenComplete((done, error) -> {
+                    if (error != null) {
+                        LOG.errorf(error, "OIDC tenant %s: the read of the signing keys failed unexpectedly", name);
+                    }
+                });
+            }
+        });
     }
 
     private void refresh(final String name, final TenantIdentityProvider tenant) {
@@ -85,10 +116,10 @@ final class KeyRefresher implements AutoCloseable {
             }
         }
         else if ((after.asked() > before.asked() || after.usable() == 0) && !timer.isShutdown() && down.add(name)) {
-            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). The known keys stay accepted; a try every %s, no other line until it succeeds",
-                name, reason, interval);
+            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). The known keys stay accepted, no other line until a read succeeds",
+                name, reason);
         }
-        // Neither: a request had the set read less than the forced interval ago, Quarkus did not read it again.
+        // Neither: a request had started a read in the meantime.
     }
 
     /**

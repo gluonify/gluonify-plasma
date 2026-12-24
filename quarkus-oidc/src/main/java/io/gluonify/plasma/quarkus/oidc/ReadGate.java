@@ -20,6 +20,9 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 @Singleton
 public class ReadGate {
 
+    /** Start of the property of a tenant's interval, followed by its prefix; written by {@link ForcedIntervalConfigSourceFactory}. */
+    static final String INTERVAL_OF = "gluonify.oidc.read-interval.";
+
     private static final Duration FORCED_DEFAULT = Duration.ofSeconds(10);
 
     private final Config config;
@@ -29,9 +32,19 @@ public class ReadGate {
     private final LongSupplier clock;
 
     /** When each document may be read again, in the clock's time. */
-    private final Map<String, AtomicLong> next = new ConcurrentHashMap<>();
+    private final Map<Key, AtomicLong> next = new ConcurrentHashMap<>();
 
     private volatile boolean started;
+
+    /**
+     * What is read.
+     *
+     * @param tenant   The tenant's name
+     * @param document The document
+     * @author David CABILLIC
+     */
+    private record Key(String tenant, String document) {
+    }
 
     /**
      * The gate of the application.
@@ -66,7 +79,7 @@ public class ReadGate {
     }
 
     /**
-     * Asks to read. The end of a read that fails before the response's headers is not told: the longest time a read may take counts then.
+     * Asks to read. When the end is not told (Quarkus' own request failed), the longest time a read may take counts.
      *
      * @param tenant   The tenant's name
      * @param document What is read
@@ -78,9 +91,21 @@ public class ReadGate {
             return true;
         }
         final long now = clock.getAsLong();
-        final AtomicLong time = next.computeIfAbsent(key(tenant, document), k -> new AtomicLong(now));
+        final AtomicLong time = next.computeIfAbsent(new Key(tenant, document), k -> new AtomicLong(now));
         final long allowed = time.get();
         return now - allowed >= 0 && time.compareAndSet(allowed, now + longest + interval(tenant));
+    }
+
+    /**
+     * Whether a read of a tenant would be refused now.
+     *
+     * @param tenant The tenant's name
+     * @return True when one of its documents is being read, or was too short a time ago
+     */
+    boolean closed(final String tenant) {
+
+        final long now = clock.getAsLong();
+        return next.entrySet().stream().anyMatch(time -> time.getKey().tenant().equals(tenant) && now - time.getValue().get() < 0);
     }
 
     /**
@@ -91,7 +116,7 @@ public class ReadGate {
      */
     void leave(final String tenant, final String document) {
 
-        final AtomicLong time = next.get(key(tenant, document));
+        final AtomicLong time = next.get(new Key(tenant, document));
         if (time != null) {
             time.set(clock.getAsLong() + interval(tenant));
         }
@@ -99,13 +124,6 @@ public class ReadGate {
 
     private long interval(final String tenant) {
 
-        final Map<String, String> prefixes = OidcTenants.of(config.getPropertyNames());
-        return config.getOptionalValue(prefixes.getOrDefault(tenant, prefixes.get(OidcTenants.DEFAULT)) + OidcTenants.FORCED_INTERVAL, Duration.class)
-            .orElse(FORCED_DEFAULT).toNanos();
-    }
-
-    private static String key(final String tenant, final String document) {
-
-        return document + " " + tenant;
+        return config.getOptionalValue(INTERVAL_OF + OidcTenants.prefix(config, tenant), Duration.class).orElse(FORCED_DEFAULT).toNanos();
     }
 }
