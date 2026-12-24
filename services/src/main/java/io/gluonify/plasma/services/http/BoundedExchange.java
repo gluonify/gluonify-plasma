@@ -19,6 +19,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
 import java.util.stream.BaseStream;
 
@@ -27,9 +28,13 @@ import java.util.stream.BaseStream;
  * body, would hold the caller for ever. Here the timeout of the request covers the headers <b>and</b> the body.
  *
  * <p>What a caller tells apart, without reading a message: {@link HttpTimeoutException} (the deadline has passed), {@link AnswerTooLargeException},
- * {@link RequestRefusedException} (a header or an address that cannot be sent), any other {@link IOException} (the exchange failed). The connection is
- * released in every case, an interruption included. No thread is created: {@link #send} waits on the caller's own, {@link #read} uses the JDK's single timer
- * thread.
+ * {@link RequestRefusedException} (a header or an address that cannot be sent), any other {@link IOException} (the exchange failed). The connection (over
+ * HTTP/2, the stream) is released in every case, an interruption included. No thread is created: {@link #send} waits on the caller's own, {@link #read} uses
+ * the JDK's single timer thread.
+ *
+ * <p>The version is the client's, and the JDK's default is HTTP/2. There, a deadline or a size resets one stream of a connection that other calls share, and a
+ * server may close that connection after many resets (its protection against floods), which fails the innocent calls too: for short calls to the services of the
+ * platform, build the client with {@link HttpClient.Version#HTTP_1_1}.
  *
  * @author David CABILLIC
  */
@@ -37,7 +42,7 @@ public final class BoundedExchange {
 
     private static final String INCOMPLETE = "no complete answer in time";
 
-    private static final String STREAM = "a body handler that gives a stream: use read";
+    private static final String STREAM = "a body handler that gives a stream (ofInputStream, ofLines, ofPublisher): use ofInputStream and read";
 
     /** A header name that can be quoted in a message (RFC 9110 token). */
     private static final Pattern HEADER_NAME = Pattern.compile("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,100}");
@@ -117,13 +122,15 @@ public final class BoundedExchange {
      *
      * @param client   the client
      * @param request  the request, with a timeout
-     * @param handler  reads the body whole ({@code ofString}, {@code ofByteArray}, {@code discarding}); a stream is read with {@link #read}
+     * @param handler  reads the body whole ({@code ofString}, {@code ofByteArray}, {@code discarding}); a stream is read with {@link #read}. A stream wrapped in
+     *                 an object of the caller's cannot be recognised, and would have neither deadline nor size
      * @param maxBytes the largest body accepted, in bytes; {@link Long#MAX_VALUE} only for a handler that has its own bound
      * @param <T>      the type of the body
      * @return the answer, whatever its status
      * @throws HttpTimeoutException     the answer was not complete in time (its subclass {@code HttpConnectTimeoutException}: the connection was not made)
      * @throws AnswerTooLargeException  the body is longer than {@code maxBytes}
-     * @throws IOException              the exchange failed
+     * @throws IOException              the exchange failed; an {@link IllegalArgumentException} of the caller's own handler is not kept as the cause, since the
+     *                                  JDK's quotes the address of a redirection (its subclasses are kept)
      * @throws InterruptedException     interrupted while waiting
      * @throws IllegalArgumentException a request without a timeout, a negative size, or a handler that gives a stream
      */
@@ -134,8 +141,9 @@ public final class BoundedExchange {
         if (maxBytes < 0) {
             throw new IllegalArgumentException("a negative size");
         }
+        final AtomicReference<AnswerTooLargeException> refused = new AtomicReference<>();
         final CompletableFuture<HttpResponse<T>> exchange = client.sendAsync(request,
-                info -> new Limited<>(handler.apply(info), info.statusCode(), maxBytes));
+                info -> new Limited<>(handler.apply(info), new AnswerTooLargeException(info.statusCode(), maxBytes), maxBytes, refused));
         try {
             final HttpResponse<T> answer = exchange.get(limit, TimeUnit.NANOSECONDS);
             refuseStream(answer.body());
@@ -145,7 +153,8 @@ public final class BoundedExchange {
             throw late(e);
         }
         catch (final ExecutionException e) {
-            throw failure(e.getCause());
+            final AnswerTooLargeException tooLarge = refused.get();
+            throw tooLarge == null ? failure(e.getCause()) : tooLarge; // over HTTP/2 the exchange fails by the cancellation, before the body tells why
         }
         finally {
             exchange.cancel(true); // releases the connection; no effect on a finished exchange
@@ -157,20 +166,30 @@ public final class BoundedExchange {
      * a caller that looks at the status first, or that needs the beginning of the body only; the size is the reader's ({@code in.readNBytes(max + 1)} tells
      * that the body is too long).
      *
-     * @param answer  the answer, to a request with a timeout
+     * <p>Two limits come from the JDK. On Java 17 its stream swallows an interruption: the reader then ends at the deadline only, and the interruption is lost
+     * ({@link #send} has not this limit). And the call that gave the answer is the caller's: with a client that follows redirections, its exception may quote
+     * the address of an invalid one, which {@link #send} drops.
+     *
+     * @param request the request, with a timeout
+     * @param answer  its answer
      * @param started {@link System#nanoTime()} when the request was sent
      * @param reader  reads the body
      * @param <T>     what is read
-     * @return what the reader returned; never after the deadline, even if the reader hid the cut
+     * @return what the reader returned; never when it ended after the deadline, even if it hid the cut
      * @throws HttpTimeoutException the reader had not finished in time
      * @throws IOException          the body cannot be read; the reader's own exceptions come out as they are
      * @throws InterruptedException interrupted while reading
      */
-    public static <T> T read(final HttpResponse<InputStream> answer, final long started, final BodyReader<T> reader) throws IOException, InterruptedException {
+    public static <T> T read(final HttpRequest request, final HttpResponse<InputStream> answer, final long started, final BodyReader<T> reader)
+            throws IOException, InterruptedException {
 
         final CompletableFuture<Void> end = new CompletableFuture<>();
         try (InputStream in = answer.body()) {
-            end.orTimeout(Math.max(0, limit(answer.request()) - (System.nanoTime() - started)), TimeUnit.NANOSECONDS).whenComplete((done, late) -> {
+            final long left = limit(request) - (System.nanoTime() - started);
+            if (left <= 0) {
+                throw late(null);
+            }
+            end.orTimeout(left, TimeUnit.NANOSECONDS).whenComplete((done, late) -> {
                 if (late != null) {
                     abandon(in); // wakes a blocked read, which then fails
                 }
@@ -235,11 +254,40 @@ public final class BoundedExchange {
                 throw new IllegalArgumentException(STREAM);
             }
         }
+        if (body instanceof final Flow.Publisher<?> publisher) {
+            publisher.subscribe(new Refusing());
+            throw new IllegalArgumentException(STREAM);
+        }
+    }
+
+    /** Cancels what it is subscribed to: the only way to release the connection behind a publisher. */
+    private static final class Refusing implements Flow.Subscriber<Object> {
+
+        @Override
+        public void onSubscribe(final Flow.Subscription subscription) {
+
+            subscription.cancel();
+        }
+
+        @Override
+        public void onNext(final Object item) {
+            // nothing was asked for
+        }
+
+        @Override
+        public void onError(final Throwable error) {
+            // given up already
+        }
+
+        @Override
+        public void onComplete() {
+            // given up already
+        }
     }
 
     /**
      * The failure of an exchange as an {@link IOException}. An {@link IllegalArgumentException}, bare or as the cause of an {@link IOException}, is the JDK's
-     * refusal of a redirection, which quotes its address: neither its text nor itself as a cause is kept.
+     * refusal of a redirection, which quotes its address: neither its text nor itself as a cause is kept. A subclass is not the JDK's, and is kept.
      */
     static IOException failure(final Throwable failure) {
 
@@ -247,10 +295,15 @@ public final class BoundedExchange {
         while ((cause instanceof CompletionException || cause instanceof UncheckedIOException) && cause.getCause() != null) {
             cause = cause.getCause();
         }
-        if (cause instanceof IllegalArgumentException || cause.getCause() instanceof IllegalArgumentException) {
+        if (refusal(cause) || refusal(cause.getCause())) {
             return new IOException("the call failed (IllegalArgumentException)");
         }
         return cause instanceof final IOException io ? io : new IOException("the call failed (" + cause.getClass().getSimpleName() + ")", cause);
+    }
+
+    private static boolean refusal(final Throwable failure) {
+
+        return failure != null && failure.getClass().equals(IllegalArgumentException.class);
     }
 
     private static void abandon(final InputStream in) {
@@ -264,24 +317,26 @@ public final class BoundedExchange {
     }
 
     /**
-     * A subscriber that fails when the body is longer than its bound, the rest of the answer being cancelled.
+     * A subscriber that fails when the body is longer than its bound, the rest of the answer being cancelled. The refusal is recorded BEFORE the cancellation:
+     * over HTTP/2 this one fails the whole exchange, at once or in a race with the body.
      *
      * @param <T> the type of the body
      */
     static final class Limited<T> implements HttpResponse.BodySubscriber<T> {
 
         private final HttpResponse.BodySubscriber<T> downstream;
-        private final int status;
-        private final long maxBytes;
+        private final AnswerTooLargeException refusal;
+        private final AtomicReference<AnswerTooLargeException> refused;
         private Flow.Subscription subscription;
         private long left;
         private boolean tooLarge;
 
-        Limited(final HttpResponse.BodySubscriber<T> downstream, final int status, final long maxBytes) {
+        Limited(final HttpResponse.BodySubscriber<T> downstream, final AnswerTooLargeException refusal, final long maxBytes,
+                final AtomicReference<AnswerTooLargeException> refused) {
 
             this.downstream = downstream;
-            this.status = status;
-            this.maxBytes = maxBytes;
+            this.refusal = refusal;
+            this.refused = refused;
             this.left = maxBytes;
         }
 
@@ -309,8 +364,9 @@ public final class BoundedExchange {
             }
             if (left < 0) {
                 tooLarge = true;
+                refused.set(refusal);
                 subscription.cancel();
-                downstream.onError(new AnswerTooLargeException(status, maxBytes));
+                downstream.onError(refusal);
             }
             else {
                 downstream.onNext(items);

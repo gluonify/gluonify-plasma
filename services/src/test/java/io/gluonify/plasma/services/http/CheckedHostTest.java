@@ -166,6 +166,22 @@ class CheckedHostTest {
         assertEquals(0, resolutions.get());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"http://0177.0.0.1/", "http://177.0.0.01/", "http://010.8.8.8/", "http://017700000001/", "http://00/"})
+    void aNumberWithALeadingZeroIsRefusedSinceProgramsReadItDifferently(final String address) {
+
+        final URI uri = URI.create(address);
+        final RequestRefusedException e = assertThrows(RequestRefusedException.class, () -> CheckedHost.of(uri, answers("8.8.8.8"), a -> true));
+        assertEquals("a number of the address starts with a zero", e.getMessage());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://80.0.10.100/", "http://01.example/", "http://0.0.0.0/"})
+    void aZeroThatChangesNothingIsAccepted(final String address) throws Exception {
+
+        assertEquals(1, CheckedHost.of(URI.create(address), answers("8.8.8.8"), a -> true).addresses().size());
+    }
+
     @Test
     void aHostWithoutAnAddressIsNotNamed() {
 
@@ -265,6 +281,14 @@ class CheckedHostTest {
         final CheckedHost v6 = CheckedHost.of(address, answers("2606:4700::1111", "8.8.8.8"), PublicAddress::isPublic);
         assertEquals(URI.create("https://[2606:4700:0:0:0:0:0:1111]"), v6.request(address).build().uri());
         assertFalse(v6.request(address).build().headers().firstValue("Host").orElseThrow().contains(":"));
+    }
+
+    @Test
+    void aRefusedHostHeaderNamesTheMissingPropertyAndNotTheValue() throws Exception {
+
+        final HttpRequest.Builder request = BoundedExchange.request("x", "http://127.0.0.1:1/");
+        final RequestRefusedException e = assertThrows(RequestRefusedException.class, () -> CheckedHost.named(request, "s3cr3t\nvalue"));
+        assertEquals("a checked host needs a JVM started with -Djdk.httpclient.allowRestrictedHeaders=host", e.getMessage());
     }
 
     // --- the trust manager alone: the variants the HTTP client does not use

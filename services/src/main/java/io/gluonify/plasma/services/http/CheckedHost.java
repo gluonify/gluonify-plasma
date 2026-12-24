@@ -40,6 +40,9 @@ public final class CheckedHost {
 
     private static final Pattern NUMERIC = Pattern.compile("[0-9.]+|\\[.*");
 
+    /** In a host of digits and dots: the JDK reads 0177.0.0.1 as 177.0.0.1, other programs (curl, git) as 127.0.0.1. */
+    private static final Pattern LEADING_ZERO = Pattern.compile("(?:^|\\.)0[0-9]");
+
     private final String host;
     private final List<InetAddress> addresses;
 
@@ -106,6 +109,9 @@ public final class CheckedHost {
         if (!web || host == null || address.getRawUserInfo() != null || host.indexOf('%') >= 0 || host.endsWith(".")) {
             throw new RequestRefusedException("the address must be http or https, with a host and without credentials");
         }
+        if (NUMERIC.matcher(host).matches() && LEADING_ZERO.matcher(host).find()) {
+            throw new RequestRefusedException("a number of the address starts with a zero");
+        }
         return host.toLowerCase(Locale.ROOT);
     }
 
@@ -143,6 +149,9 @@ public final class CheckedHost {
      * A client for this host only: HTTP/1.1, no redirection (each one would need its own check), the certificate of the host's name asked and verified against
      * the authorities of the JDK. Its TLS context is its own: a context shared between hosts resumes the session of one for another at the same address, and
      * the name is then not verified.
+     *
+     * <p>Each client has its own threads, so one per call adds up: make one for all the calls to this host, then close it. {@code HttpClient} can be closed since
+     * Java 21 only (try-with-resources, or {@code close()}); on Java 17 its threads end when it is garbage collected.
      *
      * @param connectTimeout the longest connection
      * @return the client
@@ -197,7 +206,23 @@ public final class CheckedHost {
         final String port = address.getPort() < 0 ? "" : ":" + address.getPort();
         final String query = address.getRawQuery() == null ? "" : "?" + address.getRawQuery();
         final String target = address.getScheme() + "://" + literal(addresses.get(0)) + port + address.getRawPath() + query;
-        return BoundedExchange.header(BoundedExchange.request("the checked address", target), "Host", host + port);
+        return named(BoundedExchange.request("the checked address", target), host + port);
+    }
+
+    /** Sets the {@code Host} header: a host read from a URI is always a valid value, so a refusal is the JDK's restriction. */
+    static HttpRequest.Builder named(final HttpRequest.Builder request, final String name) throws RequestRefusedException {
+
+        try {
+            return BoundedExchange.header(request, "Host", name);
+        }
+        catch (final RequestRefusedException e) {
+            throw withoutProperty();
+        }
+    }
+
+    private static RequestRefusedException withoutProperty() {
+
+        return new RequestRefusedException("a checked host needs a JVM started with -D" + HOST_PROPERTY + "=host");
     }
 
     private static String literal(final InetAddress address) {

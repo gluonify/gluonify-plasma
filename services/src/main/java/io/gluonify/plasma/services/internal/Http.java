@@ -201,7 +201,7 @@ public final class Http {
     static Response send(final HttpClient http, final HttpRequest req) throws IOException, InterruptedException {
         final long started = System.nanoTime();
         final HttpResponse<InputStream> r = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        final byte[] body = BoundedExchange.read(r, started, in -> in.readNBytes(MAX_BODY + 1));
+        final byte[] body = BoundedExchange.read(req, r, started, in -> in.readNBytes(MAX_BODY + 1));
         if (body.length > MAX_BODY) {
             throw new IOException("response larger than " + MAX_BODY + " bytes");
         }

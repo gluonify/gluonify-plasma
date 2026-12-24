@@ -64,7 +64,10 @@ class BoundedExchangeTest {
     private static final String TEN = OK + "Content-Length: 10\r\n\r\n";
     private static final String CHUNKED = OK + "Transfer-Encoding: chunked\r\n\r\n";
     private static final Duration SHORT = Duration.ofMillis(400);
+    /** For a test that needs the headers in time: they come at once, except on a loaded machine. */
+    private static final Duration AFTER_HEADERS = Duration.ofSeconds(2);
     private static final Duration LONG = Duration.ofSeconds(30);
+    private static final URI NOWHERE = URI.create("http://127.0.0.1/");
     private static final String SECRET = "s3cr3t-value";
 
     private final HttpClient client = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).build();
@@ -205,7 +208,7 @@ class BoundedExchangeTest {
     private byte[] readAll(final HttpRequest request) throws IOException, InterruptedException {
 
         final long started = System.nanoTime();
-        return BoundedExchange.read(client.send(request, BodyHandlers.ofInputStream()), started, InputStream::readAllBytes);
+        return BoundedExchange.read(request, client.send(request, BodyHandlers.ofInputStream()), started, InputStream::readAllBytes);
     }
 
     @Test
@@ -241,8 +244,41 @@ class BoundedExchangeTest {
             final HttpResponse.BodyHandler<InputStream> bytes = BodyHandlers.ofInputStream();
             final HttpResponse.BodyHandler<Stream<String>> lines = BodyHandlers.ofLines();
             assertThrows(IllegalArgumentException.class, () -> BoundedExchange.send(client, request, bytes, 100));
+            final HttpResponse.BodyHandler<Flow.Publisher<List<ByteBuffer>>> publisher = BodyHandlers.ofPublisher();
             assertThrows(IllegalArgumentException.class, () -> BoundedExchange.send(client, request, lines, 100));
-            assertTrue(server.released(2));
+            final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> BoundedExchange.send(client, request, publisher, 100));
+            assertTrue(e.getMessage().contains("ofPublisher"), e.getMessage());
+            assertTrue(server.released(3));
+        }
+    }
+
+    @Test
+    void aPublisherThatGoesOnAfterItsCancellationIsRefusedAllTheSame() throws Exception {
+
+        final AtomicInteger cancelled = new AtomicInteger();
+        final Flow.Publisher<String> stubborn = subscriber -> {
+            subscriber.onSubscribe(new Flow.Subscription() {
+
+                @Override
+                public void request(final long n) {
+                    // sends whatever is asked for
+                }
+
+                @Override
+                public void cancel() {
+
+                    cancelled.incrementAndGet();
+                }
+            });
+            subscriber.onNext("late");
+            subscriber.onError(new IOException("late"));
+            subscriber.onComplete();
+        };
+        try (RawServer server = new RawServer(TEN + "0123456789", RawServer.Then.CLOSE)) {
+            final HttpRequest request = request(server, LONG);
+            final HttpResponse.BodyHandler<Flow.Publisher<String>> handler = info -> HttpResponse.BodySubscribers.replacing(stubborn);
+            assertThrows(IllegalArgumentException.class, () -> BoundedExchange.send(client, request, handler, 100));
+            assertEquals(1, cancelled.get());
         }
     }
 
@@ -272,8 +308,9 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, LONG), BodyHandlers.ofInputStream());
-            assertArrayEquals(new byte[] {'0', '1'}, BoundedExchange.read(answer, started, in -> in.readNBytes(2)));
+            final HttpRequest request = request(server, LONG);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            assertArrayEquals(new byte[] {'0', '1'}, BoundedExchange.read(request, answer, started, in -> in.readNBytes(2)));
             assertTrue(server.released(1));
         }
     }
@@ -284,8 +321,9 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(OK + "\r\n0", then)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, SHORT), BodyHandlers.ofInputStream());
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(answer, started, InputStream::readAllBytes));
+            final HttpRequest request = request(server, AFTER_HEADERS);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, InputStream::readAllBytes));
             assertTrue(server.released(1));
         }
     }
@@ -295,8 +333,9 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, SHORT), BodyHandlers.ofInputStream());
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(answer, started, in -> {
+            final HttpRequest request = request(server, AFTER_HEADERS);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, in -> {
                 try {
                     return in.readAllBytes().length;
                 }
@@ -312,8 +351,9 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, SHORT), BodyHandlers.ofInputStream());
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(answer, started, in -> {
+            final HttpRequest request = request(server, AFTER_HEADERS);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, in -> {
                 try {
                     return in.readAllBytes();
                 }
@@ -330,8 +370,9 @@ class BoundedExchangeTest {
         final IllegalStateException own = new IllegalStateException("not a picture");
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, LONG), BodyHandlers.ofInputStream());
-            assertSame(own, assertThrows(IllegalStateException.class, () -> BoundedExchange.read(answer, started, in -> {
+            final HttpRequest request = request(server, LONG);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            assertSame(own, assertThrows(IllegalStateException.class, () -> BoundedExchange.read(request, answer, started, in -> {
                 throw own;
             })));
             assertTrue(server.released(1));
@@ -344,8 +385,9 @@ class BoundedExchangeTest {
         final CountDownLatch reading = new CountDownLatch(1);
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final long started = System.nanoTime();
-            final HttpResponse<InputStream> answer = client.send(request(server, LONG), BodyHandlers.ofInputStream());
-            final Throwable thrown = interrupted(reading, () -> BoundedExchange.read(answer, started, in -> {
+            final HttpRequest request = request(server, LONG);
+            final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
+            final Throwable thrown = interrupted(reading, () -> BoundedExchange.read(request, answer, started, in -> {
                 reading.countDown();
                 return in.readAllBytes();
             }));
@@ -357,8 +399,9 @@ class BoundedExchangeTest {
     @Test
     void aStreamThatCannotBeClosedIsAnIoErrorAndNotADeadline() {
 
+        final HttpRequest request = HttpRequest.newBuilder(NOWHERE).timeout(LONG).build();
         final IOException broken = new IOException("close");
-        final HttpResponse<InputStream> answer = new Received(Duration.ofSeconds(30), new InputStream() {
+        final HttpResponse<InputStream> answer = new Received(new InputStream() {
 
             @Override
             public int read() {
@@ -373,14 +416,15 @@ class BoundedExchangeTest {
             }
         });
         final long started = System.nanoTime();
-        assertSame(broken, assertThrows(IOException.class, () -> BoundedExchange.read(answer, started, InputStream::readAllBytes)));
+        assertSame(broken, assertThrows(IOException.class, () -> BoundedExchange.read(request, answer, started, InputStream::readAllBytes)));
     }
 
     @Test
     void aDeadlineIsReportedEvenIfTheLateStreamCannotBeClosed() {
 
+        final HttpRequest request = HttpRequest.newBuilder(NOWHERE).timeout(Duration.ofMillis(50)).build();
         final CountDownLatch cut = new CountDownLatch(1);
-        final HttpResponse<InputStream> answer = new Received(Duration.ofMillis(50), new InputStream() {
+        final HttpResponse<InputStream> answer = new Received(new InputStream() {
 
             @Override
             public int read() throws IOException {
@@ -402,11 +446,22 @@ class BoundedExchangeTest {
             }
         });
         final long started = System.nanoTime();
-        assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(answer, started, InputStream::read));
+        assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, InputStream::read));
+    }
+
+    @Test
+    void aBodyThatIsThereAfterTheDeadlineIsNotReturned() {
+
+        final HttpRequest request = HttpRequest.newBuilder(NOWHERE).timeout(Duration.ofSeconds(1)).build();
+        final long started = System.nanoTime() - Duration.ofMinutes(1).toNanos();
+        for (int i = 0; i < 2000; i++) {
+            final HttpResponse<InputStream> answer = new Received(InputStream.nullInputStream());
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, InputStream::readAllBytes));
+        }
     }
 
     /** An answer already received, with the body of the test. */
-    private record Received(Duration limit, InputStream body) implements HttpResponse<InputStream> {
+    private record Received(InputStream body) implements HttpResponse<InputStream> {
 
         @Override
         public int statusCode() {
@@ -417,7 +472,7 @@ class BoundedExchangeTest {
         @Override
         public HttpRequest request() {
 
-            return HttpRequest.newBuilder(uri()).timeout(limit).build();
+            return null; // as a client written by hand may do
         }
 
         @Override
@@ -441,7 +496,7 @@ class BoundedExchangeTest {
         @Override
         public URI uri() {
 
-            return URI.create("http://127.0.0.1/");
+            return NOWHERE;
         }
 
         @Override
@@ -454,7 +509,9 @@ class BoundedExchangeTest {
     @Test
     void whatStillArrivesAfterTheSizeIsExceededIsIgnored() {
 
-        final HttpResponse.BodySubscriber<String> body = new BoundedExchange.Limited<>(HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8), 502, 2);
+        final AtomicReference<AnswerTooLargeException> refused = new AtomicReference<>();
+        final HttpResponse.BodySubscriber<String> body = new BoundedExchange.Limited<>(HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8),
+                new AnswerTooLargeException(502, 2), 2, refused);
         final AtomicInteger cancelled = new AtomicInteger();
         body.onSubscribe(new Flow.Subscription() {
 
@@ -466,6 +523,7 @@ class BoundedExchangeTest {
             @Override
             public void cancel() {
 
+                assertEquals(502, refused.get().status(), "recorded before the cancellation, which fails an HTTP/2 exchange at once");
                 cancelled.incrementAndGet();
             }
         });
@@ -556,6 +614,8 @@ class BoundedExchangeTest {
         final IOException io = new IOException("reset");
         assertSame(io, BoundedExchange.failure(new CompletionException(io)));
         assertNull(BoundedExchange.failure(new IllegalArgumentException(SECRET)).getCause());
+        final NumberFormatException own = new NumberFormatException("not a count");
+        assertSame(own, BoundedExchange.failure(new CompletionException(own)).getCause(), "the JDK refuses a redirection with the exact class only");
         assertSame(io, BoundedExchange.failure(new UncheckedIOException(io)));
         final CompletionException bare = new CompletionException("no cause", null);
         assertSame(bare, BoundedExchange.failure(bare).getCause());

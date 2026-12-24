@@ -11,6 +11,10 @@ import java.util.Optional;
  * ranges below: everything outside (loopback, unspecified, IPv4-compatible and IPv4-mapped forms, NAT64, unique local, link local, site local, multicast,
  * segment routing, space not assigned) is refused without having to be listed.
  *
+ * <p>This checks an ADDRESS and nothing else. A client that is then given the NAME resolves it again and may reach another address (DNS rebinding), and each
+ * redirection leads to a host that was not checked: {@link CheckedHost} closes both. Another program (git, curl) must be given the address that was checked, never
+ * the text it was read from: 0177.0.0.1 is 177.0.0.1 for the JDK and 127.0.0.1 for them.
+ *
  * @author David CABILLIC
  */
 public final class PublicAddress {
