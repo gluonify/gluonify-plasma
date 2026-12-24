@@ -83,6 +83,60 @@ An application writes **neither URL nor token** to reach a platform service: `Cr
 
 `io.gluonify.plasma.services.GluonifyTls` (module `services`, reached through `sdk`): `sslContext()`, `httpClient(Duration, Redirect)`, `builder(...)` read `GLUONIFY_CA_FILE` (alias `GLUONIFY_GDOWN_CA_FILE`; both reserved, `GdownBolt.RESERVED_ENV`): the JDK's system roots plus that PEM root, so external targets keep working; absent or unusable file: the JDK's default, logged once, never fatal; never trust-all; built at run time (native). `Endpoint.sslContext()` carries the root on the platform. `gluonify-internal` serves `FermionClient` on `wss://`. OIDC tenants use the property-defined `gluonify-root` instead (stage 2, below): `TlsConfiguration.from` refuses a name that is absent ("Unable to find the TLS configuration"). Design: `gluonify-codex/docs/internal-tls.md`.
 
+## Outgoing HTTP calls: `BoundedExchange` and `CheckedHost` (since 2026-12-24, round 90)
+
+`io.gluonify.plasma.services.http` (module `services`, reached through `sdk`; Java 17, no dependency) is the one implementation of what each service had copied.
+
+**`BoundedExchange`**: the JDK's request timeout ends with the headers, so a server that stalls or trickles its body holds the caller for ever. Here the request's timeout covers headers and body together, and every answer has a size.
+
+```java
+HttpRequest.Builder request = BoundedExchange.request("gluonify.x.higgs.url", base + path).timeout(limit);
+BoundedExchange.header(request, "Authorization", "Bearer " + token);
+HttpResponse<String> answer = BoundedExchange.send(client, request.build(), BodyHandlers.ofString(), MAX_BYTES);
+```
+
+| Method | For |
+|---|---|
+| `request(name, address)` | the start of a request; a missing or malformed address is refused under its setting's name, never quoted |
+| `header(request, name, value)` | a header the JDK refuses (a line break in a token) is refused under its name; the JDK's own exception quotes the value, so it is not even a cause |
+| `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream` and `ofLines` are refused, since they end with the headers. It uses `sendAsync`: a client that wraps `send` only is called with `send`, then `read` |
+| `read(answer, started, reader)` | a body received as a stream: look at the status first, or read only the beginning. What is left of the timeout since `started` (`System.nanoTime()` at the call) covers the reader |
+
+| Exception (all are `IOException`) | Meaning |
+|---|---|
+| `HttpTimeoutException` (JDK) | the deadline has passed, headers or body |
+| `AnswerTooLargeException` | longer than `maxBytes`; `status()` gives the HTTP status. A cut answer is never returned |
+| `RequestRefusedException` | a header or an address that cannot be sent |
+| `HostRefusedException` (a `RequestRefusedException`) | a customer's host with an address that is not public |
+| any other | the exchange failed |
+
+The connection is released in every case, and an interruption is always an `InterruptedException`. No thread is created per call: `send` waits on the caller's thread, `read` uses the JDK's single timer thread.
+
+**`PublicAddress` and `CheckedHost`**: the rule for an address a service fetches on a customer's request (a remote image, a client document).
+
+```java
+CheckedHost host = CheckedHost.of(uri);                       // resolved once, every address checked
+HttpClient client = host.client(Duration.ofSeconds(5));       // for this host only
+HttpResponse<byte[]> answer = BoundedExchange.send(client, host.request(uri).timeout(limit).build(), BodyHandlers.ofByteArray(), MAX_BYTES);
+```
+
+- A host is refused when ONE of its addresses is not public; the first address is then called, without a second try at the next. The call goes to the checked address itself, so a name that changes after the check (DNS rebinding) leads nowhere else. The certificate must be the host's; a certificate of the bare address is refused. No redirection is followed.
+- **The JVM must start with `-Djdk.httpclient.allowRestrictedHeaders=host`** (`CheckedHost.HOST_PROPERTY`), because the request carries the host's name in its `Host` header. Without it `request` is refused. **Not yet tried in a native executable**: the first service that adopts it checks it there.
+- `PublicAddress.refusal(address)` gives the range, for the service's log only: told to the customer, it would describe the internal network.
+
+| Refused | Why |
+|---|---|
+| `0.0.0.0/8`, `127.0.0.0/8`, `169.254.0.0/16` | unspecified, loopback, link local (cloud metadata) |
+| `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10` | private networks, carrier-grade NAT (also used by meshes) |
+| `192.0.0.0/24`, `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, `198.18.0.0/15`, `192.88.99.0/24` | protocol assignments, documentation, benchmarking, former 6to4 relays: no public site there |
+| `224.0.0.0/4`, `240.0.0.0/4` | multicast, reserved and broadcast |
+| IPv6 outside `2000::/3` | unspecified, loopback, IPv4-compatible (`::/96`) and raw IPv4-mapped (`::ffff:0:0/96`), NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`: an IPv4 address inside), discard (`100::/64`), segment routing (`5f00::/16`), unique, link and site local, multicast, space not assigned |
+| `2001::/23`, `2002::/16` | Teredo and 6to4 carry an IPv4 address; benchmarking, ORCHID |
+| `2001:db8::/32`, `3fff::/20` | documentation |
+| any address with a zone identifier | it names an interface of the machine |
+
+An IPv4-mapped text (`::ffff:8.8.8.8`) is the IPv4 address itself for the JDK, and is judged as such. Left public: the AS112 and AMT ranges (`192.31.196.0/24`, `192.52.193.0/24`, `192.175.48.0/24`, `2620:4f:8000::/48`), which are reachable from the Internet and lead to nothing internal. A NAT64 prefix chosen by an operator inside its own public space cannot be recognised.
+
 ## gDown Bolt for applications: contract (since 2026-10-13)
 
 `io.gluonify.plasma.GdownBolt`: port `7687`, key `gdown:bolt` of the desired-state service table, variables `GLUONIFY_GDOWN_BOLT_URL` and `GLUONIFY_GDOWN_CA_FILE`
@@ -194,6 +248,15 @@ Python versions (`PythonVersions`, gluonify-codex/python.md § 3 bis.2): additiv
 - **Rights**: the service maps the customer roles to its own rights with a fixed `CustomerAccess.Table` written in its code (`Table.builder().grant("org:owner", ...)`), never with configuration; the builder refuses an unknown customer role and a right that is itself an `org:` role. Roles other than the four customer roles are ignored (a service right carried by a customer token is not taken from the token). A customer role the table does not grant (typically `org:billing`) gives an empty set: bounded to the organization, allowed nothing.
 - **Organization**: `Customer.organization()`, the token's, never the request's; the service bounds every read and write to it (another organization's object is a 404).
 - API: `recognise(orgClaim, roles, table)` → `Optional<Customer(organization, customerRoles, rights)>`, `organization(claim)`, `hasPlatformRole(roles)`, `PLATFORM_ROLE_PREFIX`. First user: gluonify-crystallon (`CustomerTokens`, a `SecurityIdentityAugmentor`).
+
+### The organization claim in three states: `OrganizationClaim` (since 2026-12-24, round 90)
+
+`io.gluonify.plasma.access.OrganizationClaim.of(jwt.getClaimNames(), jwt::getClaim, claimName)` answers `Absent`, `Named(name)` or `Unusable`: present, but null, blank, a number, a boolean, an object, an empty or nested list, or a list whose first value is not a text. A service that takes the third state for the first gives such a token its default organization, or the platform's view; a `switch` over the sealed type does not compile until it handles it.
+
+- Presence is decided by the claim NAMES: the JWT library answers an absent claim with a standard name (`groups`) by an empty set.
+- A list counts for its first value. `CustomerAccess.organization` is stricter (exactly one value) and is unchanged.
+- `identifier()` also makes a text that is no organization identifier unusable (`Organizations.isValid`).
+- No JWT nor JSON library is needed: plain Java values, JSON-P and Jackson values are read. No message ever has the content of a token.
 
 ### Roles bound to an application identity: `AppRoles` (since 2026-12-21, round 84)
 
