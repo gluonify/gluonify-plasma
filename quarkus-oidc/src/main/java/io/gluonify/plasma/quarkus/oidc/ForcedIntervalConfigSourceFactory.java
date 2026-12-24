@@ -25,8 +25,11 @@ public final class ForcedIntervalConfigSourceFactory implements ConfigSourceFact
     /** The default. */
     static final String INTERVAL = "10S";
 
-    /** What Quarkus receives: the gate alone decides. */
-    static final String NONE = "PT0.001S";
+    /**
+     * What Quarkus receives, so that the gate alone decides. Quarkus compares the wall clock with its last read plus this value: with a small one, a clock set
+     * back by an hour would stop the reads for an hour, without a word. More than a century below zero, no step matters.
+     */
+    static final String NONE = "-PT1000000H";
 
     /** Level of the category where Quarkus prints the tokens it refuses. */
     static final String REFUSED_TOKENS_LEVEL = "quarkus.log.category.\"io.quarkus.oidc.runtime.OidcProvider\".level";
@@ -38,7 +41,7 @@ public final class ForcedIntervalConfigSourceFactory implements ConfigSourceFact
     @Override
     public Iterable<ConfigSource> getConfigSources(final ConfigSourceContext context) {
 
-        final Map<String, String> intervals = intervals(context::iterateNames, name -> context.getValue(name).getValue());
+        final Map<String, String> intervals = intervals(context::iterateNames, name -> context.getValue(name).getRawValue());
         return List.of(new Source("gluonify-oidc-intervals", intervals, HIGHEST), new Source("gluonify-oidc-log", Map.of(REFUSED_TOKENS_LEVEL, "ERROR"), LOWEST));
     }
 
@@ -46,19 +49,28 @@ public final class ForcedIntervalConfigSourceFactory implements ConfigSourceFact
      * The intervals of a configuration's tenants.
      *
      * @param names    The configuration's property names
-     * @param settings Reads a property, null when absent
+     * @param settings Reads a property as it is written, null when absent: an expression is resolved when the value is used, so at the start and not at the build
      * @return For each tenant what the gate reads and what Quarkus reads
      */
     static Map<String, String> intervals(final Iterable<String> names, final UnaryOperator<String> settings) {
 
         final Map<String, String> out = new TreeMap<>();
         for (final String prefix : OidcTenants.of(names).values()) {
-            // A build records what this source gave it as the application's own default: NONE is nobody's setting.
             final String forced = settings.apply(prefix + OidcTenants.FORCED_INTERVAL);
-            out.put(ReadGate.INTERVAL_OF + prefix, forced == null || NONE.equals(forced) ? INTERVAL : forced);
+            out.put(ReadGate.INTERVAL_OF + prefix, forced == null || NONE.equals(forced) ? recorded(prefix, settings) : forced);
             out.put(prefix + OidcTenants.FORCED_INTERVAL, NONE);
         }
         return out;
+    }
+
+    /**
+     * A build records what this source gives it as the application's own values, and a native executable has nothing else: NONE is then nobody's setting, and the
+     * service's own is in the gate's property.
+     */
+    private static String recorded(final String prefix, final UnaryOperator<String> settings) {
+
+        final String interval = settings.apply(ReadGate.INTERVAL_OF + prefix);
+        return interval == null ? INTERVAL : interval;
     }
 
     /** Properties of the module. */

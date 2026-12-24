@@ -17,7 +17,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.IntStream;
+import java.util.stream.StreamSupport;
+import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.eclipse.microprofile.config.spi.ConfigSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -50,6 +53,9 @@ class UnknownKidOidcTest {
 
     @ConfigProperty(name = "quarkus.oidc.other.token.forced-jwk-refresh-interval")
     Duration ofQuarkus;
+
+    @Inject
+    Config config;
 
     @Inject
     TenantIdentityProvider tenant;
@@ -91,7 +97,17 @@ class UnknownKidOidcTest {
 
         assertEquals(Duration.ofSeconds(10), forced);
         assertEquals(Duration.ofSeconds(10), forcedOther);
-        assertEquals(Duration.ofMillis(1), ofQuarkus);
+        assertTrue(ofQuarkus.compareTo(Duration.ofDays(-10_000)) < 0, "Quarkus counts with the wall clock: no value but a very negative one survives a step back");
+    }
+
+    /** The values the build leaves to the executable: all that a native one knows of application.properties. */
+    @Test
+    void theBuildRecordsTheIntervalOfTheGateAndLeavesExpressionsAsTheyAreWritten() {
+
+        final ConfigSource recorded = StreamSupport.stream(config.getConfigSources().spliterator(), false)
+            .filter(source -> "Runtime Values".equals(source.getName())).findFirst().orElseThrow();
+        assertEquals("10S", recorded.getValue("gluonify.oidc.read-interval.quarkus.oidc.other"));
+        assertEquals("${gluonify.test.key-server}/realms/other", recorded.getValue("quarkus.oidc.other.auth-server-url"));
     }
 
     @Test

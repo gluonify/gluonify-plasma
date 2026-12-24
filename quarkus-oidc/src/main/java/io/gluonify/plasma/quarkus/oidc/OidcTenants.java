@@ -96,7 +96,7 @@ final class OidcTenants {
         if (!config.getOptionalValue(prefix + ".jwks.resolve-early", Boolean.class).orElse(true)) {
             return Optional.of("with jwks.resolve-early=false the periodic read does not drop a withdrawn key");
         }
-        if (config.getOptionalValue(prefix + ".proxy.host", String.class).isPresent()) {
+        if (config.getOptionalValue(prefix + ".proxy.proxy-configuration-name", String.class).isPresent()) {
             return Optional.of("the module reads its keys without the proxy of quarkus.oidc");
         }
         return config.getOptionalValue(ReadGate.INTERVAL_OF + prefix, Duration.class).filter(forced -> forced.compareTo(interval) >= 0)
