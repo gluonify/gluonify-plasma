@@ -28,14 +28,14 @@ class OrganizationClaimJsonTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"\"acme\"", "[\"acme\"]", "[\"acme\", 12]", "\"\\u0061cme\""})
-    void aJsonTextOrAListThatStartsWithOneNamesTheOrganization(final String json) {
+    @ValueSource(strings = {"\"acme\"", "[\"acme\"]", "\"\\u0061cme\""})
+    void aJsonTextOrAListOfOneTextNamesTheOrganization(final String json) {
 
         assertEquals(new Named("acme"), read(json));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"null", "\"\"", "\" \"", "12", "true", "{\"id\": \"acme\"}", "[]", "[[\"acme\"]]", "[null, \"acme\"]", "[12]"})
+    @ValueSource(strings = {"null", "\"\"", "\" \"", "12", "true", "{\"id\": \"acme\"}", "[]", "[[\"acme\"]]", "[null, \"acme\"]", "[12]", "[\"acme\", 12]", "[\"acme\", \"other\"]"})
     void anyOtherJsonValueIsPresentAndUnusable(final String json) {
 
         assertEquals(new Unusable(), read(json));

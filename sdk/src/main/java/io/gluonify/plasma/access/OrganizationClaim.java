@@ -7,7 +7,7 @@ import java.util.function.Function;
 
 /**
  * The organization claim of a token in its three states: {@link Absent}, {@link Named}, or {@link Unusable} (present, but null, blank, a number, a boolean, an
- * object, an empty or a nested list, a list whose first value is not a text). A service that reads the third state as the first gives the token its default
+ * object, a list that does not hold exactly one text). A list of several is refused like in {@link CustomerAccess}: nothing says which one counts. A service that reads the third state as the first gives the token its default
  * organization, or the view of the platform: a {@code switch} over this type does not compile until it says what happens to it.
  *
  * <pre>{@code
@@ -31,12 +31,12 @@ public sealed interface OrganizationClaim {
     /**
      * The claim names something.
      *
-     * @param name the text of the claim, or of the first value of a list, trimmed and never empty; not checked further, see {@link #identifier()}
+     * @param name the text of the claim, or of the only value of a list, trimmed and never empty; not checked further, see {@link #identifier()}
      */
     record Named(String name) implements OrganizationClaim {
     }
 
-    /** The token carries the claim and its value names nothing: to be refused, never read as absent. */
+    /** The token carries the claim and its value does not name exactly one organization: to be refused, never read as absent. */
     record Unusable() implements OrganizationClaim {
     }
 
@@ -73,14 +73,14 @@ public sealed interface OrganizationClaim {
         return this instanceof final Named named && !Organizations.isValid(named.name()) ? new Unusable() : this;
     }
 
-    /** The trimmed text of a value, or of the first value of a list when lists are allowed; empty when it is not a text. */
+    /** The trimmed text of a value, or of the only value of a list when lists are allowed; empty when it is not a text. */
     private static String text(final Object value, final boolean lists) {
 
         if (value instanceof final CharSequence text) {
             return text.toString().strip();
         }
         if (value instanceof final Collection<?> list) {
-            return lists && !list.isEmpty() ? text(list.iterator().next(), false) : "";
+            return lists && list.size() == 1 ? text(list.iterator().next(), false) : "";
         }
         final String json = String.valueOf(value);
         if (!json.startsWith("\"") && !json.startsWith("[")) {
