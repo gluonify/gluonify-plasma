@@ -3,8 +3,8 @@ package io.gluonify.plasma.quarkus.oidc;
 import io.quarkus.oidc.OIDCException;
 import io.quarkus.security.AuthenticationFailedException;
 import io.vertx.core.VertxException;
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import java.io.IOException;
 import java.util.List;
 import java.util.NoSuchElementException;
@@ -19,7 +19,7 @@ import org.jose4j.lang.UnresolvableKeyException;
  *
  * @author David CABILLIC
  */
-@Singleton
+@ApplicationScoped
 public class SigningKeys {
 
     /**

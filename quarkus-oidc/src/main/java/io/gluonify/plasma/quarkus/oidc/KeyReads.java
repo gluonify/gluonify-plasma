@@ -1,7 +1,7 @@
 package io.gluonify.plasma.quarkus.oidc;
 
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -13,7 +13,7 @@ import java.util.function.LongSupplier;
  *
  * @author David CABILLIC
  */
-@Singleton
+@ApplicationScoped
 public class KeyReads {
 
     private static final Count NONE = new Count(0, 0);

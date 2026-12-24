@@ -5,9 +5,9 @@ import io.quarkus.security.AuthenticationFailedException;
 import io.vertx.core.http.HttpHeaders;
 import io.vertx.ext.web.Router;
 import io.vertx.ext.web.RoutingContext;
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import org.eclipse.microprofile.config.Config;
 
 /**
@@ -16,7 +16,7 @@ import org.eclipse.microprofile.config.Config;
  *
  * @author David CABILLIC
  */
-@Singleton
+@ApplicationScoped
 public class KeysUnavailableRoute {
 
     /** Name of the tenant in a request, absent for the default one. */

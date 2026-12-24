@@ -48,7 +48,7 @@ final class OidcTenants {
         for (final String name : names) {
             final Matcher m = NAMED.matcher(name);
             if (m.matches()) {
-                out.put(m.group(2) == null ? m.group(3) : m.group(2), m.group(1));
+                out.put(m.group(m.group(2) == null ? 3 : 2), m.group(1));
             }
         }
         return out;

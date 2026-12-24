@@ -1,7 +1,7 @@
 package io.gluonify.plasma.quarkus.oidc;
 
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -17,7 +17,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  *
  * @author David CABILLIC
  */
-@Singleton
+@ApplicationScoped
 public class ReadGate {
 
     /** Start of the property of a tenant's interval, followed by its prefix; written by {@link ForcedIntervalConfigSourceFactory}. */

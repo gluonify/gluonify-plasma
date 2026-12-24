@@ -17,7 +17,7 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
  *
  * @author David CABILLIC
  */
-@Singleton
+@Singleton // Not proxyable: the parent class has no constructor without arguments, so ArC refuses a normal scope at the build.
 @Unremovable
 @RegisterForReflection
 @OidcEndpoint(OidcEndpoint.Type.DISCOVERY)

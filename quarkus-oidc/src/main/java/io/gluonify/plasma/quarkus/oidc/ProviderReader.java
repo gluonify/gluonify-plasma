@@ -15,8 +15,8 @@ import io.vertx.core.http.RequestOptions;
 import io.vertx.core.net.ClientSSLOptions;
 import io.vertx.ext.web.client.HttpRequest;
 import jakarta.annotation.PreDestroy;
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.Optional;
 import org.eclipse.microprofile.config.Config;
@@ -28,7 +28,7 @@ import org.eclipse.microprofile.config.Config;
  *
  * @author David CABILLIC
  */
-@Singleton
+@ApplicationScoped
 public class ProviderReader {
 
     /** Largest answer accepted, 256 KiB: a set of keys or a discovery document is a few kilobytes. */
