@@ -193,7 +193,7 @@ For both `quarkus.*` properties a value of the service or of its operator wins o
 | fermion | `NodeAuth.verify` (WebSocket of the nodes), `catch (RuntimeException)` that returns an empty result | tell `signingKeys.refusal("Default", e) instanceof KeysUnavailableException` from a refusal, and close with 1013 (try again later) instead of the code of a refused token. It waits at most ten seconds on a worker thread |
 | top | `OidcTokenAuthenticator.authenticate` (WebSocket of the vault), `catch (RuntimeException)` | the same |
 
-**Before the first adoption**: the module sends a `HEAD` to Charm. Safe by reading Quarkus REST and Charm's code, but never run against Charm: the first service that adopts the module checks it on the development cluster before any other does, because a refusal would make every read of the keys fail.
+**Before the first adoption**: this module has run only in its own tests, on the JVM, against a test key server. **Nobody has verified it in a native executable, in an e2e, or against a real Charm.** It sends a `HEAD` to Charm: safe by reading Quarkus REST and Charm's code, but a refusal would make every read of the keys fail. The first service that adopts the module checks all three, on the development cluster and with its native, before any other does.
 
 **OIDC off** in development and tests: `quarkus.oidc.enabled=false` in thirteen services; bup uses `quarkus.oidc.tenant-enabled=false`, which its test profile must set back to `true`.
 
