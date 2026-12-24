@@ -53,6 +53,11 @@ public final class WireGuard {
     /** Metric of the guard route: any value above 0, the metric of the route the kernel adds with the interface's address, which must win while the tunnel is up. */
     private static final String GUARD_METRIC = "9999";
     /**
+     * Origin of the guard route. By default {@code ip} writes {@code boot}, and systemd-networkd, where it manages the interfaces, removes at each of its starts the routes
+     * of that origin that it did not set itself. It leaves those of the kernel.
+     */
+    private static final String GUARD_PROTOCOL = "kernel";
+    /**
      * Repairs in a row of one property, without reading it right in between, after which the next ones are spaced ({@link #PAUSE_MS}): another program puts its own value back, and two
      * programs that correct each other every few seconds cut the tunnel for both.
      */
@@ -540,10 +545,13 @@ public final class WireGuard {
      * The guard route: the range the interface routes, unreachable by any other way. Not bound to the interface, so it stays when the interface goes down or is deleted;
      * {@code replace} makes it idempotent and shareable by two components of a machine. {@code unreachable} rather than {@code blackhole}: a new connection fails at
      * once with "No route to host" (a blackhole gives "Invalid argument"), and forwarded traffic is answered by an ICMP error instead of silence.
+     *
+     * <p>The protocol ({@link #GUARD_PROTOCOL}) is not in the key of a route (range, TOS, metric, table): the route of an earlier version, without it, is changed in place,
+     * never doubled. A removal names no protocol, so that it takes either one.
      */
     static List<String> guardCommand() {
 
-        return List.of("ip", "route", "replace", "unreachable", Overlay.SUBNET, "metric", GUARD_METRIC);
+        return List.of("ip", "route", "replace", "unreachable", Overlay.SUBNET, "proto", GUARD_PROTOCOL, "metric", GUARD_METRIC);
     }
 
     static List<List<String>> createCommands(final String self, final String keyFile, final int port) {

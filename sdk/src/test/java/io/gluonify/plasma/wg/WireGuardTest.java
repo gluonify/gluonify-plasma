@@ -23,7 +23,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 class WireGuardTest {
     static final String KEY = "A".repeat(43) + "=";
-    private static final String GUARD = "ip route replace unreachable 10.77.0.0/16 metric 9999";
+    private static final String GUARD = "ip route replace unreachable 10.77.0.0/16 proto kernel metric 9999";
+    /** The guard route as the versions before 2026-12-24 left it in the table of a machine. */
+    private static final String OLD_GUARD = "unreachable 10.77.0.0/16 metric 9999";
     private static final String SHOW = "ip link show wg0";
     private static final String PEERS = "wg show wg0 peers";
     private static final String PORT = "wg show wg0 listen-port";
@@ -308,6 +310,49 @@ class WireGuardTest {
         });
         assertEquals(List.of(GUARD), calls);
         assertThrows(IOException.class, () -> WireGuard.guard((command, input) -> new WireGuard.Result(2, "refused")));
+    }
+
+    /**
+     * The main table of a machine, as the kernel keeps it: one line per range and metric, whatever the protocol, and a replacement changes that line where it is
+     * (fib_table_insert: the protocol is not in the key). Every state is recorded.
+     */
+    private static WireGuard.Commands table(final List<String> routes, final List<List<String>> states) {
+
+        final String replace = "ip route replace ";
+        return (command, input) -> {
+            final String line = String.join(" ", command);
+            if (line.startsWith(replace)) {
+                final String route = line.substring(replace.length());
+                final int at = routes.stream().map(WireGuardTest::rangeAndMetric).toList().indexOf(rangeAndMetric(route));
+                if (at < 0) routes.add(route);
+                else routes.set(at, route);
+            }
+            states.add(List.copyOf(routes));
+            return new WireGuard.Result(0, "");
+        };
+    }
+
+    private static String rangeAndMetric(final String route) {
+
+        return route.replaceFirst(" proto \\S+", "");
+    }
+
+    @Test void theGuardRouteIsOneThatNetworkdLeavesInPlace() throws Exception {
+        final List<String> routes = new ArrayList<>();
+        WireGuard.guard(table(routes, new ArrayList<>()));
+        routes.removeIf(r -> !r.contains(" proto kernel ")); // what systemd-networkd does at its start with the routes it does not know
+        assertEquals(List.of(GUARD.substring("ip route replace ".length())), routes);
+    }
+
+    @Test void theRouteOfAnEarlierVersionIsChangedInPlace() throws Exception {
+        final String other = "unreachable 10.90.0.0/16 metric 9999";
+        final List<String> routes = new ArrayList<>(List.of(OLD_GUARD, other));
+        final List<List<String>> states = new ArrayList<>();
+        final WireGuard.Commands commands = table(routes, states);
+        WireGuard.guard(commands);
+        WireGuard.guard(commands);
+        final List<String> wanted = List.of("unreachable 10.77.0.0/16 proto kernel metric 9999", other);
+        assertEquals(List.of(wanted, wanted), states, "one command each time: no second line, and no moment without the route");
     }
 
     @Test void repairsWithARightReadingInBetweenNeverStop() throws Exception {
