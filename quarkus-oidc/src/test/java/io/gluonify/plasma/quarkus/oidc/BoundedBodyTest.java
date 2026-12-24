@@ -10,6 +10,7 @@ import io.vertx.core.Vertx;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.ext.web.codec.spi.BodyStream;
 import java.time.Duration;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
@@ -22,6 +23,8 @@ class BoundedBodyTest {
 
     private final Vertx vertx = Vertx.vertx();
 
+    private final AtomicInteger ended = new AtomicInteger();
+
     @AfterEach
     void close() {
 
@@ -30,7 +33,7 @@ class BoundedBodyTest {
 
     private BodyStream<Buffer> stream(final Duration budget) throws Exception {
 
-        return new BoundedBody(vertx, budget).stream();
+        return new BoundedBody(vertx, budget, ended::incrementAndGet).stream();
     }
 
     @Test
@@ -40,7 +43,9 @@ class BoundedBodyTest {
         final Future<Void> first = stream.write(Buffer.buffer("{\"keys\""));
         stream.write(Buffer.buffer(":[]}"));
         assertFalse(first.isComplete());
+        assertEquals(0, ended.get());
         assertTrue(stream.end().succeeded());
+        assertEquals(1, ended.get());
         assertTrue(first.succeeded());
         assertEquals("{\"keys\":[]}", stream.result().result().toString());
     }

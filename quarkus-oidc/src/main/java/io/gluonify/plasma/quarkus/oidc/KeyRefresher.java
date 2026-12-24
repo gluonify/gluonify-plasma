@@ -103,13 +103,19 @@ final class KeyRefresher implements AutoCloseable {
             return "no answer";
         }
         catch (final RuntimeException e) {
-            LOG.debug("The probe is refused, as expected", e);
-            Throwable cause = e;
-            while (cause.getCause() != null) {
-                cause = cause.getCause();
-            }
-            return cause.toString();
+            LOG.debug("The probe is refused, as expected");
+            return reason(e);
         }
+    }
+
+    /** The message when it is written by this module, else the class alone: a parser's message quotes the answer. */
+    private static String reason(final Throwable failure) {
+
+        Throwable cause = failure;
+        while (cause.getCause() != null && !(cause instanceof KeyReadException)) {
+            cause = cause.getCause();
+        }
+        return cause instanceof KeyReadException ? cause.getMessage() : cause.getClass().getName();
     }
 
     private static String part(final String text) {

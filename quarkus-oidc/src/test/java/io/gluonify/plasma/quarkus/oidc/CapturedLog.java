@@ -16,6 +16,8 @@ final class CapturedLog extends ExtHandler {
 
     private final List<Level> levels = new CopyOnWriteArrayList<>();
 
+    private final List<String> messages = new CopyOnWriteArrayList<>();
+
     private final Logger logger = Logger.getLogger(KeyRefresher.class.getName());
 
     private final String start;
@@ -32,11 +34,18 @@ final class CapturedLog extends ExtHandler {
         return levels.stream().filter(l -> l.intValue() == level.intValue()).count();
     }
 
+    /** Every message, one per line. */
+    String text() {
+
+        return String.join("\n", messages);
+    }
+
     @Override
     protected void doPublish(final ExtLogRecord entry) {
 
         if (entry.getFormattedMessage().startsWith(start)) {
             levels.add(entry.getLevel());
+            messages.add(entry.getFormattedMessage());
         }
     }
 

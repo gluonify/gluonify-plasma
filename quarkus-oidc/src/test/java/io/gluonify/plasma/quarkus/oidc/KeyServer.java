@@ -17,14 +17,15 @@ import java.security.Signature;
 import java.security.interfaces.RSAPublicKey;
 import java.util.Arrays;
 import java.util.Base64;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * A stand-in for Charm that rotates its keys: one realm per tenant, each publishing what the test last asked for. The test drives it over HTTP (it runs
@@ -61,6 +62,15 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
 
     /** Answer: one byte at a time, never silent for long and never finished. */
     static final String DRIP = "drip";
+
+    /** Answer: a correct one behind more white space than a document may have. */
+    static final String HUGE = "huge";
+
+    /** Before a realm's name: its discovery document instead of its key set. */
+    static final String DISCOVERY = "discovery-";
+
+    /** Start of the name of a realm whose discovery document cannot be read at the start. */
+    static final String COLD_REALM = "cold-";
 
     /** A realm that starts with an empty set. */
     static final String LATE_REALM = "late";
@@ -124,17 +134,19 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
         final String path = exchange.getRequestURI().getPath();
         final String name = path.substring(REALMS.length()).split("/")[0];
         if (path.endsWith(CERTS)) {
-            reads.merge(name, 1, Integer::sum);
-            certs(exchange, name, published.getOrDefault(name, "a"));
+            document(exchange, name, this::keySet);
         }
         else {
             final String realm = base + REALMS + name;
-            answer(exchange, "{\"issuer\":\"" + realm + "\",\"jwks_uri\":\"" + realm + CERTS + "\"}");
+            document(exchange, DISCOVERY + name, what -> "{\"issuer\":\"" + realm + "\",\"jwks_uri\":\"" + realm + CERTS + "\"}");
         }
     }
 
-    private void certs(final HttpExchange exchange, final String realm, final String what) throws IOException {
+    /** Answers one of the unusable answers when the test asked for it, else the document. */
+    private void document(final HttpExchange exchange, final String realm, final UnaryOperator<String> good) throws IOException {
 
+        reads.merge(realm, 1, Integer::sum);
+        final String what = published.getOrDefault(realm, realm.startsWith(DISCOVERY + COLD_REALM) ? BROKEN : "a");
         switch (what) {
             case BROKEN -> {
                 exchange.sendResponseHeaders(500, -1);
@@ -150,9 +162,14 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
                 exchange.getResponseBody().write(' ');
                 exchange.getResponseBody().flush();
             }));
-            default -> answer(exchange,
-                List.of(what.split(",")).stream().map(this::jwk).collect(Collectors.joining(",", "{\"keys\":[", "]}")));
+            case HUGE -> answer(exchange, " ".repeat(BoundedBody.MAX_BYTES) + good.apply("a"));
+            default -> answer(exchange, good.apply(what));
         }
+    }
+
+    private String keySet(final String kids) {
+
+        return Stream.of(kids.split(",")).map(this::jwk).collect(Collectors.joining(",", START, "]}"));
     }
 
     /** A step between the start of an unfinished body and the end of its connection. */

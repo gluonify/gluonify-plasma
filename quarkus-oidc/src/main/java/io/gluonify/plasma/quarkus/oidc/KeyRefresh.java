@@ -45,6 +45,9 @@ public class KeyRefresh {
     KeyReads reads;
 
     @Inject
+    ReadGate gate;
+
+    @Inject
     Config config;
 
     @ConfigProperty(name = OidcTenants.REFRESH_INTERVAL, defaultValue = "5M")
@@ -57,6 +60,7 @@ public class KeyRefresh {
 
     void onStart(@Observes final StartupEvent event) {
 
+        gate.start();
         final Map<String, TenantIdentityProvider> refreshed = new TreeMap<>();
         OidcTenants.of(config.getPropertyNames()).forEach((name, prefix) -> {
             if (OidcTenants.active(config, prefix)) {

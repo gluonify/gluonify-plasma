@@ -17,6 +17,9 @@ public class KeyReads {
 
     private final Map<String, Count> counts = new ConcurrentHashMap<>();
 
+    /** Whether the last read of each tenant's keys succeeded: false as soon as one starts. */
+    private final Map<String, Boolean> available = new ConcurrentHashMap<>();
+
     /**
      * The reads of a tenant's key set since the start.
      *
@@ -39,6 +42,7 @@ public class KeyReads {
      */
     void asked(final String tenant) {
 
+        available.put(tenant, false);
         counts.merge(tenant, new Count(1, 0), Count::plus);
     }
 
@@ -49,7 +53,19 @@ public class KeyReads {
      */
     void usable(final String tenant) {
 
+        available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
+    }
+
+    /**
+     * Whether a key that is not among the known ones does not exist, as far as the provider can say.
+     *
+     * @param tenant The tenant's name
+     * @return False when the last read failed or is in progress, or when there was none
+     */
+    boolean available(final String tenant) {
+
+        return available.getOrDefault(tenant, false);
     }
 
     /**

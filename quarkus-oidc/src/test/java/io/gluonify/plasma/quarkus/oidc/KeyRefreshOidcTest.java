@@ -107,7 +107,7 @@ class KeyRefreshOidcTest {
 
     @ParameterizedTest
     @ValueSource(strings = {KeyServer.EMPTY, KeyServer.NO_KEYS, KeyServer.BROKEN, KeyServer.NOT_JSON, KeyServer.CUT,
-        KeyServer.SILENT, KeyServer.STALLED, KeyServer.DRIP})
+        KeyServer.HUGE, KeyServer.SILENT, KeyServer.STALLED, KeyServer.DRIP})
     void anUnusableAnswerErasesNothingAndTheNextGoodOneReplacesTheSet(final String unusable) {
 
         control.publishAndLetItBeRead(REALM, BOTH);
@@ -118,6 +118,7 @@ class KeyRefreshOidcTest {
             assertTrue(control.accepted(tenant, NEW));
             assertEquals(1, log.count(Level.WARNING), "one line per outage");
             assertEquals(0, log.count(Level.INFO));
+            assertFalse(log.text().contains("<"), "nothing of the answer in the log");
             control.publishAndLetItBeRead(REALM, NEW);
             assertFalse(control.accepted(tenant, OLD), "the good answer replaces the set whole");
             assertTrue(control.accepted(tenant, NEW));

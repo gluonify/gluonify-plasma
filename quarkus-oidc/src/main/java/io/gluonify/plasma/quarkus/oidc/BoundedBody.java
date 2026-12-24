@@ -19,23 +19,27 @@ import java.time.Duration;
  */
 final class BoundedBody implements BodyCodec<Buffer> {
 
-    /** Largest key set accepted: a set of keys is a few kilobytes. */
-    static final int MAX_BYTES = 1 << 20;
+    /** Largest answer accepted, 256 KiB: a set of keys or a discovery document is a few kilobytes. */
+    static final int MAX_BYTES = 256 * 1024;
 
     private final Vertx vertx;
 
     private final Duration budget;
+
+    private final Runnable ended;
 
     /**
      * A bounded body.
      *
      * @param vertx  Gives the timer
      * @param budget Time to receive the body, from the response's headers
+     * @param ended  Called when the body is complete or lost
      */
-    BoundedBody(final Vertx vertx, final Duration budget) {
+    BoundedBody(final Vertx vertx, final Duration budget, final Runnable ended) {
 
         this.vertx = vertx;
         this.budget = budget;
+        this.ended = ended;
     }
 
     @Override
@@ -58,7 +62,7 @@ final class BoundedBody implements BodyCodec<Buffer> {
         private Bounded(final BodyStream<Buffer> delegate) {
 
             this.delegate = delegate;
-            this.timer = vertx.setTimer(Math.max(1, budget.toMillis()), id -> complete.tryFail("the answer is not complete in time"));
+            this.timer = vertx.setTimer(Math.max(1, budget.toMillis()), id -> complete.tryFail(new KeyReadException("the provider's answer is not complete in time")));
         }
 
         @Override
@@ -66,7 +70,7 @@ final class BoundedBody implements BodyCodec<Buffer> {
 
             received += data.length();
             if (received > MAX_BYTES) {
-                complete.tryFail("the answer is over " + MAX_BYTES + " bytes");
+                complete.tryFail(new KeyReadException("the provider's answer is over " + MAX_BYTES + " bytes"));
             }
             else {
                 delegate.write(data);
@@ -80,6 +84,7 @@ final class BoundedBody implements BodyCodec<Buffer> {
 
             vertx.cancelTimer(timer);
             complete.tryComplete();
+            ended.run();
             return delegate.end();
         }
 
