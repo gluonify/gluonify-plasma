@@ -4,8 +4,8 @@ import io.quarkus.arc.Unremovable;
 import io.quarkus.oidc.common.OidcEndpoint;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import io.vertx.core.buffer.Buffer;
+import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
-import jakarta.inject.Singleton;
 import java.time.Duration;
 import java.util.Set;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -20,7 +20,7 @@ import org.jose4j.lang.JoseException;
  *
  * @author David CABILLIC
  */
-@Singleton // Not proxyable: the parent class has no constructor without arguments, so ArC refuses a normal scope at the build.
+@ApplicationScoped
 @Unremovable
 @RegisterForReflection
 @OidcEndpoint(OidcEndpoint.Type.JWKS)

@@ -34,6 +34,15 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
     private final Duration part;
 
     /**
+     * Only for the client proxy of a filter, a subclass made by the build. A bean built through it is never used: the fields left unset are the proxy's, which hands
+     * every call to the real filter, built by the other constructor.
+     */
+    protected ProviderReadFilter() {
+
+        this(null, null, null, Duration.ZERO);
+    }
+
+    /**
      * The filter of a document.
      *
      * @param document What it reads
