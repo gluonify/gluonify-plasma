@@ -30,6 +30,15 @@
 
   <build>
     <plugins>
+      <!-- CheckedHost sets the Host header of a request to a checked address: the JDK allows it only with this property, read once per JVM. -->
+      <plugin>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <configuration>
+          <systemPropertyVariables>
+            <jdk.httpclient.allowRestrictedHeaders>host</jdk.httpclient.allowRestrictedHeaders>
+          </systemPropertyVariables>
+        </configuration>
+      </plugin>
       <!-- The tests' fake servers (FakeCluster) are also used by the CLI tests. -->
       <plugin>
         <artifactId>maven-jar-plugin</artifactId>
