@@ -20,6 +20,7 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.regex.Pattern;
 import java.util.stream.BaseStream;
 
@@ -352,10 +353,7 @@ public final class BoundedExchange {
         if (failure == null) {
             return new IOException("the call failed for an unknown reason: the request may have been carried out");
         }
-        Throwable cause = failure;
-        while ((cause instanceof CompletionException || cause instanceof UncheckedIOException) && cause.getCause() != null) {
-            cause = cause.getCause();
-        }
+        final Throwable cause = unwrapped(failure, BoundedExchange::wrapper);
         if (refusal(cause)) {
             return new IOException("the call failed (IllegalArgumentException)");
         }
@@ -365,11 +363,26 @@ public final class BoundedExchange {
     /** Whether a failure is the JDK's refusal, which {@link HttpClient#send} wraps in two {@link IOException}s and {@link HttpClient#sendAsync} in one. */
     private static boolean refusal(final Throwable failure) {
 
+        return unwrapped(failure, e -> e instanceof IOException || wrapper(e)).getClass().equals(IllegalArgumentException.class);
+    }
+
+    private static boolean wrapper(final Throwable failure) {
+
+        return failure instanceof CompletionException || failure instanceof UncheckedIOException;
+    }
+
+    /** The first failure behind the wrappers, or the last wrapper when it has no cause: never null. */
+    private static Throwable unwrapped(final Throwable failure, final Predicate<Throwable> wrapper) {
+
         Throwable cause = failure;
-        while (cause instanceof IOException || cause instanceof CompletionException || cause instanceof UncheckedIOException) {
-            cause = cause.getCause();
+        while (wrapper.test(cause)) {
+            final Throwable next = cause.getCause();
+            if (next == null) {
+                return cause;
+            }
+            cause = next;
         }
-        return cause != null && cause.getClass().equals(IllegalArgumentException.class);
+        return cause;
     }
 
     private static void abandon(final InputStream in) {
