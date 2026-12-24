@@ -399,9 +399,22 @@ public final class WireGuard {
 
         final List<List<String>> all = createCommands(self, keyFile.toString(), port);
         run(all.get(0));
-        final Result created = commands.execute(SHOW_LINK, "");
-        owner.created(created.status() == 0 ? created.output() : ""); // if a later command fails, the next call finishes the work at once
+        rememberCreated();
         for (List<String> c : all.subList(1, all.size())) run(c);
+    }
+
+    /**
+     * Notes which interface was just added: if a later command fails, the next call finishes the work at once. A reading that fails does not stop the creation, whose next
+     * command gives the interface the key it is recognised by.
+     */
+    private void rememberCreated() throws InterruptedException {
+
+        try {
+            final Result created = commands.execute(SHOW_LINK, "");
+            owner.created(created.status() == 0 ? created.output() : "");
+        } catch (IOException e) {
+            LOG.log(Level.FINE, "the interface just added is not read back: its key will tell", e);
+        }
     }
 
     private static boolean usable(final Peer p) {

@@ -738,7 +738,7 @@ class WireGuardTest {
     @Test void anInterfaceSeenBeforeItsOwnerHasConfiguredItIsNeverTaken() {
         emptyInterface();
         final WireGuard wg = machine();
-        for (int i = 0; i < 40; i++) { // his tool waits more than three minutes for the name of its endpoint
+        for (int i = 0; i < 170; i++) { // his tool waits more than 14 minutes for the name of its endpoint
             assertFalse(attemptQuietly(wg));
             now += 5_000;
         }
@@ -766,7 +766,7 @@ class WireGuardTest {
         for (int i = 0; i < 3; i++) messages.add(assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage());
         assertEquals(1, messages.size(), "logged once by the callers");
         final String message = messages.iterator().next();
-        assertTrue(message.contains("wg0 that is empty") && message.contains("5 min") && message.contains("ip link del wg0"), message);
+        assertTrue(message.contains("wg0 that is empty") && message.contains("for 15 min,") && message.contains("ip link del wg0"), message);
         assertNothingTouched();
     }
 
@@ -871,5 +871,30 @@ class WireGuardTest {
         final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage();
         assertTrue(message.contains("private key file " + dir.resolve("wg.key")), message);
         assertNothingTouched();
+    }
+
+    @Test void withoutTheKeyFileABlankAnswerIsNotTheOwnKey() throws Exception {
+        operatorsVpn();
+        for (String blank : new String[] {"", " "}) {
+            key = blank;
+            calls.clear();
+            final WireGuard wg = machine();
+            Files.delete(dir.resolve("wg.key"));
+            assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of()));
+            assertNothingTouched();
+        }
+    }
+
+    @Test void aCreationGoesOnWhenTheInterfaceItAddedCannotBeReadBack() throws Exception {
+        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+            final String line = String.join(" ", command).replace(dir + "/", "");
+            calls.add(line);
+            if (!line.equals(SHOW)) return new WireGuard.Result(0, answer(line));
+            if (calls.contains(CREATE)) throw new IOException("ip link show wg0 : no end after 5000 ms, stopped");
+            return new WireGuard.Result(1, linkFailure);
+        }, () -> now);
+        wg.apply("10.77.0.2", 51820, List.of(peer(1, null)));
+        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, SET_KEY, ADD, BRING_UP), calls.subList(0, 7));
+        assertEquals(List.of("D"), set());
     }
 }

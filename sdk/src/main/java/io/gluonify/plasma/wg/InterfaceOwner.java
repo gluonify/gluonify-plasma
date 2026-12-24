@@ -19,7 +19,7 @@ final class InterfaceOwner {
      * How long an interface must stay empty before it is taken for the mesh's. A tool such as {@code wg-quick} creates the interface, then gives it its configuration with
      * {@code wg}, which first resolves the names of the endpoints and tries again for minutes when no DNS server answers, as at a boot: the interface is empty meanwhile.
      */
-    static final long EMPTY_MS = 300_000;
+    static final long EMPTY_MS = 900_000;
     private static final String SHOW = "show";
     /** Prefix length of the mesh range, with its slash. */
     static final String PREFIX = Overlay.SUBNET.substring(Overlay.SUBNET.indexOf('/'));
@@ -147,7 +147,7 @@ final class InterfaceOwner {
             unreadable = e; // the addresses and the port may still tell
         }
         final String key = reading.of(property("public-key")).strip();
-        if (own.equals(key)) return Verdict.MESH;
+        if (!own.isEmpty() && own.equals(key)) return Verdict.MESH; // empty: the key file could not be read
         final List<String> addresses = addresses(reading.of(SHOW_IPV4));
         final String listening = reading.of(property("listen-port")).strip();
         if (!addresses.isEmpty() && listening.equals(String.valueOf(port)) && addresses.stream().allMatch(InterfaceOwner::meshAddress)) return Verdict.MESH;
