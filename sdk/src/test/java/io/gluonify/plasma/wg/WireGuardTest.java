@@ -401,7 +401,7 @@ class WireGuardTest {
         emptyInterface();
         final WireGuard wg = machine();
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, SHOWN_KEY, PORT, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, SHOWN_KEY, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
     }
 
     @Test void noTunnelWithoutTheGuardRoute() {
@@ -645,7 +645,7 @@ class WireGuardTest {
             {OTHER_KEY, "51999", MESH_ADDRESS, ""}, {OTHER_KEY, "51820", ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "    inet 10.88.0.1/16 scope global wg0\n", ""},
             {OTHER_KEY, "51820", "    inet 10.77.0.1/24 scope global wg0\n", ""},
             {OTHER_KEY, "51820", MESH_ADDRESS + ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "", ""}, {OTHER_KEY, "0", "", ""},
-            {"(none)", "0", ADDRESSES_10_88, ""}, {"(none)", "51999", "", ""}, {"(none)", "0", MESH_ADDRESS, ""}, {"(none)", "0", "", key(5)}};
+            {"(none)", "0", ADDRESSES_10_88, ""}, {"(none)", "51999", ADDRESSES_10_88, ""}, {"(none)", "0", MESH_ADDRESS, ""}, {"(none)", "0", "", key(5)}};
         for (String[] f : foreign) {
             key = f[0];
             listening = f[1];
@@ -755,6 +755,45 @@ class WireGuardTest {
             assertEquals(1, messages.size(), "logged once by the callers");
             assertTrue(messages.iterator().next().contains("ip link del wg0"), messages.toString());
         }
+    }
+
+    /** The mesh's own interface emptied by hand while the agent is stopped, and left up: the kernel gives it a random port. */
+    private void emptiedAndLeftUp() {
+
+        emptyInterface();
+        flags = FLAGS_UP;
+        listening = "54803";
+    }
+
+    @Test void theMarkedInterfaceEmptiedAndLeftUpIsTakenWhateverItsPort() throws Exception {
+        emptiedAndLeftUp();
+        machine().apply("10.77.0.2", 51820, List.of(peer(1, null)));
+        assertTrue(calls.containsAll(List.of(SET_KEY, ADD)), calls.toString());
+        assertFalse(calls.contains(CREATE), calls.toString());
+        assertEquals(List.of("D"), set());
+    }
+
+    @Test void anEmptyInterfaceLeftUpWithoutTheMarkIsNeverTaken() {
+        emptiedAndLeftUp();
+        for (String other : OTHER_ALIASES) {
+            alias = other;
+            calls.clear();
+            assertFalse(attemptQuietly(machine()), other);
+            assertNothingTouched();
+        }
+    }
+
+    @Test void aMarkedInterfaceLeftUpWithAKeyAnAddressOrAPeerIsNotTaken() {
+        emptiedAndLeftUp();
+        key = OTHER_KEY;
+        assertFalse(attemptQuietly(machine()), "a key that is not ours");
+        key = "(none)";
+        inet6 = "    inet6 fd00::1/64 scope global\n";
+        assertFalse(attemptQuietly(machine()), "an IPv6 address");
+        inet6 = "";
+        peers = key(5);
+        assertFalse(attemptQuietly(machine()), "a peer");
+        assertNothingTouched();
     }
 
     @Test void anInterfaceSeenEmptyThenConfiguredByItsOwnerIsNeverTaken() {

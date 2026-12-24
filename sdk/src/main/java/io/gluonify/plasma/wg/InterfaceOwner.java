@@ -122,11 +122,14 @@ final class InterfaceOwner {
         return false;
     }
 
-    /** Whether it is a creation of the mesh that was interrupted before the key was set: the mark, and nothing else, neither key, port, peer nor address, IPv6 included. */
+    /**
+     * Whether it is a creation of the mesh that was interrupted before the key was set: the mark, and nothing else, neither key, peer nor address, IPv6 included. The listen
+     * port does not count: the kernel gives a random one to an interface that is up.
+     */
     private boolean unfinished(final String link) throws IOException, InterruptedException {
 
         if (!link.isEmpty() && !marked(link)) return false;
-        final boolean empty = NO_KEY.equals(reading.of(property(PUBLIC_KEY)).strip()) && "0".equals(reading.of(property(LISTEN_PORT)).strip())
+        final boolean empty = NO_KEY.equals(reading.of(property(PUBLIC_KEY)).strip())
                 && reading.of(property("peers")).isBlank() && !ANY_INET.matcher(reading.of(SHOW_ADDRESSES)).find();
         if (empty && link.isEmpty()) throw new IOException("it is empty, and its alias could not be read");
         return empty;
