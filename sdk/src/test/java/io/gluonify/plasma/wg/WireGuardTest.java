@@ -33,6 +33,8 @@ class WireGuardTest {
     private static final String ADDRESS = "ip -4 addr show dev wg0";
     private static final String ANY_ADDRESS = "ip addr show dev wg0";
     private static final String CREATE = "ip link add wg0 type wireguard";
+    private static final String MARKED = "    alias gluonify-mesh\n";
+    private static final String MARK = "ip link set dev wg0 alias gluonify-mesh";
     private static final String BRING_UP = "ip link set wg0 mtu 1380 up";
     private static final String SET_KEY = "wg set wg0 private-key wg.key listen-port 51820";
     private static final String OWN_KEY = "wg pubkey";
@@ -59,6 +61,8 @@ class WireGuardTest {
     private String key = KEY;
     private int index = 7;
     private String inet6 = "";
+    /** The line of the alias in the answers of ip; empty without one. */
+    private String alias = MARKED;
     /** What another program does just after a command. */
     private Consumer<String> after = line -> { };
     private String peers = "";
@@ -71,7 +75,7 @@ class WireGuardTest {
     private String answer(final String line) {
 
         return switch (line) {
-            case SHOW -> index + ": wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/none\n";
+            case SHOW -> index + ": wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN mode DEFAULT group default qlen 1000\n    link/none\n" + alias;
             case OWN_KEY -> KEY + "\n";
             case SHOWN_KEY -> key + "\n";
             case PEERS -> peers;
@@ -143,7 +147,7 @@ class WireGuardTest {
 
     @Test void theGuardRouteComesBeforeTheInterface() throws Exception {
         machine(SHOW).apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, "wg set wg0 private-key wg.key listen-port 51820", "ip addr add 10.77.0.2/16 dev wg0",
+        assertEquals(List.of(GUARD, SHOW, CREATE, MARK, "wg set wg0 private-key wg.key listen-port 51820", "ip addr add 10.77.0.2/16 dev wg0",
                 "ip link set wg0 mtu 1380 up"), calls);
     }
 
@@ -393,14 +397,11 @@ class WireGuardTest {
         return calls.stream().filter(command::equals).count();
     }
 
-    @Test void anInterruptedCreationIsFinished() throws Exception {
+    @Test void anInterruptedCreationIsFinishedAtOnceWhenItCarriesTheMark() throws Exception {
         emptyInterface();
         final WireGuard wg = machine();
-        assertFalse(attempt(wg, "10.77.0.2"));
-        now += InterfaceOwner.EMPTY_MS;
-        calls.clear();
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, SHOWN_KEY, PORT, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
     }
 
     @Test void noTunnelWithoutTheGuardRoute() {
@@ -623,6 +624,7 @@ class WireGuardTest {
 
     @Test void anInterfaceThatIsNotTheMeshIsLeftAsItIs() {
         operatorsVpn();
+        alias = "";
         final WireGuard wg = machine();
         final List<WireGuard.Peer> wanted = List.of(peer(1, "192.0.2.1:51820"));
         final Set<String> messages = new HashSet<>();
@@ -668,7 +670,7 @@ class WireGuardTest {
         there[0] = false;
         calls.clear();
         assertTrue(attempt(wg, "10.77.0.2"));
-        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, SET_KEY, ADD, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, CREATE, MARK, SET_KEY, ADD, BRING_UP), calls);
     }
 
     @Test void aForeignInterfaceIsLeftAsItIsWithoutTheGuardRouteOrAnAddressToo() {
@@ -735,19 +737,94 @@ class WireGuardTest {
         inet = "";
     }
 
-    @Test void anInterfaceSeenBeforeItsOwnerHasConfiguredItIsNeverTaken() {
+    /** Texts of the alias line that are not the mark: none, another one, one that only contains it. */
+    private static final List<String> OTHER_ALIASES = List.of("", "    alias office\n", "    alias gluonify-mesh-2\n", "    alias not gluonify-mesh\n");
+
+    @Test void anEmptyInterfaceWithoutTheMarkIsNeverTaken() {
         emptyInterface();
+        for (String other : OTHER_ALIASES) {
+            alias = other;
+            calls.clear();
+            final WireGuard wg = machine();
+            final Set<String> messages = new HashSet<>();
+            for (int i = 0; i < 1_000; i++) { // his tool waits without end for the name of its endpoint
+                messages.add(assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage());
+                now += 5_000;
+            }
+            assertNothingTouched();
+            assertEquals(1, messages.size(), "logged once by the callers");
+            assertTrue(messages.iterator().next().contains("ip link del wg0"), messages.toString());
+        }
+    }
+
+    @Test void anInterfaceSeenEmptyThenConfiguredByItsOwnerIsNeverTaken() {
+        emptyInterface();
+        alias = "";
         final WireGuard wg = machine();
-        for (int i = 0; i < 170; i++) { // his tool waits more than 14 minutes for the name of its endpoint
-            assertFalse(attemptQuietly(wg));
-            now += 5_000;
-        }
+        assertFalse(attemptQuietly(wg));
         operatorsVpn();
-        for (int i = 0; i < 100; i++) {
-            assertFalse(attemptQuietly(wg));
-            now += 5_000;
-        }
+        assertFalse(attemptQuietly(wg));
         assertNothingTouched();
+    }
+
+    @Test void theMarkOnAnInterfaceThatIsNotEmptyProvesNothing() {
+        operatorsVpn();
+        assertFalse(attemptQuietly(machine()));
+        emptyInterface();
+        inet6 = "    inet6 fd00::1/64 scope global\n";
+        assertFalse(attemptQuietly(machine()), "an IPv6 address");
+        inet6 = "";
+        peers = key(5);
+        assertFalse(attemptQuietly(machine()), "a peer");
+        assertNothingTouched();
+    }
+
+    @Test void anInterfaceOfAnEarlierVersionIsRecognisedAndMarkedOnce() throws Exception {
+        for (String shown : new String[] {KEY, OTHER_KEY}) { // by its key; by its address and port
+            key = shown;
+            alias = "";
+            calls.clear();
+            after = line -> {
+                if (line.equals(MARK)) alias = MARKED;
+                if (line.equals(SET_KEY)) key = KEY;
+            };
+            final WireGuard wg = machine();
+            wg.apply("10.77.0.2", 51820, List.of());
+            wg.apply("10.77.0.2", 51820, List.of());
+            assertEquals(1, count(MARK), calls.toString());
+            assertTrue(calls.indexOf(MARK) > calls.indexOf(PEERS), "once it is recognised: " + calls);
+        }
+    }
+
+    @Test void aMarkThatIsRefusedStopsNothingAndIsSaidOnce() throws Exception {
+        alias = "";
+        peers = key(0);
+        final WireGuard wg = machine("ip link set dev wg0 alias");
+        final List<String> lines = logged(wg);
+        lines.addAll(logged(wg));
+        assertEquals(1, lines.size(), lines.toString());
+        assertTrue(lines.get(0).startsWith("wg0 could not be marked as the mesh's"), lines.get(0));
+        assertTrue(calls.contains(removal(0)), calls.toString());
+    }
+
+    @Test void aCreationGoesOnWithoutTheMark() throws Exception {
+        machine(SHOW, "ip link set dev wg0 alias").apply("10.77.0.2", 51820, List.of(peer(1, null)));
+        assertEquals(List.of(GUARD, SHOW, CREATE, MARK, SET_KEY, ADD, BRING_UP), calls.subList(0, 7));
+        assertEquals(List.of("D"), set());
+    }
+
+    @Test void anotherComponentOfAnEarlierVersionThatCreatesTheInterfaceIsRefusedForAMomentOnly() throws Exception {
+        emptyInterface(); // its "ip link add", without a mark
+        alias = "";
+        final WireGuard wg = machine();
+        assertFalse(attempt(wg, "10.77.0.2"));
+        key = OTHER_KEY; // its "wg set"
+        listening = "51820";
+        assertFalse(attempt(wg, "10.77.0.2"));
+        assertNothingTouched();
+        inet = MESH_ADDRESS; // its "ip addr add"
+        assertTrue(attempt(wg, "10.77.0.2"), "recognised by its address and port");
+        assertTrue(calls.contains(MARK), calls.toString());
     }
 
     private static boolean attemptQuietly(final WireGuard wg) {
@@ -759,55 +836,12 @@ class WireGuardTest {
         }
     }
 
-    @Test void anEmptyInterfaceIsSaidWithTheWait() {
-        emptyInterface();
-        final WireGuard wg = machine();
-        final Set<String> messages = new HashSet<>();
-        for (int i = 0; i < 3; i++) messages.add(assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage());
-        assertEquals(1, messages.size(), "logged once by the callers");
-        final String message = messages.iterator().next();
-        assertTrue(message.contains("wg0 that is empty") && message.contains("for 15 min,") && message.contains("ip link del wg0"), message);
-        assertNothingTouched();
-    }
-
-    @Test void theWaitForAnEmptyInterfaceStartsAgainWhenItIsNotTheSameOrWasNotSeenEmpty() {
-        emptyInterface();
-        final WireGuard wg = machine();
-        assertFalse(attemptQuietly(wg));
-        now += InterfaceOwner.EMPTY_MS;
-        index = 8;
-        assertFalse(attemptQuietly(wg), "another one");
-        now += InterfaceOwner.EMPTY_MS;
-        inet = ADDRESSES_10_88;
-        assertFalse(attemptQuietly(wg), "configured");
-        inet = "";
-        assertFalse(attemptQuietly(wg), "empty again, not since long");
-        now += InterfaceOwner.EMPTY_MS - 1;
-        assertFalse(attemptQuietly(wg));
-        assertNothingTouched();
-        now++;
-        assertTrue(attemptQuietly(wg));
-    }
-
-    @Test void anEmptyInterfaceWhoseIndexIsNotKnownIsNotTaken() {
+    @Test void anEmptyInterfaceWhoseLinkCannotBeReadIsNotTaken() {
         emptyInterface();
         linkFailure = "Cannot open netlink socket\n";
         final WireGuard wg = machine(SHOW);
-        for (int i = 0; i < 3; i++) {
-            assertFalse(attemptQuietly(wg));
-            now += InterfaceOwner.EMPTY_MS;
-        }
-        assertNothingTouched();
-    }
-
-    @Test void anInterfaceWithAnIpv6AddressIsNotEmpty() {
-        emptyInterface();
-        inet6 = "    inet6 fd00::1/64 scope global\n";
-        final WireGuard wg = machine();
-        for (int i = 0; i < 3; i++) {
-            assertFalse(attemptQuietly(wg));
-            now += InterfaceOwner.EMPTY_MS;
-        }
+        final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage();
+        assertTrue(message.contains("nothing says whether the interface wg0"), message);
         assertNothingTouched();
     }
 
@@ -823,7 +857,7 @@ class WireGuardTest {
         }, () -> now);
         assertFalse(attemptQuietly(wg));
         state[1] = false;
-        assertTrue(attemptQuietly(wg), "it knows the interface it created: no wait");
+        assertTrue(attemptQuietly(wg), "it carries the mark");
         assertEquals(1, count(CREATE));
         assertTrue(calls.contains(BRING_UP), calls.toString());
     }
@@ -883,18 +917,5 @@ class WireGuardTest {
             assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of()));
             assertNothingTouched();
         }
-    }
-
-    @Test void aCreationGoesOnWhenTheInterfaceItAddedCannotBeReadBack() throws Exception {
-        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
-            final String line = String.join(" ", command).replace(dir + "/", "");
-            calls.add(line);
-            if (!line.equals(SHOW)) return new WireGuard.Result(0, answer(line));
-            if (calls.contains(CREATE)) throw new IOException("ip link show wg0 : no end after 5000 ms, stopped");
-            return new WireGuard.Result(1, linkFailure);
-        }, () -> now);
-        wg.apply("10.77.0.2", 51820, List.of(peer(1, null)));
-        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, SET_KEY, ADD, BRING_UP), calls.subList(0, 7));
-        assertEquals(List.of("D"), set());
     }
 }

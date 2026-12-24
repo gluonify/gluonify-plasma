@@ -50,14 +50,11 @@ public final class WireGuard {
     private static final String CONTEST_FAILURE = "another program sets the private key, the port or the address of " + Overlay.INTERFACE + " again after each repair: the mesh of this"
             + " machine does not work. Likely cause: the control-plane and the agent of this machine each manage the interface; set gluonify.strange.wireguard.shared=true"
             + " (GLUONIFY_STRANGE_WIREGUARD_SHARED) for the agent and restart it alone. One repair is tried every " + PAUSE_MINUTES + " min";
-    private static final String FOREIGN = "this machine has an interface " + Overlay.INTERFACE + " that is not the mesh's (neither its key, nor its addresses and its port): another VPN, or a"
-            + " leftover. It is left as it is, and this machine has no mesh. The mesh needs that name, which no setting changes: rename it, or remove it if it is a"
+    private static final String FOREIGN = "this machine has an interface " + Overlay.INTERFACE + " that is not the mesh's (neither its key, nor its addresses and its port): another VPN, perhaps"
+            + " not configured yet, or a leftover. It is left as it is, and this machine has no mesh. The mesh needs that name, which no setting changes: rename it, or remove it if it is a"
             + " leftover (ip link del " + Overlay.INTERFACE + "). The mesh then comes up by itself";
     private static final String UNKNOWN_OWNER = "nothing says whether the interface " + Overlay.INTERFACE + " of this machine is the mesh's: it is left as it is, peers to remove included, and"
             + " this machine has no mesh until that can be told. If it is not the mesh's, rename it or remove it. Cause: ";
-    private static final String EMPTY = "this machine has an interface " + Overlay.INTERFACE + " that is empty: a creation of the mesh that was interrupted, or another program that is about to"
-            + " configure it. It is left as it is, and this machine has no mesh; if it stays empty for " + InterfaceOwner.EMPTY_MS / 60_000 + " min, the mesh takes it. To have the mesh at once, if"
-            + " nothing else uses it: ip link del " + Overlay.INTERFACE;
     private static final String REPLACED = "the interface " + Overlay.INTERFACE + " of this machine was removed or replaced while it was read: nothing is changed on it, and the next call looks"
             + " at it again";
     private static final String UNRESOLVED = "the name of its endpoint, or of another peer's, was not resolved in time";
@@ -274,6 +271,8 @@ public final class WireGuard {
     private final Property tunnel = new Property("private key or port");
     private final Property address = new Property("address");
     private final Property frame = new Property("MTU");
+    /** Whether this process has said that the interface could not be marked. */
+    private boolean unmarkedSaid;
     /** Calls in a row that found the interface down. */
     private int downs;
 
@@ -293,7 +292,7 @@ public final class WireGuard {
         this.keyFile = keyFile;
         this.commands = commands;
         this.clock = clock;
-        this.owner = new InterfaceOwner(this::run, this::ownKey, clock);
+        this.owner = new InterfaceOwner(this::run, this::ownKey);
     }
 
     /** Public key of this machine; the private key is created on the first call (0600) and never leaves the file. */
@@ -386,9 +385,8 @@ public final class WireGuard {
     private boolean isMesh(final Failures failures, final Link link, final int port) throws InterruptedException {
 
         try {
-            final InterfaceOwner.Verdict verdict = owner.verdict(link.output(), port);
-            if (verdict == InterfaceOwner.Verdict.MESH) return true;
-            failures.add(new IOException(verdict == InterfaceOwner.Verdict.EMPTY ? EMPTY : FOREIGN));
+            if (owner.isMesh(link.output(), port)) return true;
+            failures.add(new IOException(FOREIGN));
         } catch (IOException e) {
             failures.add(new IOException(UNKNOWN_OWNER + e.getMessage(), e));
         }
@@ -399,21 +397,24 @@ public final class WireGuard {
 
         final List<List<String>> all = createCommands(self, keyFile.toString(), port);
         run(all.get(0));
-        rememberCreated();
+        mark(); // at once: until the key is set, nothing else tells whose it is
         for (List<String> c : all.subList(1, all.size())) run(c);
     }
 
     /**
-     * Notes which interface was just added: if a later command fails, the next call finishes the work at once. A reading that fails does not stop the creation, whose next
-     * command gives the interface the key it is recognised by.
+     * Marks the interface as the mesh's, so that a later run recognises it even empty. A failure stops nothing: the interface is recognised by its key as soon as it has one,
+     * and without the right to change interfaces the commands that follow fail and say so.
      */
-    private void rememberCreated() throws InterruptedException {
+    private void mark() throws InterruptedException {
 
         try {
-            final Result created = commands.execute(SHOW_LINK, "");
-            owner.created(created.status() == 0 ? created.output() : "");
+            run(InterfaceOwner.MARK);
         } catch (IOException e) {
-            LOG.log(Level.FINE, "the interface just added is not read back: its key will tell", e);
+            if (!unmarkedSaid) {
+                LOG.warning(() -> Overlay.INTERFACE + " could not be marked as the mesh's: " + e.getMessage() + ". The mesh works without it; but if its creation is interrupted before the key"
+                        + " is set, it has to be removed by hand (ip link del " + Overlay.INTERFACE + ")");
+            }
+            unmarkedSaid = true;
         }
     }
 
@@ -564,9 +565,10 @@ public final class WireGuard {
         }
     }
 
-    /** Brings an existing interface back to its private key, its listen port, its address and its state; the state last, as at the creation. Each is tried whatever the others do. */
+    /** Marks an existing interface of the mesh, and brings it back to its private key, its listen port, its address and its state; the state last, as at the creation. Each is tried whatever the others do. */
     private void repair(final Failures failures, final String link, final String self, final int port) throws InterruptedException {
 
+        if (!InterfaceOwner.marked(link)) mark();
         failures.attempt(() -> repairTunnel(port));
         failures.attempt(() -> repairAddress(self));
         failures.attempt(() -> repairState(link));

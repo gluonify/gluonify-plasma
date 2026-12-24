@@ -2,7 +2,6 @@ package io.gluonify.plasma.wg;
 
 import java.io.IOException;
 import java.util.List;
-import java.util.function.LongSupplier;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -15,22 +14,29 @@ import java.util.regex.Pattern;
  */
 final class InterfaceOwner {
 
+    private static final String DEV = "dev";
     /**
-     * How long an interface must stay empty before it is taken for the mesh's. A tool such as {@code wg-quick} creates the interface, then gives it its configuration with
-     * {@code wg}, which first resolves the names of the endpoints and tries again for minutes when no DNS server answers, as at a boot: the interface is empty meanwhile.
+     * Alias of the interfaces that the mesh creates or recognises. It only tells whose an empty interface is: a creation interrupted before the key was set, or another
+     * program's interface that is not configured yet ({@code wg-quick} waits without end for the names of its endpoints). Beside a configuration it proves nothing.
      */
-    static final long EMPTY_MS = 900_000;
+    private static final String ALIAS = "gluonify-mesh";
+    /** Marks the interface. */
+    static final List<String> MARK = List.of("ip", "link", "set", DEV, Overlay.INTERFACE, "alias", ALIAS);
     private static final String SHOW = "show";
     /** Prefix length of the mesh range, with its slash. */
     static final String PREFIX = Overlay.SUBNET.substring(Overlay.SUBNET.indexOf('/'));
     /** Reads the IPv4 addresses of the interface. */
-    static final List<String> SHOW_IPV4 = List.of("ip", "-4", "addr", SHOW, "dev", Overlay.INTERFACE);
-    private static final List<String> SHOW_ADDRESSES = List.of("ip", "addr", SHOW, "dev", Overlay.INTERFACE);
+    static final List<String> SHOW_IPV4 = List.of("ip", "-4", "addr", SHOW, DEV, Overlay.INTERFACE);
+    private static final List<String> SHOW_ADDRESSES = List.of("ip", "addr", SHOW, DEV, Overlay.INTERFACE);
 
+    private static final String PUBLIC_KEY = "public-key";
+    private static final String LISTEN_PORT = "listen-port";
     /** What {@code wg} prints for an interface without a private key. */
     private static final String NO_KEY = "(none)";
     /** The number the kernel gives to an interface. One deleted and made again gets another, unless its creator asks for a number or the counter has gone all the way round. */
     private static final Pattern LINK_INDEX = Pattern.compile("^(\\d+): " + Overlay.INTERFACE + "[:@]");
+    /** The line of the alias in the output of {@code ip link show}, when it is exactly the mark. */
+    private static final Pattern ALIAS_LINE = Pattern.compile("^\\s+alias " + ALIAS + "\\s*$", Pattern.MULTILINE);
     /** An IPv4 address with its prefix length in the output of {@code ip addr show}. */
     private static final Pattern INET = Pattern.compile("\\binet (\\S+)");
     /** An address of either family. */
@@ -41,24 +47,8 @@ final class InterfaceOwner {
 
     private final Reading reading;
     private final OwnKey ownKey;
-    private final LongSupplier clock;
-    /** Index of the interface already recognised, or created, by this process; empty when there is none. */
+    /** Index of the interface already recognised by this process; empty when there is none. */
     private String recognised = "";
-    /** Index of the interface that the last call found empty; empty when there is none. */
-    private String emptyIndex = "";
-    /** When it was first found so. */
-    private long emptySince;
-
-    /** What an interface is. */
-    enum Verdict {
-
-        /** The mesh's: it may be changed. */
-        MESH,
-        /** Not the mesh's. */
-        FOREIGN,
-        /** Without any configuration, and not since long enough: an interrupted creation, or an interface that its owner is about to configure. */
-        EMPTY
-    }
 
     /** Runs a command that reads the machine. */
     @FunctionalInterface
@@ -89,55 +79,32 @@ final class InterfaceOwner {
         String read() throws IOException, InterruptedException;
     }
 
-    /** The owner of the interface, with a clock in milliseconds. */
-    InterfaceOwner(final Reading reading, final OwnKey ownKey, final LongSupplier clock) {
+    InterfaceOwner(final Reading reading, final OwnKey ownKey) {
 
         this.reading = reading;
         this.ownKey = ownKey;
-        this.clock = clock;
     }
 
     /**
-     * What the interface is. One recognised before stays the mesh's, whatever another program has changed on it since.
+     * Whether the interface is the mesh's. One recognised before stays so, whatever another program has changed on it since.
      *
      * @param link output of {@code ip link show}; empty when it could not be read
      * @param port listen port of the mesh
-     * @return what it is
+     * @return true if the interface may be changed
      * @throws IOException if the interface cannot be read, or if only the key file could tell and it cannot be read: nothing is known then
      * @throws InterruptedException if a command is interrupted
      */
-    Verdict verdict(final String link, final int port) throws IOException, InterruptedException {
+    boolean isMesh(final String link, final int port) throws IOException, InterruptedException {
 
         final String index = index(link);
-        if (!index.isEmpty() && index.equals(recognised)) return Verdict.MESH;
-        final String before = emptyIndex;
-        emptyIndex = "";
-        final Verdict seen = look(port);
-        if (seen == Verdict.FOREIGN || seen == Verdict.EMPTY && !emptyForLong(index, before)) return seen;
-        recognised = index;
-        return Verdict.MESH;
-    }
-
-    /**
-     * Remembers the interface that this process has just created.
-     *
-     * @param link output of {@code ip link show}; empty when it could not be read
-     */
-    void created(final String link) {
-
-        recognised = index(link);
-    }
-
-    private boolean emptyForLong(final String index, final String before) {
-
-        if (index.isEmpty()) return false;
-        if (!index.equals(before)) emptySince = clock.getAsLong();
-        emptyIndex = index;
-        return clock.getAsLong() - emptySince >= EMPTY_MS;
+        if (!index.isEmpty() && index.equals(recognised)) return true;
+        final boolean mesh = configuredByTheMesh(port) || unfinished(link);
+        if (mesh) recognised = index;
+        return mesh;
     }
 
     /** By its key; else by its addresses and its port, which stay when the key file is lost or when the interface passes from the agent to the control-plane. */
-    private Verdict look(final int port) throws IOException, InterruptedException {
+    private boolean configuredByTheMesh(final int port) throws IOException, InterruptedException {
 
         String own = "";
         IOException unreadable = null;
@@ -146,19 +113,23 @@ final class InterfaceOwner {
         } catch (IOException e) {
             unreadable = e; // the addresses and the port may still tell
         }
-        final String key = reading.of(property("public-key")).strip();
-        if (!own.isEmpty() && own.equals(key)) return Verdict.MESH; // empty: the key file could not be read
+        final String key = reading.of(property(PUBLIC_KEY)).strip();
+        if (!own.isEmpty() && own.equals(key)) return true; // empty: the key file could not be read
         final List<String> addresses = addresses(reading.of(SHOW_IPV4));
-        final String listening = reading.of(property("listen-port")).strip();
-        if (!addresses.isEmpty() && listening.equals(String.valueOf(port)) && addresses.stream().allMatch(InterfaceOwner::meshAddress)) return Verdict.MESH;
+        final String listening = reading.of(property(LISTEN_PORT)).strip();
+        if (!addresses.isEmpty() && listening.equals(String.valueOf(port)) && addresses.stream().allMatch(InterfaceOwner::meshAddress)) return true;
         if (unreadable != null) throw unreadable;
-        return NO_KEY.equals(key) && "0".equals(listening) && bare() ? Verdict.EMPTY : Verdict.FOREIGN;
+        return false;
     }
 
-    /** Neither a peer nor an address, IPv6 included. */
-    private boolean bare() throws IOException, InterruptedException {
+    /** Whether it is a creation of the mesh that was interrupted before the key was set: the mark, and nothing else, neither key, port, peer nor address, IPv6 included. */
+    private boolean unfinished(final String link) throws IOException, InterruptedException {
 
-        return reading.of(property("peers")).isBlank() && !ANY_INET.matcher(reading.of(SHOW_ADDRESSES)).find();
+        if (!link.isEmpty() && !marked(link)) return false;
+        final boolean empty = NO_KEY.equals(reading.of(property(PUBLIC_KEY)).strip()) && "0".equals(reading.of(property(LISTEN_PORT)).strip())
+                && reading.of(property("peers")).isBlank() && !ANY_INET.matcher(reading.of(SHOW_ADDRESSES)).find();
+        if (empty && link.isEmpty()) throw new IOException("it is empty, and its alias could not be read");
+        return empty;
     }
 
     // ---------- pure functions
@@ -168,6 +139,12 @@ final class InterfaceOwner {
 
         final Matcher shown = LINK_INDEX.matcher(link);
         return shown.find() ? shown.group(1) : "";
+    }
+
+    /** Whether the output of {@code ip link show} has the mark. */
+    static boolean marked(final String link) {
+
+        return ALIAS_LINE.matcher(link).find();
     }
 
     /** The command that reads a property of the interface. */
