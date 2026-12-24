@@ -99,7 +99,8 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 |---|---|
 | `request(name, address)` | the start of a request; a missing or malformed address is refused under its setting's name, never quoted |
 | `header(request, name, value)` | a header the JDK refuses (a line break in a token) is refused under its name; the JDK's own exception quotes the value, so it is not even a cause |
-| `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream`, `ofLines` and `ofPublisher` are refused, since they end with the headers. It uses `sendAsync`: a client that wraps `send` only is called with `send`, then `read` |
+| `send(client, request, handler, maxBytes)` | an answer read whole; `ofInputStream`, `ofLines` and `ofPublisher` are refused, since they end with the headers. It uses `HttpClient.sendAsync` |
+| `sendThrough(client, request, handler, maxBytes)` | the same by `HttpClient.send`, for a client given by an application, which may wrap that method only (a trace, a test) |
 | `read(request, answer, started, reader)` | a body received as a stream: look at the status first, or read only the beginning. What is left of the timeout since `started` (`System.nanoTime()` at the call) covers the reader. On Java 17 the JDK's stream swallows an interruption: the reader then ends at the deadline |
 
 | Exception (all are `IOException`) | Meaning |
@@ -110,9 +111,9 @@ HttpResponse<String> answer = BoundedExchange.send(client, request.build(), Body
 | `HostRefusedException` (a `RequestRefusedException`) | a customer's host with an address that is not public |
 | any other | the exchange failed |
 
-The connection (over HTTP/2, the stream) is released in every case, and an interruption is an `InterruptedException` (`read` on Java 17 excepted). `send` and `read` create no thread: `send` waits on the caller's thread, `read` uses the JDK's single timer thread.
+The connection (over HTTP/2, the stream) is released in every case, and an interruption is an `InterruptedException` (`read` on Java 17 excepted). No method creates a thread: `send` waits on the caller's, `sendThrough` and `read` use the JDK's single timer thread.
 
-**Prefer HTTP/1.1 for short calls to the services of the platform** (`HttpClient.newBuilder().version(HTTP_1_1)`; the JDK's default is HTTP/2): over HTTP/2 each deadline or size resets a stream of a shared connection, and a server closes that connection after too many resets (seen with Vert.x: 300 calls that timed out together), which fails the innocent calls too.
+**Prefer HTTP/1.1 for short calls to the services of the platform** (`HttpClient.newBuilder().version(HTTP_1_1)`; the JDK's default is HTTP/2, and so is that of `GluonifyTls.httpClient` and `GluonifyTls.builder`: add `.version(HTTP_1_1)` to the latter): over HTTP/2 each deadline or size resets a stream of a shared connection, and a server closes that connection after too many resets (seen with Vert.x: 300 calls that timed out together), which fails the innocent calls too.
 
 **`PublicAddress` and `CheckedHost`**: the rule for an address a service fetches on a customer's request (a remote image, a client document).
 
