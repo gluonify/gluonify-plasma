@@ -24,6 +24,7 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Management of a machine's WireGuard interface (Linux kernel, {@code ip} and {@code wg} tools of wireguard-tools): local key, interface, address, peers. Idempotent:
@@ -52,8 +53,13 @@ public final class WireGuard {
     private static final String FOREIGN = "this machine has an interface " + Overlay.INTERFACE + " that is not the mesh's (neither its key, nor its addresses and its port): another VPN, or a"
             + " leftover. It is left as it is, and this machine has no mesh. The mesh needs that name, which no setting changes: rename it, or remove it if it is a"
             + " leftover (ip link del " + Overlay.INTERFACE + "). The mesh then comes up by itself";
-    private static final String UNKNOWN_OWNER = "the interface " + Overlay.INTERFACE + " of this machine could not be read, so nothing says whether it is the mesh's: it is left as it is, and"
-            + " this machine has no mesh until it can be read. If it is not the mesh's, rename it or remove it. Cause: ";
+    private static final String UNKNOWN_OWNER = "nothing says whether the interface " + Overlay.INTERFACE + " of this machine is the mesh's: it is left as it is, peers to remove included, and"
+            + " this machine has no mesh until that can be told. If it is not the mesh's, rename it or remove it. Cause: ";
+    private static final String EMPTY = "this machine has an interface " + Overlay.INTERFACE + " that is empty: a creation of the mesh that was interrupted, or another program that is about to"
+            + " configure it. It is left as it is, and this machine has no mesh; if it stays empty for " + InterfaceOwner.EMPTY_MS / 60_000 + " min, the mesh takes it. To have the mesh at once, if"
+            + " nothing else uses it: ip link del " + Overlay.INTERFACE;
+    private static final String REPLACED = "the interface " + Overlay.INTERFACE + " of this machine was removed or replaced while it was read: nothing is changed on it, and the next call looks"
+            + " at it again";
     private static final String UNRESOLVED = "the name of its endpoint, or of another peer's, was not resolved in time";
     private static final String DEV = "dev";
     private static final String SET = "set";
@@ -87,15 +93,9 @@ public final class WireGuard {
     private static final Pattern MTU_SHOWN = Pattern.compile("\\bmtu " + MTU + "\\b");
     /** The administrative state in the flags of {@code ip link show}: {@code <POINTOPOINT,NOARP,UP,LOWER_UP>}. */
     private static final Pattern UP = Pattern.compile("[<,]UP[,>]");
-    /** An IPv4 address with its prefix length in the output of {@code ip addr show}. */
-    private static final Pattern INET = Pattern.compile("\\binet (\\S+)");
 
-    /** Prefix length of the mesh range, with its slash. */
-    private static final String PREFIX = Overlay.SUBNET.substring(Overlay.SUBNET.indexOf('/'));
     private static final String OCTET = "(?:[1-9]?\\d|1\\d\\d|2[0-4]\\d|25[0-5])";
     private static final Pattern IPV4 = Pattern.compile(OCTET + "(?:\\." + OCTET + "){3}");
-    /** An address of the mesh, in canonical form. */
-    private static final Pattern MESH = Pattern.compile(Pattern.quote(Overlay.SUBNET.replace("0.0" + PREFIX, "")) + OCTET + "\\." + OCTET);
     /** The characters of an IPv6 address, with its zone and with or without brackets: it is not resolved, {@code wg} refuses it at once when it is wrong. */
     private static final Pattern IPV6 = Pattern.compile("\\[?[0-9A-Fa-f.]*:[0-9A-Fa-f:.]*:[0-9A-Fa-f.]*(?:%[\\w.-]{1,15})?]?");
     /** A host name as the DNS resolves it: labels of 1 to 63 letters, digits, underscores and inner hyphens, with or without the final dot. Never an option, never a space. */
@@ -105,8 +105,7 @@ public final class WireGuard {
     private static final Pattern PORT = Pattern.compile("\\d{1,5}");
     private static final int MAX_PORT = 65_535;
 
-    /** Reads the IPv4 addresses of the interface. */
-    static final List<String> SHOW_ADDRESSES = List.of("ip", "-4", ADDR, SHOW, DEV, Overlay.INTERFACE);
+    private static final List<String> SHOW_LINK = List.of("ip", LINK, SHOW, Overlay.INTERFACE);
 
     /** The last command of a creation, and the repair of an interface that is down or has another MTU. */
     private static final List<String> UP_COMMAND = List.of("ip", LINK, SET, Overlay.INTERFACE, "mtu", MTU, "up");
@@ -271,7 +270,7 @@ public final class WireGuard {
     /** Public keys of the peers whose endpoint's name was not resolved in time, the latest last: they are set after the others. */
     private final List<String> slow = new ArrayList<>();
     private final LongSupplier clock;
-    private final InterfaceOwner owner = new InterfaceOwner(this::run, this::derivedKey);
+    private final InterfaceOwner owner;
     private final Property tunnel = new Property("private key or port");
     private final Property address = new Property("address");
     private final Property frame = new Property("MTU");
@@ -294,6 +293,7 @@ public final class WireGuard {
         this.keyFile = keyFile;
         this.commands = commands;
         this.clock = clock;
+        this.owner = new InterfaceOwner(this::run, this::ownKey, clock);
     }
 
     /** Public key of this machine; the private key is created on the first call (0600) and never leaves the file. */
@@ -318,6 +318,16 @@ public final class WireGuard {
         return key;
     }
 
+    /** The same, with a failure that names the file. */
+    private String ownKey() throws IOException, InterruptedException {
+
+        try {
+            return derivedKey();
+        } catch (IOException e) {
+            throw new IOException("the private key file " + keyFile + " of this machine cannot be used (" + e + ")", e);
+        }
+    }
+
     /**
      * Brings the interface to: address {@code self}, listen port, and exactly these peers. An existing interface that is not the mesh's, or that cannot be read, is left as it
      * is, peers included: only the guard route is installed, and the call fails until the name is free. The guard route comes first, at each call: a machine whose interface was
@@ -339,7 +349,7 @@ public final class WireGuard {
     public synchronized void apply(final String self, final int port, final List<Peer> peers) throws IOException, InterruptedException {
 
         final Failures failures = new Failures();
-        final boolean known = inMesh(self);
+        final boolean known = InterfaceOwner.inMesh(self);
         if (!known) failures.add(new IOException("mesh address of this machine refused, not an address of " + Overlay.SUBNET + ": only the guard route and the removals are done"));
         final boolean guarded = failures.attempt(this::guardFirst) && known;
         final Link link = readLink(failures);
@@ -349,8 +359,10 @@ public final class WireGuard {
         } else if (!isMesh(failures, link, port)) {
             ready = false;
         } else {
-            removeOthers(failures, peers);
-            ready = guarded && link.presence() == Presence.PRESENT;
+            final List<String> others = others(failures, peers);
+            final boolean same = stillThere(failures, link);
+            if (same) remove(failures, others);
+            ready = same && guarded && link.presence() == Presence.PRESENT;
             if (ready) repair(failures, link.output(), self, port);
         }
         if (ready) setPeers(failures, peers.stream().filter(WireGuard::usable).toList());
@@ -359,12 +371,11 @@ public final class WireGuard {
 
     private Link readLink(final Failures failures) throws InterruptedException {
 
-        final List<String> show = List.of("ip", LINK, SHOW, Overlay.INTERFACE);
         try {
-            final Result result = commands.execute(show, "");
+            final Result result = commands.execute(SHOW_LINK, "");
             if (result.status() == 0) return new Link(Presence.PRESENT, result.output());
             if (result.output().contains(ABSENT)) return new Link(Presence.ABSENT, "");
-            throw new IOException(described(show) + " : " + result.output().trim());
+            throw new IOException(described(SHOW_LINK) + " : " + result.output().trim());
         } catch (IOException e) {
             failures.add(e);
             return new Link(Presence.UNKNOWN, "");
@@ -375,8 +386,9 @@ public final class WireGuard {
     private boolean isMesh(final Failures failures, final Link link, final int port) throws InterruptedException {
 
         try {
-            if (owner.isMesh(link.output(), port)) return true;
-            failures.add(new IOException(FOREIGN));
+            final InterfaceOwner.Verdict verdict = owner.verdict(link.output(), port);
+            if (verdict == InterfaceOwner.Verdict.MESH) return true;
+            failures.add(new IOException(verdict == InterfaceOwner.Verdict.EMPTY ? EMPTY : FOREIGN));
         } catch (IOException e) {
             failures.add(new IOException(UNKNOWN_OWNER + e.getMessage(), e));
         }
@@ -385,7 +397,11 @@ public final class WireGuard {
 
     private void create(final String self, final int port) throws IOException, InterruptedException {
 
-        for (List<String> c : createCommands(self, keyFile.toString(), port)) run(c);
+        final List<List<String>> all = createCommands(self, keyFile.toString(), port);
+        run(all.get(0));
+        final Result created = commands.execute(SHOW_LINK, "");
+        owner.created(created.status() == 0 ? created.output() : ""); // if a later command fails, the next call finishes the work at once
+        for (List<String> c : all.subList(1, all.size())) run(c);
     }
 
     private static boolean usable(final Peer p) {
@@ -393,19 +409,32 @@ public final class WireGuard {
         return Overlay.validKey(p.publicKey()) && p.overlay() != null;
     }
 
-    private static boolean inMesh(final String address) {
-
-        return address != null && MESH.matcher(address).matches();
-    }
-
-    private void removeOthers(final Failures failures, final List<Peer> peers) throws InterruptedException {
+    /** The keys of the peers that must go. */
+    private List<String> others(final Failures failures, final List<Peer> peers) throws InterruptedException {
 
         final Set<String> want = peers.stream().filter(WireGuard::usable).map(Peer::publicKey).collect(Collectors.toSet());
-        failures.attempt(() -> {
-            for (String k : run(reading("peers")).split("\\s+")) {
-                if (!k.isBlank() && !want.contains(k)) failures.attempt(() -> run(List.of("wg", SET, Overlay.INTERFACE, PEER, k, "remove")));
-            }
-        });
+        final List<String> others = new ArrayList<>();
+        failures.attempt(() -> Stream.of(run(InterfaceOwner.property("peers")).split("\\s+")).filter(k -> !k.isBlank() && !want.contains(k)).forEach(others::add));
+        return others;
+    }
+
+    private void remove(final Failures failures, final List<String> keys) throws InterruptedException {
+
+        for (String k : keys) failures.attempt(() -> run(List.of("wg", SET, Overlay.INTERFACE, PEER, k, "remove")));
+    }
+
+    /**
+     * Whether the interface is still the one that was looked at, just before the first change: the commands take a name, and another interface may have it by now. What
+     * remains is the time of the changes themselves. An interface whose link could not be read was recognised by its key or its address: there is no index to compare.
+     */
+    private boolean stillThere(final Failures failures, final Link link) throws InterruptedException {
+
+        if (link.presence() == Presence.UNKNOWN) return true;
+        final Link now = readLink(failures);
+        if (now.presence() == Presence.UNKNOWN) return false; // the failure is told
+        if (now.presence() == Presence.PRESENT && InterfaceOwner.index(now.output()).equals(InterfaceOwner.index(link.output()))) return true;
+        failures.add(new IOException(REPLACED));
+        return false;
     }
 
     /**
@@ -439,7 +468,7 @@ public final class WireGuard {
     private String withoutEndpoint(final Peer p, final String reason) throws InterruptedException {
 
         final String peer = PEER + " " + p.id() + " of the mesh ";
-        if (p.endpoint() == null || p.endpoint().isBlank() || !inMesh(p.overlay())) return peer + "not set: " + reason;
+        if (p.endpoint() == null || p.endpoint().isBlank() || !InterfaceOwner.inMesh(p.overlay())) return peer + "not set: " + reason;
         try {
             run(peerCommand(new Peer(p.id(), p.publicKey(), null, p.overlay())));
             return peer + "set without its endpoint: " + reason;
@@ -479,7 +508,7 @@ public final class WireGuard {
     /** The command of a peer whose mesh address and endpoint can be given to {@code wg}: the endpoint comes from what another machine declared, and is not quoted in the refusal. */
     private static List<String> checked(final Peer p) throws IOException {
 
-        if (!inMesh(p.overlay())) throw new IOException("its mesh address is not an address of " + Overlay.SUBNET);
+        if (!InterfaceOwner.inMesh(p.overlay())) throw new IOException("its mesh address is not an address of " + Overlay.SUBNET);
         final String endpoint = p.endpoint();
         if (endpoint != null && !endpoint.isBlank()) {
             final int colon = endpoint.lastIndexOf(':');
@@ -550,40 +579,22 @@ public final class WireGuard {
 
     private void repairTunnel(final int port) throws IOException, InterruptedException {
 
-        final boolean ownKey = derivedKey().equals(run(reading("public-key")).strip());
-        final String listening = run(reading("listen-port")).strip();
+        final boolean ownKey = ownKey().equals(run(InterfaceOwner.property("public-key")).strip());
+        final String listening = run(InterfaceOwner.property("listen-port")).strip();
         tunnel.settle(ownKey && listening.equals(String.valueOf(port)), () -> run(keyCommand(keyFile.toString(), port)), () -> Overlay.INTERFACE
                 + (ownKey ? "" : " had another private key and") + " listened on port " + listening + (ownKey ? " instead of " + port : "") + REPAIRED);
     }
 
     private void repairAddress(final String self) throws IOException, InterruptedException {
 
-        final List<String> addresses = addresses(run(SHOW_ADDRESSES));
-        address.settle(addresses.equals(List.of(self + PREFIX)), () -> {
+        final List<String> addresses = InterfaceOwner.addresses(run(InterfaceOwner.SHOW_IPV4));
+        address.settle(addresses.equals(List.of(self + InterfaceOwner.PREFIX)), () -> {
             run(List.of("ip", "-4", ADDR, "flush", DEV, Overlay.INTERFACE)); // before the addition: removing a first address also removes the later ones of its range
             run(addressCommand(self));
-        }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + PREFIX + REPAIRED);
+        }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + InterfaceOwner.PREFIX + REPAIRED);
     }
 
     // ---------- pure functions (tested)
-
-    /** The command that reads a property of the interface. */
-    static List<String> reading(final String property) {
-
-        return List.of("wg", SHOW, Overlay.INTERFACE, property);
-    }
-
-    /** The IPv4 addresses, with their prefix length, in the output of {@link #SHOW_ADDRESSES}. */
-    static List<String> addresses(final String output) {
-
-        return INET.matcher(output).results().map(m -> m.group(1)).toList();
-    }
-
-    /** Whether an address with its prefix length is one that {@link #apply} gives to the interface. */
-    static boolean meshAddress(final String address) {
-
-        return address.endsWith(PREFIX) && inMesh(address.substring(0, address.length() - PREFIX.length()));
-    }
 
     /**
      * The guard route: the range the interface routes, unreachable by any other way. Not bound to the interface, so it stays when the interface goes down or is deleted;
@@ -613,7 +624,7 @@ public final class WireGuard {
 
     private static List<String> addressCommand(final String self) {
 
-        return List.of("ip", ADDR, "add", self + PREFIX, DEV, Overlay.INTERFACE);
+        return List.of("ip", ADDR, "add", self + InterfaceOwner.PREFIX, DEV, Overlay.INTERFACE);
     }
 
     /** A peer: only its mesh address is routed to it ({@code allowed-ips} as /32), keepalive to traverse NATs. */

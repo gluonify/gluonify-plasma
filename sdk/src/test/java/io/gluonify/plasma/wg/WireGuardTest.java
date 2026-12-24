@@ -11,6 +11,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
@@ -30,6 +31,8 @@ class WireGuardTest {
     private static final String PEERS = "wg show wg0 peers";
     private static final String PORT = "wg show wg0 listen-port";
     private static final String ADDRESS = "ip -4 addr show dev wg0";
+    private static final String ANY_ADDRESS = "ip addr show dev wg0";
+    private static final String CREATE = "ip link add wg0 type wireguard";
     private static final String BRING_UP = "ip link set wg0 mtu 1380 up";
     private static final String SET_KEY = "wg set wg0 private-key wg.key listen-port 51820";
     private static final String OWN_KEY = "wg pubkey";
@@ -43,7 +46,8 @@ class WireGuardTest {
     private static final String OTHER_KEY = "B".repeat(43) + "=";
     private static final String ADDRESSES_10_88 = "    inet 10.88.0.1/24 scope global wg0\n";
     /** All that may be run beside an interface that is not the mesh's: readings, and the guard route. */
-    private static final Set<String> HARMLESS = Set.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, PEERS);
+    private static final Set<String> HARMLESS = Set.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, ANY_ADDRESS, PEERS);
+    private static final String MESH_ADDRESS = "    inet 10.77.0.9/16 scope global wg0\n";
 
     @TempDir Path dir;
 
@@ -54,6 +58,9 @@ class WireGuardTest {
     private String flags = FLAGS_UP;
     private String key = KEY;
     private int index = 7;
+    private String inet6 = "";
+    /** What another program does just after a command. */
+    private Consumer<String> after = line -> { };
     private String peers = "";
     private long now;
     private String linkFailure = "Device \"wg0\" does not exist.\n";
@@ -70,6 +77,7 @@ class WireGuardTest {
             case PEERS -> peers;
             case PORT -> listening + "\n";
             case ADDRESS -> "7: wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN group default qlen 1000\n" + inet;
+            case ANY_ADDRESS -> inet + inet6;
             default -> "";
         };
     }
@@ -126,14 +134,16 @@ class WireGuardTest {
             final String line = String.join(" ", command).replace(dir + "/", "");
             calls.add(line);
             final boolean fails = List.of(failing).stream().anyMatch(line::startsWith);
-            if (!fails) return new WireGuard.Result(0, answer(line));
+            final String shown = answer(line);
+            after.accept(line);
+            if (!fails) return new WireGuard.Result(0, shown);
             return line.equals(SHOW) ? new WireGuard.Result(1, linkFailure) : new WireGuard.Result(2, "RTNETLINK answers: Operation not permitted\n");
         }, () -> now);
     }
 
     @Test void theGuardRouteComesBeforeTheInterface() throws Exception {
         machine(SHOW).apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, "ip link add wg0 type wireguard", "wg set wg0 private-key wg.key listen-port 51820", "ip addr add 10.77.0.2/16 dev wg0",
+        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, "wg set wg0 private-key wg.key listen-port 51820", "ip addr add 10.77.0.2/16 dev wg0",
                 "ip link set wg0 mtu 1380 up"), calls);
     }
 
@@ -141,18 +151,18 @@ class WireGuardTest {
         final WireGuard wg = machine();
         wg.apply("10.77.0.2", 51820, List.of());
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, GUARD, SHOW, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls, "created by an earlier version, or removed by hand");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, GUARD, SHOW, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls, "created by an earlier version, or removed by hand");
     }
 
     @Test void anInterfaceUpAndRightIsOnlyRead() throws Exception {
         assertEquals(List.of(), logged(machine()), "no line at each call");
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls);
     }
 
     @Test void anInterfaceDownIsBroughtUp() throws Exception {
         flags = FLAGS_DOWN;
         assertEquals(List.of("wg0 was down: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
     }
 
     @Test void aCarrierWithoutTheUpFlagIsDown() throws Exception {
@@ -164,13 +174,13 @@ class WireGuardTest {
     @Test void anotherAddressIsReplaced() throws Exception {
         inet = "    inet 10.77.0.9/16 scope global wg0\n    inet 10.77.0.2/16 scope global secondary wg0\n";
         assertEquals(List.of("wg0 had the address [10.77.0.9/16, 10.77.0.2/16] instead of 10.77.0.2/16: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, FLUSH, ADD), calls, "removed first: the kernel removes the later ones with the first");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, FLUSH, ADD), calls, "removed first: the kernel removes the later ones with the first");
     }
 
     @Test void anotherListenPortIsReplaced() throws Exception {
         listening = "40000";
         assertEquals(List.of("wg0 listened on port 40000 instead of 51820: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
     }
 
     @Test void anotherPrivateKeyIsReplacedAndNeverLogged() throws Exception {
@@ -179,7 +189,7 @@ class WireGuardTest {
             calls.clear();
             final List<String> lines = logged(machine());
             assertEquals(List.of("wg0 had another private key and listened on port 51820: repaired"), lines);
-            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
         }
     }
 
@@ -188,7 +198,7 @@ class WireGuardTest {
             mtu = other;
             calls.clear();
             assertEquals(List.of("wg0 had another MTU than 1380: repaired"), logged(machine()));
-            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
         }
     }
 
@@ -384,13 +394,13 @@ class WireGuardTest {
     }
 
     @Test void anInterruptedCreationIsFinished() throws Exception {
-        flags = FLAGS_DOWN;
-        mtu = "1420";
-        key = "(none)";
-        listening = "0";
-        inet = "";
-        machine().apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, PEERS, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
+        emptyInterface();
+        final WireGuard wg = machine();
+        assertFalse(attempt(wg, "10.77.0.2"));
+        now += InterfaceOwner.EMPTY_MS;
+        calls.clear();
+        wg.apply("10.77.0.2", 51820, List.of());
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
     }
 
     @Test void noTunnelWithoutTheGuardRoute() {
@@ -473,7 +483,7 @@ class WireGuardTest {
         final WireGuard wg = machine("ip route");
         final List<WireGuard.Peer> wanted = List.of(peer(1, null), peer(2, null));
         final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, wanted));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, removal(0)), calls, "not repaired, no peer added");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, removal(0)), calls, "not repaired, no peer added");
         assertTrue(e.getMessage().contains("an existing one is left as it was"), e.getMessage());
     }
 
@@ -585,7 +595,7 @@ class WireGuardTest {
         final WireGuard wg = machine();
         final IOException e = assertThrows(IOException.class, () -> wg.apply(self, 51820, List.of(peer(1, null), peer(2, null))));
         assertTrue(e.getMessage().startsWith("mesh address of this machine refused"), e.getMessage());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, removal(0)), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, removal(0)), calls);
     }
 
     @Test void aPeerNeverGetsMoreThanItsMeshAddress() {
@@ -608,7 +618,7 @@ class WireGuardTest {
     private void assertNothingTouched() {
 
         assertTrue(HARMLESS.containsAll(calls), calls.toString());
-        assertEquals(GUARD, calls.get(0), "the mesh range stays blocked");
+        assertEquals(GUARD, calls.get(0), "the guard route is still asked for");
     }
 
     @Test void anInterfaceThatIsNotTheMeshIsLeftAsItIs() {
@@ -629,12 +639,11 @@ class WireGuardTest {
     }
 
     @Test void aForeignInterfaceThatLooksLikeTheMeshInPartIsLeftAsItIs() {
-        final String mesh = "    inet 10.77.0.9/16 scope global wg0\n";
         final String[][] foreign = { // key, port, addresses, peers
-            {OTHER_KEY, "51999", mesh, ""}, {OTHER_KEY, "51820", ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "    inet 10.88.0.1/16 scope global wg0\n", ""},
+            {OTHER_KEY, "51999", MESH_ADDRESS, ""}, {OTHER_KEY, "51820", ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "    inet 10.88.0.1/16 scope global wg0\n", ""},
             {OTHER_KEY, "51820", "    inet 10.77.0.1/24 scope global wg0\n", ""},
-            {OTHER_KEY, "51820", mesh + ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "", ""}, {OTHER_KEY, "0", "", ""},
-            {"(none)", "0", ADDRESSES_10_88, ""}, {"(none)", "51999", "", ""}, {"(none)", "0", "", key(5)}};
+            {OTHER_KEY, "51820", MESH_ADDRESS + ADDRESSES_10_88, ""}, {OTHER_KEY, "51820", "", ""}, {OTHER_KEY, "0", "", ""},
+            {"(none)", "0", ADDRESSES_10_88, ""}, {"(none)", "51999", "", ""}, {"(none)", "0", MESH_ADDRESS, ""}, {"(none)", "0", "", key(5)}};
         for (String[] f : foreign) {
             key = f[0];
             listening = f[1];
@@ -659,7 +668,7 @@ class WireGuardTest {
         there[0] = false;
         calls.clear();
         assertTrue(attempt(wg, "10.77.0.2"));
-        assertEquals(List.of(GUARD, SHOW, "ip link add wg0 type wireguard", SET_KEY, ADD, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, CREATE, SHOW, SET_KEY, ADD, BRING_UP), calls);
     }
 
     @Test void aForeignInterfaceIsLeftAsItIsWithoutTheGuardRouteOrAnAddressToo() {
@@ -706,13 +715,161 @@ class WireGuardTest {
             calls.clear();
             final WireGuard wg = machine(unreadable);
             final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage();
-            assertTrue(message.startsWith("the interface wg0 of this machine could not be read") && message.contains("Operation not permitted"), message);
+            assertTrue(message.startsWith("nothing says whether the interface wg0 of this machine is the mesh's") && message.contains("Operation not permitted"), message);
             assertNothingTouched();
         }
         linkFailure = "Cannot open netlink socket\n";
         calls.clear();
         final WireGuard blind = machine(SHOW);
         assertThrows(IOException.class, () -> blind.apply("10.77.0.2", 51820, List.of()));
+        assertNothingTouched();
+    }
+
+    /** What `ip link add` leaves, whoever ran it. */
+    private void emptyInterface() {
+
+        flags = FLAGS_DOWN;
+        mtu = "1420";
+        key = "(none)";
+        listening = "0";
+        inet = "";
+    }
+
+    @Test void anInterfaceSeenBeforeItsOwnerHasConfiguredItIsNeverTaken() {
+        emptyInterface();
+        final WireGuard wg = machine();
+        for (int i = 0; i < 40; i++) { // his tool waits more than three minutes for the name of its endpoint
+            assertFalse(attemptQuietly(wg));
+            now += 5_000;
+        }
+        operatorsVpn();
+        for (int i = 0; i < 100; i++) {
+            assertFalse(attemptQuietly(wg));
+            now += 5_000;
+        }
+        assertNothingTouched();
+    }
+
+    private static boolean attemptQuietly(final WireGuard wg) {
+
+        try {
+            return attempt(wg, "10.77.0.2");
+        } catch (InterruptedException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
+    @Test void anEmptyInterfaceIsSaidWithTheWait() {
+        emptyInterface();
+        final WireGuard wg = machine();
+        final Set<String> messages = new HashSet<>();
+        for (int i = 0; i < 3; i++) messages.add(assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage());
+        assertEquals(1, messages.size(), "logged once by the callers");
+        final String message = messages.iterator().next();
+        assertTrue(message.contains("wg0 that is empty") && message.contains("5 min") && message.contains("ip link del wg0"), message);
+        assertNothingTouched();
+    }
+
+    @Test void theWaitForAnEmptyInterfaceStartsAgainWhenItIsNotTheSameOrWasNotSeenEmpty() {
+        emptyInterface();
+        final WireGuard wg = machine();
+        assertFalse(attemptQuietly(wg));
+        now += InterfaceOwner.EMPTY_MS;
+        index = 8;
+        assertFalse(attemptQuietly(wg), "another one");
+        now += InterfaceOwner.EMPTY_MS;
+        inet = ADDRESSES_10_88;
+        assertFalse(attemptQuietly(wg), "configured");
+        inet = "";
+        assertFalse(attemptQuietly(wg), "empty again, not since long");
+        now += InterfaceOwner.EMPTY_MS - 1;
+        assertFalse(attemptQuietly(wg));
+        assertNothingTouched();
+        now++;
+        assertTrue(attemptQuietly(wg));
+    }
+
+    @Test void anEmptyInterfaceWhoseIndexIsNotKnownIsNotTaken() {
+        emptyInterface();
+        linkFailure = "Cannot open netlink socket\n";
+        final WireGuard wg = machine(SHOW);
+        for (int i = 0; i < 3; i++) {
+            assertFalse(attemptQuietly(wg));
+            now += InterfaceOwner.EMPTY_MS;
+        }
+        assertNothingTouched();
+    }
+
+    @Test void anInterfaceWithAnIpv6AddressIsNotEmpty() {
+        emptyInterface();
+        inet6 = "    inet6 fd00::1/64 scope global\n";
+        final WireGuard wg = machine();
+        for (int i = 0; i < 3; i++) {
+            assertFalse(attemptQuietly(wg));
+            now += InterfaceOwner.EMPTY_MS;
+        }
+        assertNothingTouched();
+    }
+
+    @Test void aCreationThatFailedInThisProcessIsFinishedAtTheNextCall() {
+        emptyInterface();
+        final boolean[] state = {false, true}; // the interface is there; wg fails
+        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+            final String line = String.join(" ", command).replace(dir + "/", "");
+            calls.add(line);
+            if (line.equals(CREATE)) state[0] = true;
+            if (line.equals(SHOW) && !state[0]) return new WireGuard.Result(1, linkFailure);
+            return line.equals(SET_KEY) && state[1] ? new WireGuard.Result(1, "refused") : new WireGuard.Result(0, answer(line));
+        }, () -> now);
+        assertFalse(attemptQuietly(wg));
+        state[1] = false;
+        assertTrue(attemptQuietly(wg), "it knows the interface it created: no wait");
+        assertEquals(1, count(CREATE));
+        assertTrue(calls.contains(BRING_UP), calls.toString());
+    }
+
+    @Test void anInterfaceReplacedWhileItIsReadIsNotTouched() {
+        after = line -> {
+            if (line.equals(PEERS) && index == 7) {
+                index = 8;
+                operatorsVpn();
+            }
+        };
+        final WireGuard wg = machine();
+        final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(1, null)))).getMessage();
+        assertTrue(message.startsWith("the interface wg0 of this machine was removed or replaced"), message);
+        assertFalse(attemptQuietly(wg), "looked at afresh");
+        assertNothingTouched();
+    }
+
+    @Test void anInterfaceThatCanNoLongerBeReadBeforeTheFirstChangeIsNotTouched() {
+        peers = key(5);
+        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+            final String line = String.join(" ", command);
+            calls.add(line);
+            final boolean second = line.equals(SHOW) && count(SHOW) > 1;
+            return second ? new WireGuard.Result(1, "Cannot open netlink socket") : new WireGuard.Result(0, answer(line));
+        }, () -> now);
+        assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(1, null))));
+        assertNothingTouched();
+    }
+
+    @Test void withoutItsKeyFileTheMeshIsRecognisedByItsAddressAndRevokedPeersStillGo() throws Exception {
+        peers = key(0) + "\n" + key(1) + "\n";
+        final WireGuard wg = machine();
+        Files.delete(dir.resolve("wg.key"));
+        final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(1, null)))).getMessage();
+        assertTrue(message.contains("private key file " + dir.resolve("wg.key")), message);
+        assertTrue(calls.contains(removal(0)), calls.toString());
+        assertFalse(calls.contains(SET_KEY), calls.toString());
+    }
+
+    @Test void withoutTheKeyFileAForeignInterfaceIsLeftAsItIsAndTheFileIsNamed() throws Exception {
+        operatorsVpn();
+        final WireGuard wg = machine();
+        Files.delete(dir.resolve("wg.key"));
+        final String message = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of())).getMessage();
+        assertTrue(message.contains("private key file " + dir.resolve("wg.key")), message);
         assertNothingTouched();
     }
 }
