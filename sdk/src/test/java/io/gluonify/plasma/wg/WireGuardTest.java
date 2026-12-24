@@ -8,14 +8,17 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.logging.Handler;
 import java.util.logging.LogRecord;
 import java.util.logging.Logger;
 import java.util.logging.SimpleFormatter;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -134,7 +137,7 @@ class WireGuardTest {
     /** A machine where the commands starting with one of these fail. */
     private WireGuard machine(final String... failing) {
 
-        return new WireGuard(keyFile(), (command, input) -> {
+        return new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command).replace(dir + "/", "");
             calls.add(line);
             final boolean fails = List.of(failing).stream().anyMatch(line::startsWith);
@@ -210,7 +213,7 @@ class WireGuardTest {
         assertEquals(KEY, machine().publicKey());
         final WireGuard failing = machine(OWN_KEY);
         assertTrue(assertThrows(IOException.class, failing::publicKey).getMessage().startsWith("wg pubkey: RTNETLINK"));
-        final WireGuard silent = new WireGuard(keyFile(), (command, input) -> new WireGuard.Result(0, "nonsense"), () -> 0);
+        final WireGuard silent = new WireGuard(keyFile(), (command, input, limit) -> new WireGuard.Result(0, "nonsense"), () -> 0);
         assertEquals("wg pubkey: no public key in the answer", assertThrows(IOException.class, silent::publicKey).getMessage());
     }
 
@@ -235,7 +238,7 @@ class WireGuardTest {
     /** One wg0 for two programs: what each one writes is what both read. */
     private WireGuard owner(final String ownKey, final String ownAddress) {
 
-        return new WireGuard(keyFile(), (command, input) -> {
+        return new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command);
             if (line.equals(OWN_KEY)) return new WireGuard.Result(0, ownKey);
             if (line.contains("private-key")) key = ownKey;
@@ -324,12 +327,12 @@ class WireGuardTest {
     }
 
     @Test void theGuardAloneIsOneCommand() throws Exception {
-        WireGuard.guard((command, input) -> {
+        WireGuard.guard((command, input, limit) -> {
             calls.add(String.join(" ", command));
             return new WireGuard.Result(0, "");
         });
         assertEquals(List.of(GUARD), calls);
-        assertThrows(IOException.class, () -> WireGuard.guard((command, input) -> new WireGuard.Result(2, "refused")));
+        assertThrows(IOException.class, () -> WireGuard.guard((command, input, limit) -> new WireGuard.Result(2, "refused")));
     }
 
     /**
@@ -339,7 +342,7 @@ class WireGuardTest {
     private static WireGuard.Commands table(final List<String> routes, final List<List<String>> states) {
 
         final String replace = "ip route replace ";
-        return (command, input) -> {
+        return (command, input, limit) -> {
             final String line = String.join(" ", command);
             if (line.startsWith(replace)) {
                 final String route = line.substring(replace.length());
@@ -548,10 +551,11 @@ class WireGuardTest {
     @Test void aResolverThatDoesNotAnswerCostsOneWaitPerCall() {
         final List<String> tried = new ArrayList<>();
         final Set<String> without = new HashSet<>();
-        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command);
             if (line.contains(".example:")) {
                 tried.add(line.substring(line.indexOf("endpoint ") + 9));
+                now += limit.toMillis();
                 return WireGuard.execute(List.of("sleep", "30"), "", Duration.ofMillis(50));
             }
             if (line.endsWith("endpoint 192.0.2.1:1")) tried.add("other");
@@ -567,11 +571,114 @@ class WireGuardTest {
         assertEquals(Set.of("C", "D"), without, "both can still open the tunnel from their side");
     }
 
-    @Test void onlyACommandThatResolvesANameMayWaitForASecondNameServer() {
-        assertEquals(WireGuard.NAME_TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, "node.example:51820"))));
-        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, "192.0.2.1:51820"))));
-        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(WireGuard.peerCommand(peer(0, null))));
-        assertEquals(WireGuard.TIMEOUT, WireGuard.limit(List.of("ip", "link", "show", "wg0")));
+    /** The machine of a resolver that takes some time for each name, or never answers those of nowhere.example; the names tried go to the list. */
+    private WireGuard resolving(final long millis, final List<String> tried) {
+
+        return new WireGuard(keyFile(), (command, input, limit) -> {
+            final String line = String.join(" ", command);
+            calls.add(line);
+            if (!line.contains(".example:")) return line.equals(SHOW) && flags.isEmpty() ? new WireGuard.Result(1, linkFailure) : new WireGuard.Result(0, answer(line));
+            tried.add(line.substring(line.indexOf("endpoint ") + 9, line.indexOf(".example:")));
+            final long taken = line.contains("nowhere") ? Long.MAX_VALUE : millis;
+            now += Math.min(taken, limit.toMillis());
+            if (taken > limit.toMillis()) throw new WireGuard.CommandTimeoutException("late");
+            return line.contains("unknown") ? new WireGuard.Result(1, "Name or service not known") : new WireGuard.Result(0, "");
+        }, () -> now);
+    }
+
+    /** What a call says of the peers, or nothing. */
+    private static String said(final WireGuard wg, final List<WireGuard.Peer> wanted) throws Exception {
+
+        try {
+            wg.apply("10.77.0.2", 51820, wanted);
+            return "";
+        } catch (WireGuard.IncompleteMeshException e) {
+            return e.getMessage();
+        }
+    }
+
+    private static List<WireGuard.Peer> named(final String... names) {
+
+        return IntStream.range(0, names.length).mapToObj(i -> peer(i, names[i] + ".example:1")).toList();
+    }
+
+    @Test void theNamesOfACallShareOneBudgetAndTakeTurns() throws Exception {
+        final List<String> tried = new ArrayList<>();
+        final WireGuard wg = resolving(5_000, tried); // a dead first DNS server, a second one that answers
+        final List<WireGuard.Peer> wanted = named("a", "b", "c", "d", "e", "f");
+        peers = String.join("\n", wanted.stream().map(WireGuard.Peer::publicKey).toList());
+        final List<String> said = new ArrayList<>();
+        final List<List<String>> turns = new ArrayList<>();
+        for (int i = 0; i < 6; i++) {
+            final long start = now;
+            tried.clear();
+            calls.clear();
+            said.add(said(wg, wanted));
+            turns.add(List.copyOf(tried));
+            assertTrue(now - start <= 12_000, "call " + i + " took " + (now - start) + " ms");
+            assertEquals(6, set().size(), "each peer is set, those left without their endpoint, which the kernel keeps: " + calls);
+            assertFalse(calls.stream().anyMatch(c -> c.endsWith("remove")), calls.toString());
+        }
+        assertEquals(List.of(List.of("a", "b"), List.of("c", "d"), List.of("e", "f"), List.of("a", "b"), List.of("c", "d"), List.of("e", "f")), turns, "a call starts with the names the last one left");
+        final String late = " of the mesh set without its endpoint: the name of its endpoint, or of another peer's, was not resolved in time";
+        assertEquals(List.of("peer n-2" + late + " (4 peers have a failure)", "peer n-4" + late + " (2 peers have a failure)", "", "", "", ""), said,
+                "a name left for the next call is no failure once it was resolved");
+    }
+
+    @Test void aNameThatIsNeverResolvedTakesItsTurnAndIsSaidWithOneMessage() throws Exception {
+        final List<String> tried = new ArrayList<>();
+        final WireGuard wg = resolving(5_000, tried);
+        final List<WireGuard.Peer> wanted = named("nowhere", "a", "b", "unknown");
+        final List<String> said = new ArrayList<>();
+        for (int i = 0; i < 8; i++) said.add(said(wg, wanted));
+        assertEquals(List.of("nowhere", "a", "b", "unknown", "nowhere", "a", "b", "unknown", "nowhere", "a", "b", "unknown", "nowhere", "a", "b"), tried);
+        assertEquals(1, Set.copyOf(said.subList(1, 8)).size(), "the same failures, tried in this call or not: " + said);
+        assertTrue(said.get(7).startsWith("peer n-0 of the mesh set without its endpoint: ") && said.get(7).endsWith("(2 peers have a failure)"), said.get(7));
+    }
+
+    @Test void theReasonOfAFailureIsKeptWhileItsNameWaits() throws Exception {
+        final WireGuard wg = resolving(5_000, new ArrayList<>());
+        final List<WireGuard.Peer> wanted = named("unknown", "a", "b", "c");
+        final List<String> said = new ArrayList<>();
+        for (int i = 0; i < 4; i++) said.add(said(wg, wanted));
+        assertTrue(said.get(1).endsWith("Name or service not known"), said.get(1));
+        assertEquals(1, Set.copyOf(said.subList(1, 4)).size(), said.toString());
+    }
+
+    @Test void aPeerLeftForTheNextCallThatCannotBeSetIsSaid() throws Exception {
+        final List<String> failing = new ArrayList<>();
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
+            final String line = String.join(" ", command);
+            if (line.contains(".example:")) now += 5_000;
+            return failing.stream().anyMatch(line::endsWith) ? new WireGuard.Result(1, "refused") : new WireGuard.Result(0, answer(line));
+        }, () -> now);
+        final List<WireGuard.Peer> wanted = named("a", "b", "c");
+        said(wg, wanted);
+        assertEquals("", said(wg, wanted), "c, then a: all were resolved");
+        failing.add("persistent-keepalive 25");
+        assertEquals("peer n-0 of the mesh not set: wg set wg0 peer … allowed-ips 10.77.0.10/32 persistent-keepalive 25 : refused", said(wg, wanted), "b and c resolved, a left");
+    }
+
+    @Test void aCreatedInterfaceKnowsNoEndpoint() throws Exception {
+        final WireGuard wg = resolving(5_000, new ArrayList<>());
+        final List<WireGuard.Peer> wanted = named("a", "b", "c");
+        said(wg, wanted);
+        assertEquals("", said(wg, wanted));
+        flags = ""; // deleted by hand
+        assertTrue(said(wg, wanted).startsWith("peer n-2 of the mesh set without its endpoint: "), "no longer known by the kernel");
+    }
+
+    @Test void onlyACommandThatResolvesANameMayWaitForASecondNameServer() throws Exception {
+        final Map<String, Duration> limits = new HashMap<>();
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
+            final String line = String.join(" ", command);
+            limits.put(line.substring(line.lastIndexOf(' ') + 1), limit);
+            return new WireGuard.Result(0, answer(line));
+        }, () -> now);
+        wg.apply("10.77.0.2", 51820, List.of(peer(0, "node.example:51820"), peer(1, "192.0.2.1:51820"), peer(2, null)));
+        assertEquals(WireGuard.NAMES_BUDGET, limits.remove("node.example:51820"));
+        assertEquals(Set.of(WireGuard.TIMEOUT), Set.copyOf(limits.values()), limits.toString());
+        assertTrue(limits.keySet().containsAll(List.of("192.0.2.1:51820", "25", "wg0")), limits.toString());
     }
 
     @Test void aCommandThatDoesNotEndIsStopped() {
@@ -661,7 +768,7 @@ class WireGuardTest {
     @Test void theMeshComesByItselfOnceTheNameIsFree() throws Exception {
         operatorsVpn();
         final boolean[] there = {true};
-        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command).replace(dir + "/", "");
             calls.add(line);
             return line.equals(SHOW) && !there[0] ? new WireGuard.Result(1, linkFailure) : new WireGuard.Result(0, answer(line));
@@ -887,7 +994,7 @@ class WireGuardTest {
     @Test void aCreationThatFailedInThisProcessIsFinishedAtTheNextCall() {
         emptyInterface();
         final boolean[] state = {false, true}; // the interface is there; wg fails
-        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command).replace(dir + "/", "");
             calls.add(line);
             if (line.equals(CREATE)) state[0] = true;
@@ -917,7 +1024,7 @@ class WireGuardTest {
 
     @Test void anInterfaceThatCanNoLongerBeReadBeforeTheFirstChangeIsNotTouched() {
         peers = key(5);
-        final WireGuard wg = new WireGuard(keyFile(), (command, input) -> {
+        final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command);
             calls.add(line);
             final boolean second = line.equals(SHOW) && count(SHOW) > 1;
