@@ -6,7 +6,9 @@ import io.gluonify.plasma.crystallon.InlineRenderRequest;
 import io.gluonify.plasma.crystallon.RenderRequest;
 import io.gluonify.plasma.services.Endpoint;
 import io.gluonify.plasma.services.GluonifyServices;
+import io.gluonify.plasma.services.http.BoundedExchange;
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -185,8 +187,8 @@ public final class CrystallonClient {
     }
 
     private RenderedPdf renderPdf(final String pathAndQuery, final Object request) {
-        final HttpResponse<BoundedBody.Body> response = post(pathAndQuery, "application/pdf", request);
-        final int status = response.statusCode();
+        final Answer response = post(pathAndQuery, "application/pdf", request);
+        final int status = response.head().statusCode();
         final BoundedBody.Body body = response.body();
         if (status / 100 != 2) {
             throw failure(status, body);
@@ -198,12 +200,12 @@ public final class CrystallonClient {
         if (pdf.length < 4 || pdf[0] != '%' || pdf[1] != 'P' || pdf[2] != 'D' || pdf[3] != 'F') {
             throw new CrystallonException(status, null, "Crystallon did not return a PDF", null);
         }
-        return new RenderedPdf(pdf, intHeader(response, PAGES_HEADER), intHeader(response, WARNINGS_HEADER), pdfa(response).orElse(null));
+        return new RenderedPdf(pdf, intHeader(response.head(), PAGES_HEADER), intHeader(response.head(), WARNINGS_HEADER), pdfa(response.head()).orElse(null));
     }
 
     private Check check(final String pathAndQuery, final Object request) {
-        final HttpResponse<BoundedBody.Body> response = post(pathAndQuery, "application/json", request);
-        final int status = response.statusCode();
+        final Answer response = post(pathAndQuery, "application/json", request);
+        final int status = response.head().statusCode();
         final BoundedBody.Body body = response.body();
         if (status / 100 != 2) {
             throw failure(status, body);
@@ -220,7 +222,11 @@ public final class CrystallonClient {
         throw new CrystallonException(status, null, "The validation answer of Crystallon is not readable", null);
     }
 
-    private HttpResponse<BoundedBody.Body> post(final String pathAndQuery, final String accept, final Object requestBody) {
+    /** An answer whose body has been read: its status and headers, and the body. */
+    private record Answer(HttpResponse<?> head, BoundedBody.Body body) {
+    }
+
+    private Answer post(final String pathAndQuery, final String accept, final Object requestBody) {
         final byte[] payload = json.write(requestBody);
         final HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(base + pathAndQuery)).timeout(timeout)
                 .header("Content-Type", "application/json").header("Accept", accept)
@@ -235,7 +241,9 @@ public final class CrystallonClient {
             }
         }
         try {
-            return http().send(request.build(), BoundedBody.handler(maxPdfBytes));
+            final long started = System.nanoTime();
+            final HttpResponse<InputStream> response = http().send(request.build(), HttpResponse.BodyHandlers.ofInputStream());
+            return new Answer(response, BoundedExchange.read(response, started, in -> BoundedBody.read(response, in, maxPdfBytes)));
         }
         catch (final HttpTimeoutException e) {
             throw new CrystallonException(0, null, "Crystallon did not answer within " + timeout, null, e);

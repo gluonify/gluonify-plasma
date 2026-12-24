@@ -1,6 +1,6 @@
 package io.gluonify.plasma.services.internal;
 
-import java.io.ByteArrayOutputStream;
+import io.gluonify.plasma.services.http.BoundedExchange;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.URI;
@@ -197,11 +197,13 @@ public final class Http {
         return j.toString();
     }
 
-    private static Response send(final HttpClient http, final HttpRequest req) throws IOException, InterruptedException {
+    /** The answer, its body included, within the timeout of the request. Through {@code send}: an application may give its own client, which wraps that method. */
+    static Response send(final HttpClient http, final HttpRequest req) throws IOException, InterruptedException {
+        final long started = System.nanoTime();
         final HttpResponse<InputStream> r = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        final byte[] body;
-        try (InputStream in = r.body()) {
-            body = readBounded(in);
+        final byte[] body = BoundedExchange.read(r, started, in -> in.readNBytes(MAX_BODY + 1));
+        if (body.length > MAX_BODY) {
+            throw new IOException("response larger than " + MAX_BODY + " bytes");
         }
         Map<String, Object> json = null;
         try {
@@ -211,18 +213,5 @@ public final class Http {
             // not JSON (proxy page...): the status alone
         }
         return new Response(r.statusCode(), json);
-    }
-
-    private static byte[] readBounded(final InputStream in) throws IOException {
-        final ByteArrayOutputStream out = new ByteArrayOutputStream();
-        final byte[] buf = new byte[8192];
-        int n;
-        while ((n = in.read(buf)) > 0) {
-            if (out.size() + n > MAX_BODY) {
-                throw new IOException("response larger than " + MAX_BODY + " bytes");
-            }
-            out.write(buf, 0, n);
-        }
-        return out.toByteArray();
     }
 }

@@ -12,16 +12,21 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -121,6 +126,33 @@ class HttpGapsTest {
         serve(200, new byte[Http.MAX_BODY + 1]);
         final IOException e = assertThrows(IOException.class, () -> Http.getJson(Http.client(null), plainUri()));
         assertTrue(e.getMessage().contains("response larger than"), e.getMessage());
+    }
+
+    @RepeatedTest(5)
+    void anAnswerThatStallsAfterItsHeadersEndsAtTheTimeout() throws Exception {
+        final CountDownLatch end = new CountDownLatch(1);
+        plain = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        plain.createContext("/", ex -> {
+            ex.sendResponseHeaders(200, 100);
+            ex.getResponseBody().write('{');
+            ex.getResponseBody().flush();
+            try {
+                end.await(60, TimeUnit.SECONDS);
+            }
+            catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            ex.close();
+        });
+        plain.start();
+        final HttpRequest request = HttpRequest.newBuilder(plainUri()).timeout(Duration.ofMillis(400)).build();
+        final HttpClient client = Http.client(null);
+        try {
+            assertTimeoutPreemptively(Duration.ofSeconds(15), () -> assertThrows(HttpTimeoutException.class, () -> Http.send(client, request)));
+        }
+        finally {
+            end.countDown();
+        }
     }
 
     // --- extra certificate authority ---

@@ -1,23 +1,22 @@
 package io.gluonify.plasma.crystallon.client;
 
-import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.http.HttpResponse;
-import java.nio.ByteBuffer;
 import java.util.Arrays;
-import java.util.List;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CompletionStage;
-import java.util.concurrent.Flow;
 
 /**
  * Bounded in-memory response body: a response that is too large is never kept whole (neither announced by {@code Content-Length}, nor
- * sent in chunks); reading stops and the connection is cut. The request timeout covers the complete reading of the body.
+ * sent in chunks); reading stops and the connection is cut. The deadline is the caller's ({@code BoundedExchange}).
  */
 final class BoundedBody {
     /** An error body larger than this is ignored (it is not an {@code ErrorBody}). */
     static final long ERROR_LIMIT = 64L * 1024;
 
-    private static final byte[] EMPTY = new byte[0];
+    /** One byte less than the largest array of the JVM: a larger body does not fit in memory, whatever the limit. */
+    private static final int MAX_ARRAY = Integer.MAX_VALUE - 9;
+
+    private static final Body TOO_LARGE = new Body(new byte[0], true);
 
     /** @param bytes the body (empty if {@code tooLarge}) @param tooLarge the body exceeded the limit */
     record Body(byte[] bytes, boolean tooLarge) {
@@ -44,74 +43,23 @@ final class BoundedBody {
     private BoundedBody() {
     }
 
-    static HttpResponse.BodyHandler<Body> handler(final long pdfLimit) {
-        return info -> {
-            final long limit = info.statusCode() / 100 == 2 ? pdfLimit : ERROR_LIMIT;
-            if (info.headers().firstValueAsLong("Content-Length").orElse(-1) > limit) {
-                return HttpResponse.BodySubscribers.replacing(new Body(EMPTY, true));
-            }
-            return new Limited(limit);
-        };
-    }
+    /**
+     * Reads the body of an answer, up to the limit of its status.
+     *
+     * @param answer   the answer
+     * @param in       its body
+     * @param pdfLimit the limit of a 2xx answer; any other has {@link #ERROR_LIMIT}
+     * @return the body, or one marked too large, without its bytes
+     * @throws IOException the body cannot be read
+     */
+    static Body read(final HttpResponse<?> answer, final InputStream in, final long pdfLimit) throws IOException {
 
-    private static final class Limited implements HttpResponse.BodySubscriber<Body> {
-        private final long limit;
-        private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
-        private final CompletableFuture<Body> result = new CompletableFuture<>();
-        private Flow.Subscription subscription;
-        private boolean done;
-
-        Limited(final long limit) {
-            this.limit = limit;
+        final long limit = answer.statusCode() / 100 == 2 ? pdfLimit : ERROR_LIMIT;
+        if (answer.headers().firstValueAsLong("Content-Length").orElse(-1) > limit) {
+            return TOO_LARGE;
         }
-
-        @Override
-        public CompletionStage<Body> getBody() {
-            return result;
-        }
-
-        @Override
-        public void onSubscribe(final Flow.Subscription subscription) {
-            if (this.subscription != null) {
-                subscription.cancel();
-                return;
-            }
-            this.subscription = subscription;
-            subscription.request(Long.MAX_VALUE);
-        }
-
-        @Override
-        public void onNext(final List<ByteBuffer> items) {
-            if (done) {
-                return;
-            }
-            for (final ByteBuffer item : items) {
-                if (buffer.size() + (long) item.remaining() > limit) {
-                    done = true;
-                    subscription.cancel();
-                    result.complete(new Body(EMPTY, true));
-                    return;
-                }
-                final byte[] chunk = new byte[item.remaining()];
-                item.get(chunk);
-                buffer.write(chunk, 0, chunk.length);
-            }
-        }
-
-        @Override
-        public void onError(final Throwable error) {
-            if (!done) {
-                done = true;
-                result.completeExceptionally(error);
-            }
-        }
-
-        @Override
-        public void onComplete() {
-            if (!done) {
-                done = true;
-                result.complete(new Body(buffer.toByteArray(), false));
-            }
-        }
+        final int most = (int) Math.min(limit, MAX_ARRAY) + 1;
+        final byte[] bytes = in.readNBytes(most);
+        return bytes.length == most ? TOO_LARGE : new Body(bytes, false);
     }
 }

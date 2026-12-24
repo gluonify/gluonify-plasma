@@ -35,4 +35,14 @@ class BoundedBodyTest {
 
         assertTrue(new BoundedBody.Body(new byte[] {7, 7, 7}, true).toString().contains("bytes=3 bytes, tooLarge=true"));
     }
+
+    @Test
+    void aBodyIsNeverEqualToSomethingElse() {
+
+        final Object other = "text";
+        final Object none = null;
+        final BoundedBody.Body body = new BoundedBody.Body(new byte[] {1}, false);
+        assertNotEquals(body, other);
+        assertNotEquals(body, none);
+    }
 }
