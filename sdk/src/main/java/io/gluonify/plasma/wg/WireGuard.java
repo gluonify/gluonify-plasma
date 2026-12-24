@@ -25,7 +25,6 @@ import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
-import java.util.stream.Stream;
 
 /**
  * Management of a machine's WireGuard interface (Linux kernel, {@code ip} and {@code wg} tools of wireguard-tools): local key, interface, address, peers. Idempotent:
@@ -58,7 +57,8 @@ public final class WireGuard {
             + " this machine has no mesh until that can be told. If it is not the mesh's, rename it or remove it. Cause: ";
     private static final String REPLACED = "the interface " + Overlay.INTERFACE + " of this machine was removed or replaced while it was read: nothing is changed on it, and the next call looks"
             + " at it again";
-    private static final String UNRESOLVED = "the name of its endpoint, or of another peer's, was not resolved in time";
+    private static final String UNRESOLVED = "the name of its endpoint was not resolved in time";
+    private static final String WAITING = "the name of its endpoint waits for its turn, at one of the next calls";
     private static final String NO_FAILURE = "";
     private static final String DEV = "dev";
     private static final String SET = "set";
@@ -84,7 +84,7 @@ public final class WireGuard {
      * call starts with the others. By itself {@code wg} would try again for more than a minute ({@link #NO_RETRY}).
      */
     static final Duration NAMES_BUDGET = Duration.ofSeconds(12);
-    /** What must be left of {@link #NAMES_BUDGET} to try one more name: the 5 s of a dead first DNS server and the answer of the second. With less it waits for the next call. */
+    /** What must be left of {@link #NAMES_BUDGET} to try one more name: the 5 s of a dead first DNS server and 1 s for the answer of the second. With less it waits for the next call. */
     static final Duration NAME_MINIMUM = Duration.ofSeconds(6);
     /** Variable of {@code wg}: how many times it tries again a name that cannot be resolved for now (15 by default). The next call of {@link #apply} is the retry. */
     private static final String NO_RETRY = "WG_ENDPOINT_RESOLUTION_RETRIES";
@@ -250,15 +250,31 @@ public final class WireGuard {
             all.add(failure);
         }
 
-        /** Throws the only failure as it is, or several as one whose message has them all, the same line once. */
+        /** Throws the only failure as it is, or several as one whose message has them all, the same line once, and their number. */
         void raise() throws IOException {
 
             if (all.isEmpty()) return;
             final IOException first = all.get(0);
             if (all.size() == 1) throw first;
-            final IOException several = new IOException(all.stream().map(Throwable::getMessage).distinct().collect(Collectors.joining("; also: ")), first);
+            final String messages = all.stream().map(Throwable::getMessage).distinct().collect(Collectors.joining("; also: "));
+            final IOException several = new IOException(messages + " (" + all.size() + " failures)", first);
             all.stream().skip(1).forEach(several::addSuppressed);
             throw several;
+        }
+    }
+
+    /** The time for the names of one call. */
+    private static final class Names {
+
+        private final long end;
+        /** Whether a name was tried: the first one has the whole time, so that it is not resolved is its own doing. */
+        private boolean used;
+        /** Names left for the next call. */
+        private int waiting;
+
+        Names(final long end) {
+
+            this.end = end;
         }
     }
 
@@ -270,7 +286,7 @@ public final class WireGuard {
 
     private final Path keyFile;
     private final Commands commands;
-    /** The peers whose endpoint's name was tried, the latest last, each with why it failed, or {@link #NO_FAILURE}: the kernel then has its endpoint. */
+    /** The peers whose endpoint's name had its turn, the latest last, each with why it failed, or {@link #NO_FAILURE}: the kernel then has its endpoint. */
     private final Map<Peer, String> tried = new LinkedHashMap<>();
     private final LongSupplier clock;
     private final InterfaceOwner owner;
@@ -345,7 +361,7 @@ public final class WireGuard {
      * route the interface is neither created, repaired nor given a peer: a repair takes the address away for an instant, when only that route keeps the traffic in.
      *
      * <p>The names of the endpoints are resolved within 12 s for all of them. Those that have no time left wait for the next call, which starts with them; meanwhile their peers
-     * keep the endpoint they have, and this is a failure only for a name that was not resolved at its last try, or never tried.
+     * keep the endpoint they have, and this is a failure only for a name that was not resolved at its last turn, or had none yet.
      *
      * @param self mesh address of this machine, within {@link Overlay#SUBNET}: with another one, only the guard route is installed and the peers that must go are removed
      * @param port UDP listen port
@@ -439,7 +455,11 @@ public final class WireGuard {
 
         final Set<String> want = peers.stream().filter(WireGuard::usable).map(Peer::publicKey).collect(Collectors.toSet());
         final List<String> others = new ArrayList<>();
-        failures.attempt(() -> Stream.of(run(InterfaceOwner.property("peers")).split("\\s+")).filter(k -> !k.isBlank() && !want.contains(k)).forEach(others::add));
+        failures.attempt(() -> {
+            final List<String> present = List.of(run(InterfaceOwner.property("peers")).split("\\s+"));
+            tried.replaceAll((p, outcome) -> outcome.equals(NO_FAILURE) && !present.contains(p.publicKey()) ? WAITING : outcome); // removed by another program, endpoint included
+            present.stream().filter(k -> !k.isBlank() && !want.contains(k)).forEach(others::add);
+        });
         return others;
     }
 
@@ -463,8 +483,9 @@ public final class WireGuard {
     }
 
     /**
-     * Sets each peer. Those without a name to resolve come first; then the names, within {@link #NAMES_BUDGET} for all of them, those never tried first and then the one tried the
-     * longest ago: whatever the time each takes, none is always the one left out. A peer whose endpoint is refused, not resolved or left for the next call is set without it: it can
+     * Sets each peer. Those without a name to resolve come first; then the names, within {@link #NAMES_BUDGET} for all of them, those never tried first and then the one whose turn
+     * was the longest ago. The first one has the whole time and always uses its turn; a later one that is cut keeps its place, and is the first of the next call: whatever the time
+     * each takes, every name has the whole time at least once in as many calls as there are names. A peer whose endpoint is refused, not resolved or left for the next call is set without it: it can
      * still open the tunnel from its side, and an endpoint already known is kept.
      */
     private void setPeers(final Failures failures, final List<Peer> peers) throws InterruptedException {
@@ -474,10 +495,11 @@ public final class WireGuard {
             if (!named(p.endpoint())) failed.put(p.publicKey(), setAddressed(p));
         }
         final List<Peer> turns = List.copyOf(tried.keySet());
-        final long end = clock.getAsLong() + NAMES_BUDGET.toMillis();
+        final Names names = new Names(clock.getAsLong() + NAMES_BUDGET.toMillis());
         for (Peer p : peers.stream().filter(p -> named(p.endpoint())).sorted(Comparator.comparingInt(turns::indexOf)).toList()) {
-            failed.put(p.publicKey(), setNamed(p, end));
+            failed.put(p.publicKey(), setNamed(p, names));
         }
+        if (names.waiting > 0) LOG.log(Level.FINE, "names of endpoints left for the next call: {0}", names.waiting);
         failed.values().removeIf(NO_FAILURE::equals);
         addFailed(failures, peers, failed);
     }
@@ -495,9 +517,9 @@ public final class WireGuard {
 
     /**
      * Sets a peer whose endpoint has a name, if enough time is left; gives what to say of it, or {@link #NO_FAILURE}. A name left for the next call keeps the outcome of its last
-     * try, so that the same failures give the same message whichever names had their turn.
+     * turn, so that the same failures give the same message whichever names had their turn.
      */
-    private String setNamed(final Peer p, final long end) throws InterruptedException {
+    private String setNamed(final Peer p, final Names names) throws InterruptedException {
 
         final List<String> command;
         try {
@@ -505,14 +527,17 @@ public final class WireGuard {
         } catch (IOException e) {
             return withoutEndpoint(p, e.getMessage());
         }
-        final long left = end - clock.getAsLong();
-        if (left >= NAME_MINIMUM.toMillis()) {
-            final String outcome = resolve(command, Duration.ofMillis(left));
-            tried.remove(p); // its place: it goes to the end
-            tried.put(p, outcome);
-            if (outcome.equals(NO_FAILURE)) return outcome;
+        final long left = names.end - clock.getAsLong();
+        final boolean first = !names.used;
+        final String outcome = left < NAME_MINIMUM.toMillis() ? WAITING : resolve(command, Duration.ofMillis(left));
+        names.used = true;
+        if (outcome.equals(WAITING) || outcome.equals(UNRESOLVED) && !first) {
+            names.waiting++;
+            return withoutEndpoint(p, tried.getOrDefault(p, WAITING));
         }
-        return withoutEndpoint(p, tried.getOrDefault(p, UNRESOLVED));
+        tried.remove(p); // its place: it goes to the end
+        tried.put(p, outcome);
+        return outcome.equals(NO_FAILURE) ? outcome : withoutEndpoint(p, outcome);
     }
 
     /** Runs the command of a peer whose endpoint has a name; gives why it failed, or {@link #NO_FAILURE}. */

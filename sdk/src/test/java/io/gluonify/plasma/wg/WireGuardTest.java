@@ -499,7 +499,7 @@ class WireGuardTest {
         final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of(peer(1, null))));
         assertTrue(calls.containsAll(List.of(removal(0), removal(3), BRING_UP)), calls.toString());
         assertEquals(List.of("D"), set());
-        assertEquals("wg set wg0 peer … remove : RTNETLINK answers: Operation not permitted; also: wg set wg0 private-key … listen-port 51820 : RTNETLINK answers: Operation not permitted", e.getMessage());
+        assertEquals("wg set wg0 peer … remove : RTNETLINK answers: Operation not permitted; also: wg set wg0 private-key … listen-port 51820 : RTNETLINK answers: Operation not permitted (2 failures)", e.getMessage());
         assertFalse(e instanceof WireGuard.IncompleteMeshException);
     }
 
@@ -566,23 +566,43 @@ class WireGuardTest {
         final Set<String> messages = new HashSet<>();
         for (int i = 0; i < 3; i++) messages.add(assertThrows(WireGuard.IncompleteMeshException.class, () -> wg.apply("10.77.0.2", 51820, wanted)).getMessage());
         assertEquals(List.of("other", "a.example:1", "other", "b.example:1", "other", "a.example:1"), tried, "the addresses first, the slow names in turn");
-        assertEquals(Set.of("peer n-0 of the mesh set without its endpoint: the name of its endpoint, or of another peer's, was not resolved in time (2 peers have a failure)"), messages,
+        assertEquals(Set.of("peer n-0 of the mesh set without its endpoint: the name of its endpoint was not resolved in time (2 peers have a failure)"), messages,
                 "one message, which the callers log once");
         assertEquals(Set.of("C", "D"), without, "both can still open the tunnel from their side");
     }
 
-    /** The machine of a resolver that takes some time for each name, or never answers those of nowhere.example; the names tried go to the list. */
-    private WireGuard resolving(final long millis, final List<String> tried) {
+    /** What the kernel does with a command that sets a peer: it is one of the interface from then on. */
+    private void remember(final String line) {
+
+        final int start = line.indexOf("peer ") + 5;
+        if (line.contains("allowed-ips") && !peers.contains(line.substring(start, start + 44))) peers += line.substring(start, start + 44) + "\n";
+    }
+
+    /** The seconds a name takes: its digits, or 5, what a dead first DNS server costs; never for nowhere. */
+    private static long millis(final String name) {
+
+        final String seconds = name.replaceAll("\\D", "");
+        if (name.equals("nowhere")) return Long.MAX_VALUE;
+        return seconds.isEmpty() ? 5_000 : Long.parseLong(seconds) * 1_000;
+    }
+
+    /** The machine of a slow resolver ({@link #millis}); the names tried go to one list, those resolved to the other. */
+    private WireGuard resolving(final List<String> tried, final List<String> resolved) {
 
         return new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command);
             calls.add(line);
-            if (!line.contains(".example:")) return line.equals(SHOW) && flags.isEmpty() ? new WireGuard.Result(1, linkFailure) : new WireGuard.Result(0, answer(line));
-            tried.add(line.substring(line.indexOf("endpoint ") + 9, line.indexOf(".example:")));
-            final long taken = line.contains("nowhere") ? Long.MAX_VALUE : millis;
+            if (line.equals(SHOW) && flags.isEmpty()) return new WireGuard.Result(1, linkFailure);
+            remember(line);
+            if (!line.contains(".example:")) return new WireGuard.Result(0, answer(line));
+            final String name = line.substring(line.indexOf("endpoint ") + 9, line.indexOf(".example:"));
+            tried.add(name);
+            final long taken = millis(name);
             now += Math.min(taken, limit.toMillis());
             if (taken > limit.toMillis()) throw new WireGuard.CommandTimeoutException("late");
-            return line.contains("unknown") ? new WireGuard.Result(1, "Name or service not known") : new WireGuard.Result(0, "");
+            if (name.equals("unknown")) return new WireGuard.Result(1, "Name or service not known");
+            resolved.add(name);
+            return new WireGuard.Result(0, "");
         }, () -> now);
     }
 
@@ -604,7 +624,7 @@ class WireGuardTest {
 
     @Test void theNamesOfACallShareOneBudgetAndTakeTurns() throws Exception {
         final List<String> tried = new ArrayList<>();
-        final WireGuard wg = resolving(5_000, tried); // a dead first DNS server, a second one that answers
+        final WireGuard wg = resolving(tried, new ArrayList<>()); // a dead first DNS server, a second one that answers
         final List<WireGuard.Peer> wanted = named("a", "b", "c", "d", "e", "f");
         peers = String.join("\n", wanted.stream().map(WireGuard.Peer::publicKey).toList());
         final List<String> said = new ArrayList<>();
@@ -620,24 +640,66 @@ class WireGuardTest {
             assertFalse(calls.stream().anyMatch(c -> c.endsWith("remove")), calls.toString());
         }
         assertEquals(List.of(List.of("a", "b"), List.of("c", "d"), List.of("e", "f"), List.of("a", "b"), List.of("c", "d"), List.of("e", "f")), turns, "a call starts with the names the last one left");
-        final String late = " of the mesh set without its endpoint: the name of its endpoint, or of another peer's, was not resolved in time";
+        final String late = " of the mesh set without its endpoint: the name of its endpoint waits for its turn, at one of the next calls";
         assertEquals(List.of("peer n-2" + late + " (4 peers have a failure)", "peer n-4" + late + " (2 peers have a failure)", "", "", "", ""), said,
                 "a name left for the next call is no failure once it was resolved");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"a5 b8", "a8 b5", "a5 b8 c11", "a11 b8 c5", "a8 b11 c5", "a5 b5 c5 d8"})
+    void aSlowerNameIsNotStarvedByTheOthers(final String all) throws Exception {
+
+        final List<String> resolved = new ArrayList<>();
+        final WireGuard wg = resolving(new ArrayList<>(), resolved);
+        final String[] names = all.split(" ");
+        final List<Set<String>> rounds = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+            final long start = now;
+            resolved.clear();
+            final String said = said(wg, named(names));
+            assertTrue(now - start <= 12_000, "call " + i + " took " + (now - start) + " ms");
+            assertTrue(i < names.length - 1 || said.isEmpty(), "call " + i + ": " + said);
+            rounds.add(Set.copyOf(resolved));
+        }
+        for (int i = 0; i + names.length <= rounds.size(); i++) {
+            final Set<String> seen = new HashSet<>();
+            rounds.subList(i, i + names.length).forEach(seen::addAll);
+            assertEquals(Set.of(names), seen, "each name is resolved in as many calls as there are names, from call " + i + ": " + rounds);
+        }
+    }
+
+    @Test void aPeerRemovedByAnotherProgramHasLostItsEndpoint() throws Exception {
+        final WireGuard wg = resolving(new ArrayList<>(), new ArrayList<>());
+        final List<WireGuard.Peer> wanted = named("a", "b", "c");
+        said(wg, wanted);
+        assertEquals("", said(wg, wanted));
+        peers = ""; // b and c have the next turns, a waits
+        assertTrue(said(wg, wanted).startsWith("peer n-0 of the mesh set without its endpoint: "), "no longer known by the kernel");
+        assertEquals("", said(wg, wanted));
+    }
+
+    @Test void severalFailuresWithTheSameTextAreCounted() {
+        peers = key(0) + "\n" + key(1) + "\n";
+        final WireGuard wg = machine(removal(0), removal(1));
+        final IOException e = assertThrows(IOException.class, () -> wg.apply("10.77.0.2", 51820, List.of()));
+        assertEquals("wg set wg0 peer … remove : RTNETLINK answers: Operation not permitted (2 failures)", e.getMessage());
+        assertEquals(1, e.getSuppressed().length, "the others are kept");
+    }
+
     @Test void aNameThatIsNeverResolvedTakesItsTurnAndIsSaidWithOneMessage() throws Exception {
         final List<String> tried = new ArrayList<>();
-        final WireGuard wg = resolving(5_000, tried);
+        final WireGuard wg = resolving(tried, new ArrayList<>());
         final List<WireGuard.Peer> wanted = named("nowhere", "a", "b", "unknown");
         final List<String> said = new ArrayList<>();
         for (int i = 0; i < 8; i++) said.add(said(wg, wanted));
-        assertEquals(List.of("nowhere", "a", "b", "unknown", "nowhere", "a", "b", "unknown", "nowhere", "a", "b", "unknown", "nowhere", "a", "b"), tried);
+        assertEquals(List.of("nowhere", "a", "b", "unknown", "nowhere", "nowhere", "a", "b", "unknown", "nowhere", "nowhere", "a", "b"), tried,
+                "cut after another name, it comes first at the next call; cut with the whole time, it goes last");
         assertEquals(1, Set.copyOf(said.subList(1, 8)).size(), "the same failures, tried in this call or not: " + said);
         assertTrue(said.get(7).startsWith("peer n-0 of the mesh set without its endpoint: ") && said.get(7).endsWith("(2 peers have a failure)"), said.get(7));
     }
 
     @Test void theReasonOfAFailureIsKeptWhileItsNameWaits() throws Exception {
-        final WireGuard wg = resolving(5_000, new ArrayList<>());
+        final WireGuard wg = resolving(new ArrayList<>(), new ArrayList<>());
         final List<WireGuard.Peer> wanted = named("unknown", "a", "b", "c");
         final List<String> said = new ArrayList<>();
         for (int i = 0; i < 4; i++) said.add(said(wg, wanted));
@@ -650,6 +712,7 @@ class WireGuardTest {
         final WireGuard wg = new WireGuard(keyFile(), (command, input, limit) -> {
             final String line = String.join(" ", command);
             if (line.contains(".example:")) now += 5_000;
+            remember(line);
             return failing.stream().anyMatch(line::endsWith) ? new WireGuard.Result(1, "refused") : new WireGuard.Result(0, answer(line));
         }, () -> now);
         final List<WireGuard.Peer> wanted = named("a", "b", "c");
@@ -660,7 +723,7 @@ class WireGuardTest {
     }
 
     @Test void aCreatedInterfaceKnowsNoEndpoint() throws Exception {
-        final WireGuard wg = resolving(5_000, new ArrayList<>());
+        final WireGuard wg = resolving(new ArrayList<>(), new ArrayList<>());
         final List<WireGuard.Peer> wanted = named("a", "b", "c");
         said(wg, wanted);
         assertEquals("", said(wg, wanted));
