@@ -199,15 +199,10 @@ public final class Http {
 
     /** The answer, its body included, within the timeout of the request. Through {@code send}: an application may give its own client, which wraps that method. */
     static Response send(final HttpClient http, final HttpRequest req) throws IOException, InterruptedException {
-        final long started = System.nanoTime();
-        final HttpResponse<InputStream> r = http.send(req, HttpResponse.BodyHandlers.ofInputStream());
-        final byte[] body = BoundedExchange.read(req, r, started, in -> in.readNBytes(MAX_BODY + 1));
-        if (body.length > MAX_BODY) {
-            throw new IOException("response larger than " + MAX_BODY + " bytes");
-        }
+        final HttpResponse<byte[]> r = BoundedExchange.sendThrough(http, req, HttpResponse.BodyHandlers.ofByteArray(), MAX_BODY);
         Map<String, Object> json = null;
         try {
-            json = Json.object(new String(body, StandardCharsets.UTF_8));
+            json = Json.object(new String(r.body(), StandardCharsets.UTF_8));
         }
         catch (final IllegalArgumentException e) {
             // not JSON (proxy page...): the status alone

@@ -102,7 +102,8 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
             final HttpRequest request = request(server, SHORT);
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, BodyHandlers.ofString(), 100));
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, handler, 100));
             assertTrue(server.released(1));
         }
     }
@@ -112,7 +113,8 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(OK + "\r\n", RawServer.Then.TRICKLE)) {
             final HttpRequest request = request(server, SHORT);
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, BodyHandlers.ofByteArray(), 1_000_000));
+            final HttpResponse.BodyHandler<byte[]> handler = BodyHandlers.ofByteArray();
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, handler, 1_000_000));
             assertTrue(server.released(1));
         }
     }
@@ -122,7 +124,8 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer("", RawServer.Then.STALL)) {
             final HttpRequest request = request(server, SHORT);
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, BodyHandlers.ofString(), 100));
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.send(client, request, handler, 100));
             assertTrue(server.released(1));
         }
     }
@@ -133,8 +136,9 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(answer, RawServer.Then.STALL)) {
             final HttpRequest request = request(server, LONG);
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
             final AnswerTooLargeException e = assertThrows(AnswerTooLargeException.class,
-                    () -> BoundedExchange.send(client, request, BodyHandlers.ofString(), 10));
+                    () -> BoundedExchange.send(client, request, handler, 10));
             assertEquals(200, e.status());
             assertEquals("response larger than 10 bytes", e.getMessage());
             assertTrue(server.released(1));
@@ -146,7 +150,8 @@ class BoundedExchangeTest {
 
         try (RawServer server = new RawServer(TEN + "012", RawServer.Then.CLOSE)) {
             final HttpRequest request = request(server, LONG);
-            final IOException e = assertThrows(IOException.class, () -> BoundedExchange.send(client, request, BodyHandlers.ofString(), 100));
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            final IOException e = assertThrows(IOException.class, () -> BoundedExchange.send(client, request, handler, 100));
             assertFalse(e instanceof HttpTimeoutException || e instanceof AnswerTooLargeException, trace(e));
         }
     }
@@ -301,6 +306,71 @@ class BoundedExchangeTest {
         }
     }
 
+    // --- the whole answer, by the client's own send
+
+    @Test
+    void theSameAnswerComesThroughTheSendOfTheClient() throws Exception {
+
+        try (RawServer server = new RawServer("HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\n\r\n0123456789", RawServer.Then.CLOSE)) {
+            final HttpResponse<String> answer = BoundedExchange.sendThrough(client, request(server, LONG), BodyHandlers.ofString(), 10);
+            assertEquals(404, answer.statusCode());
+            assertEquals("0123456789", answer.body());
+        }
+    }
+
+    @RepeatedTest(5)
+    void aBodyThatStallsEndsAtTheDeadlineThroughTheSendOfTheClientToo() throws Exception {
+
+        try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
+            final HttpRequest request = request(server, SHORT);
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.sendThrough(client, request, handler, 100));
+            assertTrue(server.released(1));
+        }
+    }
+
+    @Test
+    void anAnswerOverTheSizeThroughTheSendOfTheClientKeepsItsStatus() throws Exception {
+
+        try (RawServer server = new RawServer("HTTP/1.1 502 Bad Gateway\r\n\r\n01234567890", RawServer.Then.STALL)) {
+            final HttpRequest request = request(server, LONG);
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            final AnswerTooLargeException e = assertThrows(AnswerTooLargeException.class, () -> BoundedExchange.sendThrough(client, request, handler, 10));
+            assertEquals(502, e.status());
+            assertTrue(server.released(1));
+        }
+    }
+
+    @Test
+    void anInterruptedCallThroughTheSendOfTheClientReleasesTheConnection() throws Exception {
+
+        final CountDownLatch receiving = new CountDownLatch(1);
+        final HttpResponse.BodyHandler<String> handler = info -> {
+            receiving.countDown();
+            return HttpResponse.BodySubscribers.ofString(StandardCharsets.UTF_8);
+        };
+        try (RawServer server = new RawServer(TEN + "012", RawServer.Then.STALL)) {
+            final Throwable thrown = interrupted(receiving, () -> BoundedExchange.sendThrough(client, request(server, LONG), handler, 100));
+            assertEquals(InterruptedException.class, thrown.getClass());
+            assertTrue(server.released(1));
+        }
+    }
+
+    @Test
+    void whatIsRefusedIsRefusedThroughTheSendOfTheClientToo() throws Exception {
+
+        final HttpClient following = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.ALWAYS).build();
+        final HttpResponse.BodyHandler<String> text = BodyHandlers.ofString();
+        final HttpResponse.BodyHandler<InputStream> stream = BodyHandlers.ofInputStream();
+        try (RawServer server = new RawServer("HTTP/1.1 302 Found\r\nLocation: http://internal.host/a b?sig=" + SECRET + "\r\nContent-Length: 0\r\n\r\n", RawServer.Then.CLOSE)) {
+            final HttpRequest request = request(server, LONG);
+            final IOException e = assertThrows(IOException.class, () -> BoundedExchange.sendThrough(following, request, text, 100));
+            assertFalse(trace(e).contains(SECRET), trace(e));
+            assertThrows(IllegalArgumentException.class, () -> BoundedExchange.sendThrough(client, request, stream, 100));
+            assertThrows(IllegalArgumentException.class, () -> BoundedExchange.sendThrough(client, request, text, -1));
+        }
+    }
+
     // --- the body as a stream
 
     @Test
@@ -335,14 +405,15 @@ class BoundedExchangeTest {
             final long started = System.nanoTime();
             final HttpRequest request = request(server, AFTER_HEADERS);
             final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, in -> {
+            final BoundedExchange.BodyReader<Integer> hiding = in -> {
                 try {
                     return in.readAllBytes().length;
                 }
                 catch (final IOException e) {
                     return -1;
                 }
-            }));
+            };
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, hiding));
         }
     }
 
@@ -353,14 +424,15 @@ class BoundedExchangeTest {
             final long started = System.nanoTime();
             final HttpRequest request = request(server, AFTER_HEADERS);
             final HttpResponse<InputStream> answer = client.send(request, BodyHandlers.ofInputStream());
-            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, in -> {
+            final BoundedExchange.BodyReader<byte[]> wrapping = in -> {
                 try {
                     return in.readAllBytes();
                 }
                 catch (final IOException e) {
                     throw new IllegalStateException("a parser's own exception", e);
                 }
-            }));
+            };
+            assertThrows(HttpTimeoutException.class, () -> BoundedExchange.read(request, answer, started, wrapping));
         }
     }
 
@@ -592,7 +664,8 @@ class BoundedExchangeTest {
         final HttpClient following = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.ALWAYS).build();
         try (RawServer server = new RawServer("HTTP/1.1 302 Found\r\nLocation: http://internal.host/a b?sig=" + SECRET + "\r\nContent-Length: 0\r\n\r\n", RawServer.Then.CLOSE)) {
             final HttpRequest request = request(server, LONG);
-            final IOException e = assertThrows(IOException.class, () -> BoundedExchange.send(following, request, BodyHandlers.ofString(), 100));
+            final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+            final IOException e = assertThrows(IOException.class, () -> BoundedExchange.send(following, request, handler, 100));
             assertFalse(trace(e).contains(SECRET), trace(e));
         }
     }
@@ -605,7 +678,8 @@ class BoundedExchangeTest {
             address = server.address();
         }
         final HttpRequest request = BoundedExchange.request("x", address).timeout(LONG).build();
-        assertThrows(ConnectException.class, () -> BoundedExchange.send(client, request, BodyHandlers.ofString(), 100));
+        final HttpResponse.BodyHandler<String> handler = BodyHandlers.ofString();
+        assertThrows(ConnectException.class, () -> BoundedExchange.send(client, request, handler, 100));
     }
 
     @Test

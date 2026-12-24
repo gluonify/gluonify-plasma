@@ -117,11 +117,17 @@ class CrystallonClientDeadlineTest {
         return Arrays.stream(caller.getStackTrace()).anyMatch(f -> f.getClassName().endsWith(".BoundedExchange"));
     }
 
-    /** Seen red on Java 17 only, the target of the SDK: the JDK's response stream swallows an interruption there. */
-    @Test
-    void anInterruptedCallEndsAtOnceAndItsThreadStillKnows() throws Exception {
+    /**
+     * NOT protected by the build, which runs on Java 25: read as a stream, the body passes this test there and fails it on Java 17 only, the target of the SDK,
+     * whose stream swallows an interruption. After a change of the way the answer is read, run it by hand on a JDK 17, from the root:
+     * {@code mvn -o test -pl .,build-rules,services,sdk,crystallon-client -Djvm=<JDK 17>/bin/java -Dtest=CrystallonClientDeadlineTest
+     * -Dsurefire.failIfNoSpecifiedTests=false -Dmaven.test.failure.ignore} (the last execution, without Jackson, always fails there).
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void anInterruptedCallEndsAtOnceAndItsThreadStillKnows(final boolean given) throws Exception {
 
-        final TemplateRef template = stalled(false, 200, 100, HOLD, 1000);
+        final TemplateRef template = stalled(given, 200, 100, HOLD, 1000);
         final AtomicReference<String> message = new AtomicReference<>();
         final AtomicBoolean flag = new AtomicBoolean();
         final Thread caller = new Thread(() -> {

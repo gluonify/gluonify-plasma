@@ -66,6 +66,8 @@ class BoundedExchangeHttp2Test {
         for (int i = 0; i < CALLS; i++) {
             final AnswerTooLargeException e = assertThrows(AnswerTooLargeException.class, () -> BoundedExchange.send(client, request, handler, 10));
             assertEquals(status, e.status());
+            final AnswerTooLargeException through = assertThrows(AnswerTooLargeException.class, () -> BoundedExchange.sendThrough(client, request, handler, 10));
+            assertEquals(status, through.status());
         }
     }
 

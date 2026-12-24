@@ -1,8 +1,6 @@
 package io.gluonify.plasma.crystallon.client;
 
 import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
 import java.net.http.HttpHeaders;
 import java.net.http.HttpResponse;
 import java.nio.ByteBuffer;
@@ -22,9 +20,6 @@ final class BoundedBody {
 
     /** The limit of a body whose announced length is already too large: nothing of it is read. */
     private static final long ANNOUNCED_TOO_LARGE = -1;
-
-    /** One byte less than the largest array of the JVM: a larger body does not fit in memory, whatever the limit. */
-    private static final int MAX_ARRAY = Integer.MAX_VALUE - 9;
 
     private static final Body TOO_LARGE = new Body(new byte[0], true);
 
@@ -55,25 +50,6 @@ final class BoundedBody {
 
     static HttpResponse.BodyHandler<Body> handler(final long pdfLimit) {
         return info -> new Limited(limit(info.statusCode(), info.headers(), pdfLimit));
-    }
-
-    /**
-     * Reads the body of an answer received as a stream, up to the limit of its status.
-     *
-     * @param answer   the answer
-     * @param in       its body
-     * @param pdfLimit the limit of a 2xx answer; any other has {@link #ERROR_LIMIT}
-     * @return the body, or one marked too large, without its bytes
-     * @throws IOException the body cannot be read
-     */
-    static Body read(final HttpResponse<?> answer, final InputStream in, final long pdfLimit) throws IOException {
-        final long limit = limit(answer.statusCode(), answer.headers(), pdfLimit);
-        if (limit == ANNOUNCED_TOO_LARGE) {
-            return TOO_LARGE;
-        }
-        final int most = (int) Math.min(limit, MAX_ARRAY) + 1;
-        final byte[] bytes = in.readNBytes(most);
-        return bytes.length == most ? TOO_LARGE : new Body(bytes, false);
     }
 
     private static long limit(final int status, final HttpHeaders headers, final long pdfLimit) {

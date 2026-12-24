@@ -42,6 +42,8 @@ public final class BoundedExchange {
 
     private static final String INCOMPLETE = "no complete answer in time";
 
+    private static final String NEGATIVE = "a negative size";
+
     private static final String STREAM = "a body handler that gives a stream (ofInputStream, ofLines, ofPublisher): use ofInputStream and read";
 
     /** A header name that can be quoted in a message (RFC 9110 token). */
@@ -118,7 +120,7 @@ public final class BoundedExchange {
 
     /**
      * Like {@link HttpClient#send}, with one deadline (the request's timeout) over the headers and the body, and a size. It goes through
-     * {@link HttpClient#sendAsync}: a client given by somebody else, which wraps {@code send} only, is called with {@code send} then {@link #read}.
+     * {@link HttpClient#sendAsync}: for a client given by somebody else, which may wrap {@code send} only, see {@link #sendThrough}.
      *
      * @param client   the client
      * @param request  the request, with a timeout
@@ -139,7 +141,7 @@ public final class BoundedExchange {
 
         final long limit = limit(request);
         if (maxBytes < 0) {
-            throw new IllegalArgumentException("a negative size");
+            throw new IllegalArgumentException(NEGATIVE);
         }
         final AtomicReference<AnswerTooLargeException> refused = new AtomicReference<>();
         final CompletableFuture<HttpResponse<T>> exchange = client.sendAsync(request,
@@ -162,13 +164,63 @@ public final class BoundedExchange {
     }
 
     /**
+     * The same as {@link #send}, by {@link HttpClient#send}: for a client given by an application, which may wrap that method only (a trace, a test). The
+     * deadline of the body is the JDK's single timer thread's.
+     *
+     * @param client   the client
+     * @param request  the request, with a timeout
+     * @param handler  reads the body whole, as for {@link #send}
+     * @param maxBytes the largest body accepted, in bytes
+     * @param <T>      the type of the body
+     * @return the answer, whatever its status
+     * @throws HttpTimeoutException     the answer was not complete in time
+     * @throws AnswerTooLargeException  the body is longer than {@code maxBytes}
+     * @throws IOException              the exchange failed
+     * @throws InterruptedException     interrupted while waiting
+     * @throws IllegalArgumentException a request without a timeout, a negative size, or a handler that gives a stream
+     */
+    public static <T> HttpResponse<T> sendThrough(final HttpClient client, final HttpRequest request, final HttpResponse.BodyHandler<T> handler,
+            final long maxBytes) throws IOException, InterruptedException {
+
+        final long started = System.nanoTime();
+        final long limit = limit(request);
+        if (maxBytes < 0) {
+            throw new IllegalArgumentException(NEGATIVE);
+        }
+        final AtomicReference<AnswerTooLargeException> refused = new AtomicReference<>();
+        final CompletableFuture<Void> end = new CompletableFuture<>();
+        final HttpResponse<T> answer;
+        try {
+            answer = client.send(request, info -> new Timed<>(
+                    new Limited<>(handler.apply(info), new AnswerTooLargeException(info.statusCode(), maxBytes), maxBytes, refused), end,
+                    limit - (System.nanoTime() - started)));
+        }
+        catch (final InterruptedException e) {
+            end.completeExceptionally(e); // releases the connection
+            throw e;
+        }
+        catch (final IOException | RuntimeException e) {
+            final AnswerTooLargeException tooLarge = refused.get();
+            if (tooLarge != null) {
+                throw tooLarge;
+            }
+            throw end.isCompletedExceptionally() ? late(e) : failure(e);
+        }
+        finally {
+            end.complete(null); // stops the timer
+        }
+        refuseStream(answer.body());
+        return answer;
+    }
+
+    /**
      * Reads the body of an answer received as a stream ({@code BodyHandlers.ofInputStream()}), within what is left of its request's timeout, then closes it. For
      * a caller that looks at the status first, or that needs the beginning of the body only; the size is the reader's ({@code in.readNBytes(max + 1)} tells
      * that the body is too long).
      *
      * <p>Two limits come from the JDK. On Java 17 its stream swallows an interruption: the reader then ends at the deadline only, and the interruption is lost
-     * ({@link #send} has not this limit). And the call that gave the answer is the caller's: with a client that follows redirections, its exception may quote
-     * the address of an invalid one, which {@link #send} drops.
+     * ({@link #send} and {@link #sendThrough} have not this limit). And the call that gave the answer is the caller's: with a client that follows
+     * redirections, its exception may quote the address of an invalid one, which {@link #send} drops.
      *
      * @param request the request, with a timeout
      * @param answer  its answer
@@ -286,7 +338,7 @@ public final class BoundedExchange {
     }
 
     /**
-     * The failure of an exchange as an {@link IOException}. An {@link IllegalArgumentException}, bare or as the cause of an {@link IOException}, is the JDK's
+     * The failure of an exchange as an {@link IOException}. An {@link IllegalArgumentException}, bare or behind {@link IOException}s, is the JDK's
      * refusal of a redirection, which quotes its address: neither its text nor itself as a cause is kept. A subclass is not the JDK's, and is kept.
      */
     static IOException failure(final Throwable failure) {
@@ -295,15 +347,20 @@ public final class BoundedExchange {
         while ((cause instanceof CompletionException || cause instanceof UncheckedIOException) && cause.getCause() != null) {
             cause = cause.getCause();
         }
-        if (refusal(cause) || refusal(cause.getCause())) {
+        if (refusal(cause)) {
             return new IOException("the call failed (IllegalArgumentException)");
         }
         return cause instanceof final IOException io ? io : new IOException("the call failed (" + cause.getClass().getSimpleName() + ")", cause);
     }
 
+    /** Whether a failure is the JDK's refusal, which {@link HttpClient#send} wraps in two {@link IOException}s and {@link HttpClient#sendAsync} in one. */
     private static boolean refusal(final Throwable failure) {
 
-        return failure != null && failure.getClass().equals(IllegalArgumentException.class);
+        Throwable cause = failure;
+        while (cause instanceof IOException) {
+            cause = cause.getCause();
+        }
+        return cause != null && cause.getClass().equals(IllegalArgumentException.class);
     }
 
     private static void abandon(final InputStream in) {
@@ -313,6 +370,71 @@ public final class BoundedExchange {
         }
         catch (final IOException e) {
             // the answer is given up either way; its reader reports the deadline
+        }
+    }
+
+    /**
+     * A subscriber whose body fails when its exchange is given up, the rest of the answer being cancelled. The subscriber behind is left alone: it may be
+     * receiving at that moment.
+     *
+     * @param <T> the type of the body
+     */
+    private static final class Timed<T> implements HttpResponse.BodySubscriber<T> {
+
+        private final HttpResponse.BodySubscriber<T> downstream;
+        private final CompletableFuture<Void> end;
+        private final long left;
+        private final CompletableFuture<T> body = new CompletableFuture<>();
+
+        Timed(final HttpResponse.BodySubscriber<T> downstream, final CompletableFuture<Void> end, final long left) {
+
+            this.downstream = downstream;
+            this.end = end;
+            this.left = left;
+        }
+
+        @Override
+        public CompletionStage<T> getBody() {
+
+            downstream.getBody().whenComplete((read, failure) -> {
+                if (failure == null) {
+                    body.complete(read);
+                }
+                else {
+                    body.completeExceptionally(failure);
+                }
+            });
+            return body;
+        }
+
+        @Override
+        public void onSubscribe(final Flow.Subscription given) {
+
+            end.orTimeout(Math.max(0, left), TimeUnit.NANOSECONDS).whenComplete((done, givenUp) -> {
+                if (givenUp != null) {
+                    body.completeExceptionally(givenUp);
+                    given.cancel();
+                }
+            });
+            downstream.onSubscribe(given);
+        }
+
+        @Override
+        public void onNext(final List<ByteBuffer> items) {
+
+            downstream.onNext(items);
+        }
+
+        @Override
+        public void onError(final Throwable error) {
+
+            downstream.onError(error);
+        }
+
+        @Override
+        public void onComplete() {
+
+            downstream.onComplete();
         }
     }
 

@@ -171,7 +171,8 @@ class CheckedHostTest {
     void aNumberWithALeadingZeroIsRefusedSinceProgramsReadItDifferently(final String address) {
 
         final URI uri = URI.create(address);
-        final RequestRefusedException e = assertThrows(RequestRefusedException.class, () -> CheckedHost.of(uri, answers("8.8.8.8"), a -> true));
+        final CheckedHost.Resolver resolver = answers("8.8.8.8");
+        final RequestRefusedException e = assertThrows(RequestRefusedException.class, () -> CheckedHost.of(uri, resolver, a -> true));
         assertEquals("a number of the address starts with a zero", e.getMessage());
     }
 
@@ -263,7 +264,8 @@ class CheckedHostTest {
         final CheckedHost host = local(address);
         final HttpRequest request = host.request(address).timeout(LIMIT).build();
         final HttpClient client = host.client(LIMIT);
-        assertThrows(SSLHandshakeException.class, () -> BoundedExchange.send(client, request, HttpResponse.BodyHandlers.discarding(), 1000));
+        final HttpResponse.BodyHandler<Void> handler = HttpResponse.BodyHandlers.discarding();
+        assertThrows(SSLHandshakeException.class, () -> BoundedExchange.send(client, request, handler, 1000));
     }
 
     @Test

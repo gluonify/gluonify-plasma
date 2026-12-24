@@ -123,6 +123,8 @@ public final class GluonifyTls {
 
     /**
      * A new HTTP client (one per component, never in a static field: native image) that trusts the system's roots plus the cluster's.
+     * Its version is the JDK's default, HTTP/2: for short calls to the services of the platform, prefer {@link #builder} with
+     * {@code version(HttpClient.Version.HTTP_1_1)}, see {@link io.gluonify.plasma.services.http.BoundedExchange}.
      *
      * @param connectTimeout Connection timeout
      * @param redirect       Redirect policy
@@ -134,7 +136,8 @@ public final class GluonifyTls {
     }
 
     /**
-     * The builder of {@link #httpClient(Duration, HttpClient.Redirect)}, for a client that also sets its version or its executor.
+     * The builder of {@link #httpClient(Duration, HttpClient.Redirect)}, for a client that also sets its version or its executor. Without a version it gives
+     * HTTP/2, the JDK's default.
      *
      * @param connectTimeout Connection timeout
      * @param redirect       Redirect policy
