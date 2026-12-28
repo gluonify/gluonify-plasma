@@ -235,6 +235,13 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
         int remaining() {
             return text.length - at;
         }
+
+        private static String value(final String line, final String key) {
+            if (!line.startsWith(key + " ")) throw new IllegalArgumentException("provenance: line \"" + key + "\" expected");
+            String v = line.substring(key.length() + 1);
+            if (v.isEmpty() || v.contains(" ")) throw new IllegalArgumentException("provenance: invalid value for \"" + key + "\"");
+            return v;
+        }
     }
 
     private static Instant instant(final String text, final String error) {
@@ -243,13 +250,6 @@ public record ProvenanceStatement(String app, Map<String, String> artifacts, Str
         } catch (DateTimeException e) {
             throw new IllegalArgumentException(error);
         }
-    }
-
-    private static String value(final String line, final String key) {
-        if (!line.startsWith(key + " ")) throw new IllegalArgumentException("provenance: line \"" + key + "\" expected");
-        String v = line.substring(key.length() + 1);
-        if (v.isEmpty() || v.contains(" ")) throw new IllegalArgumentException("provenance: invalid value for \"" + key + "\"");
-        return v;
     }
 
     /**
