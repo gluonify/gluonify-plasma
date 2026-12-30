@@ -73,6 +73,16 @@ final class ResultOutbox {
     }
 
     /**
+     * The connection before the one held now.
+     *
+     * @param id    its identifier
+     * @param taken the results taken for delivered at its end though fermion had said nothing on it, those no memory answers for: the ids of their tasks, for the log
+     * @author David CABILLIC
+     */
+    private record Former(String id, List<String> taken) {
+    }
+
+    /**
      * The result whose send failed last.
      *
      * @param entry       the result, {@code null} before the first failure
@@ -99,6 +109,9 @@ final class ResultOutbox {
 
     /** Results sent while fermion was silent on the connection; past the bounds the oldest is taken for delivered. Its successes are in the index of the sent ones. */
     private final ResultQueue early = new ResultQueue(this::remember);
+
+    /** Read and written under the lock. */
+    private Former former = new Former(null, List.of());
 
     /** Read and written under the lock. */
     private Stuck stuck = new Stuck(null, null, 0);
@@ -189,6 +202,10 @@ final class ResultOutbox {
     void opened(final String connection) {
 
         synchronized (lock) {
+            final Session last = session.get();
+            final List<ResultQueue.Queued> taken = last.peer() == Peer.SILENT ? early.drain() : List.of();
+            former = new Former(last.id(), taken.stream().filter(e -> !remembered(e)).map(ResultOutbox::task).toList());
+            taken.forEach(this::remember);
             deliverEarly();
             session.set(new Session(connection, Peer.SILENT));
         }
@@ -219,6 +236,7 @@ final class ResultOutbox {
         synchronized (lock) {
             final Session now = session.get();
             if (!now.silent(connection) || !session.compareAndSet(now, new Session(connection, Peer.REFUSED))) {
+                refusedTooLate(connection);
                 return false;
             }
             final List<ResultQueue.Queued> again = early.drain();
@@ -227,6 +245,27 @@ final class ResultOutbox {
             again.forEach(this::await);
             return true;
         }
+    }
+
+    /** A refusal read after the next connection opened: too late to send its results again, those fermion will ask to run again are named. */
+    private void refusedTooLate(final String connection) {
+
+        if (Objects.equals(former.id(), connection)) {
+            former.taken().forEach(task -> Log.warnv("fermion-client=result-lost {0}: its connection was refused, read after the next one opened; fermion sends the"
+                    + " task again, which runs again", task));
+            former = new Former(null, List.of());
+        }
+    }
+
+    private static String task(final ResultQueue.Queued entry) {
+
+        return "correlationId=" + entry.correlationId() + " step=" + entry.stepId() + " taskId=" + entry.taskId();
+    }
+
+    /** Whether a result, once sent, answers a command fermion sends again. */
+    private static boolean remembered(final ResultQueue.Queued entry) {
+
+        return entry.success() && entry.taskId() != null;
     }
 
     private void deliverEarly() {
@@ -283,7 +322,7 @@ final class ResultOutbox {
 
     private void remember(final ResultQueue.Queued entry) {
 
-        if (entry.success() && entry.taskId() != null) {
+        if (remembered(entry)) {
             index(sentSuccesses, entry);
             sent.add(entry, REMEMBERED_COUNT, REMEMBERED_BYTES);
         }

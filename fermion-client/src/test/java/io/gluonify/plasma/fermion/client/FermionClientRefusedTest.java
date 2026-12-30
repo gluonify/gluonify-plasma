@@ -193,4 +193,34 @@ class FermionClientRefusedTest {
         assertEquals(0, client.queuedResultCount());
         assertTrue(link.sent.size() > 0);
     }
+
+    @Test
+    void aRefusalReadTooLateNamesTheResultsItLoses() {
+
+        final PlainFermionFixtures.Link former = connect("former");
+        end(SUCCESS);
+        end(FAILURE);
+        lose(former);
+        connect("current");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(former, new FermionMsg.Error(null, "invalid token"));
+            hear(former, new FermionMsg.Error(null, "invalid token"));
+            assertEquals(1, warnings.with("result-lost correlationId=c-" + FAILURE + " step=S taskId=" + FAILURE).size(), "said once");
+            assertEquals(List.of(), warnings.with(SUCCESS), "this one is remembered: it answers a resend");
+        }
+    }
+
+    @Test
+    void aRefusalReadTooLateLosesNothingOfAnAcceptedConnection() {
+
+        final PlainFermionFixtures.Link former = connect("former");
+        end(FAILURE);
+        hear(former, new FermionMsg.Error("c-other", "workflow missing"));
+        lose(former);
+        connect("current");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(former, new FermionMsg.Error(null, "closed after an error"));
+            assertEquals(List.of(), warnings.with("result-lost"));
+        }
+    }
 }
