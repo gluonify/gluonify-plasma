@@ -29,6 +29,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import org.eclipse.microprofile.config.ConfigProvider;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -305,6 +306,7 @@ public class FermionClient {
             Log.info("fermion-client=disabled (no URL or enabled=false)");
             return;
         }
+        FrameLimit.check(ConfigProvider.getConfig().getOptionalValue(FrameLimit.PROPERTY, Integer.class));
         matrix();
         connect();
     }
@@ -465,6 +467,25 @@ public class FermionClient {
     }
 
     /** A send bounded by {@code send-timeout}: a stalled connection fails it instead of holding the lock. */
+    /**
+     * Answers on the connection a frame came on, bounded; a failure is only logged.
+     *
+     * @param target the connection
+     * @param frame  the answer, {@code null} for none
+     */
+    void reply(final WebSocketClientConnection target, final String frame) {
+
+        if (frame == null) {
+            return;
+        }
+        try {
+            ResultOutbox.sendBounded(target, frame, progressTimeout());
+        }
+        catch (final RuntimeException e) {
+            Log.warnv("fermion-client=reply node={0} error={1}", identity.id(), e.getMessage());
+        }
+    }
+
     private void send(final WebSocketClientConnection target, final String frame) {
 
         ResultOutbox.sendBounded(target, frame, config.sendTimeout());

@@ -90,39 +90,41 @@ public class FermionClientEndpoint {
      *
      * @param raw        the frame
      * @param connection the connection it came on
-     * @return the immediate answer (the acknowledgement of a {@code Cancel} for a task that does not run here), {@code null} for none
+     * @return {@code null}: every answer goes through the client, which sends one message at a time (Quarkus would send a returned one beside it)
      */
     @OnTextMessage
     @Blocking
     public String onMessage(final String raw, final WebSocketClientConnection connection) {
-        final FermionMsg msg;
-        try {
-            msg = mapper.readValue(raw, FermionMsg.class);
+
+        final FermionMsg msg = parsed(raw);
+        if (msg != null) {
+            client.heard(connection, msg);
+            handle(msg, connection);
         }
-        catch (final Exception e) {
+        return null;
+    }
+
+    private FermionMsg parsed(final String raw) {
+
+        try {
+            return mapper.readValue(raw, FermionMsg.class);
+        }
+        catch (final RuntimeException e) {
             Log.errorv(e, "fermion-client=parse error={0}", e.getMessage());
             return null;
         }
-        client.heard(connection, msg);
-        return switch (msg) {
-            case final FermionMsg.Error error -> {
-                client.fireWorkflowError(error);
-                yield null;
-            }
-            case final FermionMsg.Done done -> {
-                client.fireWorkflowDone(done);
-                yield null;
-            }
-            case final FermionMsg.Cancel cancel -> cancel(cancel);
-            case final FermionMsg.Command command -> {
-                run(command);
-                yield null;
-            }
-            case FermionMsg.Auth _, FermionMsg.Hello _, FermionMsg.Start _, FermionMsg.Result _, FermionMsg.Progress _ -> {
-                Log.warnv("fermion-client=unexpected frame type={0}", msg.getClass().getSimpleName());
-                yield null;
-            }
-        };
+    }
+
+    private void handle(final FermionMsg msg, final WebSocketClientConnection connection) {
+
+        switch (msg) {
+            case final FermionMsg.Error error -> client.fireWorkflowError(error);
+            case final FermionMsg.Done done -> client.fireWorkflowDone(done);
+            case final FermionMsg.Cancel cancel -> client.reply(connection, cancel(cancel));
+            case final FermionMsg.Command command -> run(command);
+            case FermionMsg.Auth _, FermionMsg.Hello _, FermionMsg.Start _, FermionMsg.Result _, FermionMsg.Progress _ ->
+                    Log.warnv("fermion-client=unexpected frame type={0}", msg.getClass().getSimpleName());
+        }
     }
 
     /**

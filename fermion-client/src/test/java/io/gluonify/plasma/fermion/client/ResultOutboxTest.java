@@ -308,4 +308,21 @@ class ResultOutboxTest {
             assertEquals(List.of(), warnings.with("result-lost"), "fermion had accepted it: they are delivered");
         }
     }
+
+    @Test
+    void aResultWhoseConnectionIsClosedWhileItLeavesIsNotDelivered() {
+
+        outbox.opened(link.id);
+        outbox.accepted(link.id);
+        link.onSend = frame -> link.open = false;
+        fail("t-cut");
+        assertEquals(1, link.sent.size(), "its last frame left all the same");
+        assertEquals(1, outbox.waiting());
+        final PlainFermionFixtures.Link next = new PlainFermionFixtures.Link("next");
+        next.onSend = frame -> next.open = false;
+        outbox.opened(next.id);
+        final WebSocketClientConnection connection = next.connection();
+        assertThrows(IllegalStateException.class, () -> outbox.replay(connection));
+        assertEquals(1, outbox.waiting(), "nor by a replay");
+    }
 }

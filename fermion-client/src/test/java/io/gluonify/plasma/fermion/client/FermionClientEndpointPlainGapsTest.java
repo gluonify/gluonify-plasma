@@ -82,8 +82,10 @@ class FermionClientEndpointPlainGapsTest {
         return mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", action, Map.of("k", "v"), stepId));
     }
 
-    FermionMsg.Result answer(final String json) throws Exception {
-        return assertInstanceOf(FermionMsg.Result.class, mapper.readValue(json, FermionMsg.class));
+    /** The answer to the frame just read: sent on its connection by the client, not returned. */
+    FermionMsg.Result answer(final String returned) throws Exception {
+        assertNull(returned);
+        return assertInstanceOf(FermionMsg.Result.class, mapper.readValue(link.sent.getLast(), FermionMsg.class));
     }
 
     // --- frames that are not commands ---
@@ -251,6 +253,17 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
+    void anAcknowledgementThatCannotBeSentIsOnlyLogged() throws Exception {
+        final FermionClientEndpoint e = endpoint(Duration.ZERO);
+        link.sendFailures = 1;
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "A", "deleted", false)), link.connection()));
+            assertEquals(1, warnings.with("fermion-client=reply").size());
+        }
+        assertEquals(List.of(), results());
+    }
+
+    @Test
     void aCancelReachesTheRunningHandlerByStepOrByInstanceAndAFailingHandlerIsContained() throws Exception {
         final CountDownLatch running = new CountDownLatch(1);
         final CountDownLatch cancelled = new CountDownLatch(2);
@@ -392,7 +405,7 @@ class FermionClientEndpointPlainGapsTest {
         old.join(30_000);
         fresh.join(30_000);
         final List<String> echoed = results().stream().map(FermionMsg.Result::taskId).sorted().toList();
-        assertEquals(List.of("t-new", "t-old"), echoed);
+        assertEquals(List.of("t-gone", "t-new", "t-old"), echoed);
     }
 
     @Test

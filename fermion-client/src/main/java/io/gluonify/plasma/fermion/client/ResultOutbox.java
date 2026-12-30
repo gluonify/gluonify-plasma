@@ -3,12 +3,14 @@ package io.gluonify.plasma.fermion.client;
 import io.gluonify.plasma.fermion.FermionMsg;
 import io.quarkus.logging.Log;
 import io.quarkus.websockets.next.WebSocketClientConnection;
+import io.smallrye.mutiny.Uni;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
@@ -97,6 +99,9 @@ final class ResultOutbox {
     private record Stuck(ResultQueue.Queued entry, String connection, int connections) {
     }
 
+    /** Held while a message is cut into frames: one node has one connection. */
+    private static final Object HANDING_OVER = new Object();
+
     private static final Stuck NOT_STUCK = new Stuck(null, null, 0);
 
     private final Object lock = new Object();
@@ -159,7 +164,9 @@ final class ResultOutbox {
     }
 
     /**
-     * Sends a frame, bounded by {@code send-timeout}: a send that does not complete in time fails as on a closed connection.
+     * Sends a message, bounded by {@code send-timeout}: a send that does not complete in time fails as on a closed connection. A long message leaves in
+     * several frames, and one of another message in between breaks the connection: every send goes through here, handed over one at a time, without
+     * waiting for its end.
      *
      * @param target the connection
      * @param frame  the frame
@@ -167,7 +174,11 @@ final class ResultOutbox {
      */
     static void sendBounded(final WebSocketClientConnection target, final String frame, final Duration limit) {
 
-        target.sendText(frame).await().atMost(limit);
+        final CompletableFuture<Void> sent;
+        synchronized (HANDING_OVER) {
+            sent = target.sendText(frame).subscribeAsCompletionStage();
+        }
+        Uni.createFrom().completionStage(sent).await().atMost(limit);
     }
 
     /**
@@ -186,7 +197,7 @@ final class ResultOutbox {
             if (current != null && current.isOpen() && session.get().peer() != Peer.REFUSED) {
                 try {
                     replay(current);
-                    sendBounded(current, frame, config.get().sendTimeout());
+                    sendResult(current, frame);
                     passed(entry);
                     return;
                 }
@@ -325,11 +336,23 @@ final class ResultOutbox {
         waiting.add(entry, config.get().resultQueueSize(), config.get().resultQueueBytes().asLongValue());
     }
 
+    /**
+     * Sends a result. The last frame of a long one still leaves when the server says, while it reads the first ones, that it closes the connection: that is not
+     * a delivery. Fermion drops the second of two by its {@code taskId}.
+     */
+    private void sendResult(final WebSocketClientConnection target, final String frame) {
+
+        sendBounded(target, frame, config.get().sendTimeout());
+        if (!target.isOpen()) {
+            throw new IllegalStateException("closed while the result was being sent");
+        }
+    }
+
     /** Sends the oldest result waiting; a failure is noted, then thrown. */
     private void deliver(final WebSocketClientConnection target, final ResultQueue.Queued entry) {
 
         try {
-            sendBounded(target, entry.frame(), config.get().sendTimeout());
+            sendResult(target, entry.frame());
         }
         catch (final RuntimeException e) {
             failed(entry);
