@@ -4,12 +4,15 @@ import io.gluonify.plasma.fermion.FermionMsg;
 import io.quarkus.logging.Log;
 import io.quarkus.websockets.next.WebSocketClientConnection;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.Stream;
 
 /**
  * Where the task {@code Result}s go out: on the connection held now, after any result still waiting; while disconnected (or when the send
@@ -94,6 +97,8 @@ final class ResultOutbox {
     private record Stuck(ResultQueue.Queued entry, String connection, int connections) {
     }
 
+    private static final Stuck NOT_STUCK = new Stuck(null, null, 0);
+
     private final Object lock = new Object();
 
     private final Supplier<FermionClientConfig> config;
@@ -109,13 +114,16 @@ final class ResultOutbox {
     private final ResultQueue sent = new ResultQueue(e -> forget(sentSuccesses, e));
 
     /** Results sent while fermion was silent on the connection; past the bounds the oldest is taken for delivered. Its successes are in the index of the sent ones. */
-    private final ResultQueue early = new ResultQueue(this::remember);
+    private final ResultQueue early = new ResultQueue(this::takeForDelivered);
+
+    /** The tasks of the last results past those bounds that no memory answers for, bounded as well: named if the connection is refused. */
+    private final Deque<String> passedOver = new ArrayDeque<>();
 
     /** Read and written under the lock. */
     private Former former = new Former(null, List.of());
 
     /** Read and written under the lock. */
-    private Stuck stuck = new Stuck(null, null, 0);
+    private Stuck stuck = NOT_STUCK;
 
     private final AtomicReference<Session> session = new AtomicReference<>(new Session(null, Peer.SILENT));
 
@@ -205,7 +213,7 @@ final class ResultOutbox {
         synchronized (lock) {
             final Session last = session.get();
             final List<ResultQueue.Queued> taken = last.peer() == Peer.SILENT ? early.drain() : List.of();
-            former = new Former(last.id(), taken.stream().filter(e -> !remembered(e)).map(ResultOutbox::task).toList());
+            former = new Former(last.id(), Stream.concat(passedOver.stream(), taken.stream().filter(e -> !remembered(e)).map(ResultOutbox::task)).toList());
             taken.forEach(this::remember);
             deliverEarly();
             session.set(new Session(connection, Peer.SILENT));
@@ -256,6 +264,8 @@ final class ResultOutbox {
             again.forEach(e -> forget(sentSuccesses, e));
             again.addAll(waiting.drain());
             again.forEach(this::await);
+            passedOver.forEach(ResultOutbox::lost);
+            passedOver.clear();
             return true;
         }
     }
@@ -264,9 +274,26 @@ final class ResultOutbox {
     private void refusedTooLate(final String connection) {
 
         if (Objects.equals(former.id(), connection)) {
-            former.taken().forEach(task -> Log.warnv("fermion-client=result-lost {0}: its connection was refused, read after the next one opened; fermion sends the"
-                    + " task again, which runs again", task));
+            former.taken().forEach(ResultOutbox::lost);
             former = new Former(null, List.of());
+        }
+    }
+
+    private static void lost(final String task) {
+
+        Log.warnv("fermion-client=result-lost {0}: its connection was refused, too late to send it once more; fermion sends the task again, which runs again", task);
+    }
+
+    /** A result past the bounds of the early ones: taken for delivered. */
+    private void takeForDelivered(final ResultQueue.Queued entry) {
+
+        if (remembered(entry)) {
+            remember(entry);
+            return;
+        }
+        passedOver.addLast(task(entry));
+        if (passedOver.size() > REMEMBERED_COUNT) {
+            passedOver.removeFirst();
         }
     }
 
@@ -284,6 +311,7 @@ final class ResultOutbox {
     private void deliverEarly() {
 
         early.drain().forEach(this::remember);
+        passedOver.clear();
     }
 
     private void await(final ResultQueue.Queued entry) {
@@ -316,7 +344,7 @@ final class ResultOutbox {
         if (stuck.connections() >= FAILED_CONNECTIONS) {
             Log.warnv("fermion-client=result-given-up correlationId={0} step={1} taskId={2} success={3} bytes={4}: its send failed on {5} connections in a row",
                     entry.correlationId(), entry.stepId(), entry.taskId(), entry.success(), entry.size(), FAILED_CONNECTIONS);
-            stuck = new Stuck(null, null, 0);
+            stuck = NOT_STUCK;
             giveUp(entry);
         }
     }
@@ -336,6 +364,7 @@ final class ResultOutbox {
     /** The send of a result succeeded: it is delivered, unless fermion may still refuse the connection. */
     private void passed(final ResultQueue.Queued entry) {
 
+        stuck = NOT_STUCK;
         if (session.get().peer() == Peer.ACCEPTED) {
             deliverEarly();
             remember(entry);

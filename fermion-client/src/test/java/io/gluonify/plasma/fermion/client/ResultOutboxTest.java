@@ -238,4 +238,62 @@ class ResultOutboxTest {
         assertNull(outbox.successOf("t-big"), "larger than the memory");
         assertEquals(0, outbox.waiting());
     }
+
+    @Test
+    void aSendThatSucceedsStartsTheCountAgainEvenWhenTheConnectionIsThenRefused() {
+
+        succeed("t-1", false);
+        for (int i = 1; i < ResultOutbox.FAILED_CONNECTIONS; i++) {
+            replayFailingOn("before-" + i, true);
+        }
+        outbox.opened(link.id);
+        outbox.replay(link.connection());
+        assertTrue(outbox.refused(link.id));
+        replayFailingOn("after", true);
+        assertEquals(1, outbox.waiting(), "not ten in a row");
+    }
+
+    private void failOnePastTheBound() {
+
+        outbox.opened(link.id);
+        for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
+            fail("f-" + i + ".");
+        }
+    }
+
+    @Test
+    void aRefusalNamesTheResultsPastTheBoundThatDoNotWaitAgain() {
+
+        failOnePastTheBound();
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertTrue(outbox.refused(link.id));
+            assertEquals(1, warnings.with("result-lost").size());
+            assertEquals(1, warnings.with("taskId=f-0.").size());
+        }
+    }
+
+    @Test
+    void aRefusalReadTooLateNamesThemToo() {
+
+        failOnePastTheBound();
+        outbox.opened("next");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertFalse(outbox.refused(link.id));
+            assertEquals(ResultOutbox.REMEMBERED_COUNT + 1, warnings.with("result-lost").size());
+        }
+    }
+
+    @Test
+    void onlyTheLastOnesPastTheBoundAreNamed() {
+
+        failOnePastTheBound();
+        for (int i = 1; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
+            fail("g-" + i + ".");
+        }
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertTrue(outbox.refused(link.id));
+            assertEquals(ResultOutbox.REMEMBERED_COUNT, warnings.with("result-lost").size());
+            assertEquals(List.of(), warnings.with("taskId=f-0."), "the names are bounded too");
+        }
+    }
 }
