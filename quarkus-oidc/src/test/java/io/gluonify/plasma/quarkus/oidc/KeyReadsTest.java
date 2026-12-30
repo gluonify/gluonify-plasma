@@ -90,6 +90,30 @@ class KeyReadsTest {
     }
 
     @Test
+    void theFirstAnswerOfAnotherTenantIsNotAGoodReadEither() {
+
+        reads.started(Set.of(TENANT, OTHER), true);
+        read(TENANT);
+        now.addAndGet(Duration.ofHours(1).toNanos());
+        reads.asked(OTHER);
+        reads.answered(OTHER, Set.of(KEY));
+        assertTrue(reads.tooOld(KEY), "this read has not ended well: one hour from the last one that did");
+        reads.usable(OTHER);
+        assertFalse(reads.tooOld(KEY));
+    }
+
+    @Test
+    void aKeyNoGoodReadEverHeldIsTrustedOneHourFromItsFirstAnswer() {
+
+        reads.started(Set.of(TENANT, OTHER), true);
+        reads.answered(TENANT, Set.of(KEY));
+        now.addAndGet(Duration.ofHours(1).toNanos());
+        reads.answered(TENANT, Set.of(KEY));
+        reads.answered(OTHER, Set.of(KEY));
+        assertTrue(reads.tooOld(KEY), "a later answer does not start the hour again");
+    }
+
+    @Test
     void twoTenantsOfOneProviderReadTheKeyForEachOther() {
 
         reads.started(Set.of(TENANT, OTHER), true);

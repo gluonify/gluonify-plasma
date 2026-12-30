@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongPredicate;
 import java.util.function.LongSupplier;
 
 /**
@@ -37,6 +38,9 @@ public class KeyReads {
 
     /** When each tenant last read each key with success, in the clock's time. A withdrawn key stays here: one that is absent would be taken for trusted. */
     private final Map<Key, Map<String, Long>> keys = new ConcurrentHashMap<>();
+
+    /** When each tenant first received each key, in an answer Quarkus may not have taken: the age of a key only while no good read has held it. */
+    private final Map<Key, Map<String, Long>> received = new ConcurrentHashMap<>();
 
     private final LongSupplier clock;
 
@@ -97,8 +101,8 @@ public class KeyReads {
     }
 
     /**
-     * Notes the keys of an answer Quarkus has not taken yet. The age of a key seen for the first time starts here, so that no key Quarkus may hold is without one, even
-     * when two reads cross before the start of the application; only a good read makes a known one younger.
+     * Notes the keys of an answer Quarkus has not taken yet. A key that no good read ever held has its age from its first answer, so that no key Quarkus may hold is
+     * without one, even when two reads cross before the start of the application. An answer never makes a key younger: only a good read does.
      *
      * @param tenant The tenant's name
      * @param set    Its keys
@@ -106,7 +110,7 @@ public class KeyReads {
     void answered(final String tenant, final Set<Key> set) {
 
         final long now = clock.getAsLong();
-        set.forEach(key -> times(key).putIfAbsent(tenant, now));
+        set.forEach(key -> received.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).putIfAbsent(tenant, now));
         answered.put(tenant, set);
     }
 
@@ -118,15 +122,10 @@ public class KeyReads {
     void usable(final String tenant) {
 
         final long now = clock.getAsLong();
-        answered.getOrDefault(tenant, Set.of()).forEach(key -> times(key).put(tenant, now));
+        answered.getOrDefault(tenant, Set.of()).forEach(key -> keys.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).put(tenant, now));
         read.put(tenant, now);
         available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
-    }
-
-    private Map<String, Long> times(final Key key) {
-
-        return keys.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
     }
 
     /**
@@ -152,7 +151,7 @@ public class KeyReads {
     }
 
     /**
-     * Whether a key is no longer trusted: nobody has read it from its provider for {@link #LONGEST}.
+     * Whether a key is no longer trusted: its last good read, of any tenant, is {@link #LONGEST} old; without one, its first answer is.
      *
      * @param key The key that verified a token
      * @return False as well for a key that no provider gave, or only one that is not read periodically: its age says nothing of the provider
@@ -160,8 +159,13 @@ public class KeyReads {
     boolean tooOld(final Key key) {
 
         final long now = clock.getAsLong();
-        final Map<String, Long> times = keys.getOrDefault(key, Map.of());
-        return times.keySet().stream().anyMatch(start.get().periodic()::contains) && times.values().stream().allMatch(time -> now - time >= LONGEST.toNanos());
+        final LongPredicate old = time -> now - time >= LONGEST.toNanos();
+        final Map<String, Long> good = keys.getOrDefault(key, Map.of());
+        final Map<String, Long> first = received.getOrDefault(key, Map.of());
+        if (first.keySet().stream().noneMatch(start.get().periodic()::contains)) {
+            return false;
+        }
+        return good.isEmpty() ? first.values().stream().mapToLong(Long::longValue).anyMatch(old) : good.values().stream().mapToLong(Long::longValue).allMatch(old);
     }
 
     /**
