@@ -271,7 +271,7 @@ final class ResultOutbox {
 
     /**
      * Fermion ends a connection. The results sent on it before it said anything wait again, before the others: fermion drops the second of two
-     * by its {@code taskId}. One without a {@code taskId} does so only when fermion does not say that it had signed the node in.
+     * by its {@code taskId}. One without a {@code taskId} does so only after a refusal.
      *
      * @param connection its identifier
      * @param ending     what fermion says of it
@@ -292,7 +292,7 @@ final class ResultOutbox {
             final List<ResultQueue.Queued> again = new ArrayList<>();
             for (final ResultQueue.Queued entry : early.drain()) {
                 forget(sentSuccesses, entry);
-                if (ending == Ending.ENDED && entry.taskId() == null) {
+                if (ending != Ending.REFUSED && entry.taskId() == null) {
                     lost(task(entry), ending);
                 }
                 else {
@@ -318,11 +318,11 @@ final class ResultOutbox {
 
     private static void lost(final String task, final Ending ending) {
 
-        if (ending == Ending.ENDED) {
-            Log.warnv("fermion-client=result-unknown {0}: its connection ended, fermion may have taken it; not sent again", task);
+        if (ending == Ending.REFUSED) {
+            Log.warnv("fermion-client=result-lost {0}: its connection was refused, too late to send it once more; fermion sends the task again, which runs again", task);
         }
         else {
-            Log.warnv("fermion-client=result-lost {0}: its connection was refused, too late to send it once more; fermion sends the task again, which runs again", task);
+            Log.warnv("fermion-client=result-unknown {0}: its connection ended, fermion may have taken it; not sent again, the task runs again if it had not", task);
         }
     }
 

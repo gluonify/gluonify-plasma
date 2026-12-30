@@ -210,8 +210,8 @@ class FermionClientRefusedTest {
         lose(former);
         connect("current");
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
-            hear(former, new FermionMsg.Error(null, "invalid token"));
-            hear(former, new FermionMsg.Error(null, "invalid token"));
+            hear(former, ending(REFUSED));
+            hear(former, ending(REFUSED));
             assertEquals(1, warnings.with("result-lost correlationId=c-" + FAILURE + " step=S taskId=" + FAILURE).size(), "said once");
             assertEquals(List.of(), warnings.with(SUCCESS), "this one is remembered: it answers a resend");
         }
@@ -402,5 +402,33 @@ class FermionClientRefusedTest {
             assertEquals(1, warnings.with("starts-lost count=1").size());
         }
         assertEquals(List.of("s-1", "s-2"), starts(connect("next")), "queue-size of them");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {ENDED, "SOMETHING_NEW"})
+    void aResultWithoutAnEntryIsSentAgainOnlyAfterARefusal(final String code) {
+
+        final PlainFermionFixtures.Link link = connect("silent");
+        endWithoutEntry();
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(link, ending(code));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-old").size());
+        }
+        assertEquals(0, client.queuedResultCount(), "a second copy can count for a later entry of a loop");
+    }
+
+    @Test
+    void aLateEndWithoutACodeIsNotCalledARefusal() {
+
+        final PlainFermionFixtures.Link former = connect("former");
+        end(FAILURE);
+        lose(former);
+        connect("current");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(former, ending(null));
+            assertEquals(1, warnings.with("result-unknown").size());
+            assertEquals(List.of(), warnings.with("refused"));
+        }
     }
 }
