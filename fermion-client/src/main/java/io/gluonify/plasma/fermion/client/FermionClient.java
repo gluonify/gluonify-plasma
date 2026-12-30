@@ -205,6 +205,21 @@ public class FermionClient {
         errorMessageSink.set(sink);
     }
 
+    /**
+     * Notes a frame of fermion: one without an instance refuses the connection, any other shows that the connection is accepted.
+     *
+     * @param msg the frame
+     */
+    void heard(final FermionMsg msg) {
+
+        if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && (correlationId == null || correlationId.isBlank())) {
+            outbox.refused();
+        }
+        else {
+            outbox.accepted();
+        }
+    }
+
     void fireWorkflowError(final FermionMsg.Error error) {
 
         final BiConsumer<String, String> sink = errorSink.get();
@@ -407,6 +422,7 @@ public class FermionClient {
                     internalTls.name().ifPresent(connector::tlsConfigurationName);
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
+                outbox.opened();
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
                 connection.set(opened);

@@ -135,6 +135,19 @@ final class ResultQueue {
     }
 
     /**
+     * Removes every entry.
+     *
+     * @return the entries, oldest first
+     */
+    List<Queued> drain() {
+
+        final List<Queued> all = new ArrayList<>(entries);
+        entries.clear();
+        bytes = 0;
+        return all;
+    }
+
+    /**
      * Removes the entries of the task a {@code Cancel} names.
      *
      * @param cancel the cancel

@@ -79,6 +79,7 @@ class ResultOutboxTest {
     @Test
     void theMemoryOfTheSuccessesIsBoundedOldestFirst() {
 
+        outbox.accepted();
         for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
             succeed("t-" + i, true);
         }
@@ -88,6 +89,19 @@ class ResultOutboxTest {
         outbox.send(link.connection(), false, big, mapper.writeValueAsString(big));
         assertNull(outbox.successOf("t-big"), "larger than the memory: sent, not remembered");
         assertNotNull(outbox.successOf("t-1"), "and it evicts nothing else");
+    }
+
+    @Test
+    void theResultsSentBeforeFermionSpokeAreBoundedTheOldestTakenForDelivered() {
+
+        for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
+            succeed("t-" + i, true);
+        }
+        outbox.refused();
+        assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting());
+        assertNotNull(outbox.successOf("t-0"), "remembered as delivered");
+        outbox.refused();
+        assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting(), "one refusal for each connection");
     }
 
     @Test

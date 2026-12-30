@@ -102,6 +102,7 @@ public class FermionClientEndpoint {
             Log.errorv(e, "fermion-client=parse error={0}", e.getMessage());
             return null;
         }
+        client.heard(msg);
         return switch (msg) {
             case final FermionMsg.Error error -> {
                 client.fireWorkflowError(error);

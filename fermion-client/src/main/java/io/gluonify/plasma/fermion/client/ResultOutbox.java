@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
 
 /**
@@ -16,6 +17,9 @@ import java.util.function.Supplier;
  * that a command fermion sends again for an entry whose success it has not received (a resend after a reconnection, a result lost with
  * its connection) is answered with that result instead of running the task again. A failed result is never used as an answer: a fermion
  * that did not receive it wants the task run again, and an earlier one retries a failure under the same {@code taskId}.
+ * <p>
+ * Nothing answers an accepted {@code auth}: until fermion says something on a connection it may still refuse it, and then it took nothing of
+ * what was sent there. The results sent meanwhile are kept (same bounds as the memory) and wait again after a refusal, in their order.
  * <p>
  * Thread-safe: every change happens under the outbox's own lock, every send under it is bounded ({@code send-timeout}); the lookup of a
  * successful result by entry ({@link #successOf(String)}) reads concurrent maps without the lock.
@@ -30,6 +34,19 @@ final class ResultOutbox {
     /** Bound on the total UTF-8 size of the successful results remembered after they were sent (4 MiB). */
     static final long REMEMBERED_BYTES = 4L << 20;
 
+    /** What fermion has said on the connection held now. */
+    private enum Peer {
+
+        /** Nothing yet: it may still refuse the connection. */
+        SILENT,
+
+        /** Something else than a refusal. */
+        ACCEPTED,
+
+        /** A refusal: it closes the connection and takes nothing from it. */
+        REFUSED
+    }
+
     private final Object lock = new Object();
 
     private final Supplier<FermionClientConfig> config;
@@ -43,6 +60,11 @@ final class ResultOutbox {
     private final ResultQueue waiting = new ResultQueue(this::onDropped);
 
     private final ResultQueue sent = new ResultQueue(e -> forget(sentSuccesses, e));
+
+    /** Results sent while fermion was silent on the connection; past the bounds the oldest is taken for delivered. Its successes are in the index of the sent ones. */
+    private final ResultQueue early = new ResultQueue(this::remember);
+
+    private final AtomicReference<Peer> peer = new AtomicReference<>(Peer.SILENT);
 
     /**
      * An empty outbox.
@@ -100,11 +122,11 @@ final class ResultOutbox {
 
         final ResultQueue.Queued entry = ResultQueue.Queued.of(result, frame);
         synchronized (lock) {
-            if (current != null && current.isOpen()) {
+            if (current != null && current.isOpen() && peer.get() != Peer.REFUSED) {
                 try {
                     replay(current);
                     sendBounded(current, frame, config.get().sendTimeout());
-                    remember(entry);
+                    passed(entry);
                     return;
                 }
                 catch (final RuntimeException e) {
@@ -115,10 +137,71 @@ final class ResultOutbox {
                 Log.warnv("fermion-client=shutdown correlationId={0} taskId={1} result not delivered", result.correlationId(), result.taskId());
                 return;
             }
-            index(waitingSuccesses, entry);
-            waiting.add(entry, config.get().resultQueueSize(), config.get().resultQueueBytes().asLongValue());
+            await(entry);
             Log.infov("fermion-client=result-queued correlationId={0} taskId={1} queued={2}", result.correlationId(), result.taskId(), waiting.size());
         }
+    }
+
+    /** A new connection, before its first frame: the previous one ended without a refusal, or its results already wait again. */
+    void opened() {
+
+        synchronized (lock) {
+            deliverEarly();
+            peer.set(Peer.SILENT);
+        }
+    }
+
+    /** Fermion said something on the connection: it did not refuse it, and what was sent on it is delivered. */
+    void accepted() {
+
+        if (peer.get() != Peer.SILENT) {
+            return; // without the lock, which a stalled send may hold
+        }
+        synchronized (lock) {
+            if (peer.compareAndSet(Peer.SILENT, Peer.ACCEPTED)) {
+                deliverEarly();
+            }
+        }
+    }
+
+    /** Fermion refused the connection. The results sent on it wait again, before the others; nothing once it had accepted it. */
+    void refused() {
+
+        synchronized (lock) {
+            if (!peer.compareAndSet(Peer.SILENT, Peer.REFUSED)) {
+                return;
+            }
+            final List<ResultQueue.Queued> again = early.drain();
+            if (again.isEmpty()) {
+                return;
+            }
+            again.forEach(e -> forget(sentSuccesses, e));
+            again.addAll(waiting.drain());
+            again.forEach(this::await);
+            Log.infov("fermion-client=connection-refused queued={0}: the results sent on it wait again", waiting.size());
+        }
+    }
+
+    private void deliverEarly() {
+
+        early.drain().forEach(this::remember);
+    }
+
+    private void await(final ResultQueue.Queued entry) {
+
+        index(waitingSuccesses, entry);
+        waiting.add(entry, config.get().resultQueueSize(), config.get().resultQueueBytes().asLongValue());
+    }
+
+    /** The send of a result succeeded: it is delivered, unless fermion may still refuse the connection. */
+    private void passed(final ResultQueue.Queued entry) {
+
+        if (peer.get() == Peer.ACCEPTED) {
+            remember(entry);
+            return;
+        }
+        index(sentSuccesses, entry);
+        early.add(entry, REMEMBERED_COUNT, REMEMBERED_BYTES);
     }
 
     private void remember(final ResultQueue.Queued entry) {
@@ -130,7 +213,8 @@ final class ResultOutbox {
     }
 
     /**
-     * Sends the results waiting, oldest first; each leaves the queue once sent. A failure stops the replay and leaves the rest waiting.
+     * Sends the results waiting, oldest first; each leaves the queue once sent. A failure stops the replay and leaves the rest waiting. Nothing on
+     * a connection fermion refused.
      *
      * @param target the connection
      * @throws RuntimeException when a send fails or times out
@@ -138,12 +222,15 @@ final class ResultOutbox {
     void replay(final WebSocketClientConnection target) {
 
         synchronized (lock) {
+            if (peer.get() == Peer.REFUSED) {
+                return;
+            }
             final int count = waiting.size();
             ResultQueue.Queued next;
             while ((next = waiting.peek()) != null) {
                 sendBounded(target, next.frame(), config.get().sendTimeout());
                 forget(waitingSuccesses, waiting.poll());
-                remember(next);
+                passed(next);
             }
             if (count > 0) {
                 Log.infov("fermion-client=results-replayed count={0}", count);
@@ -205,6 +292,7 @@ final class ResultOutbox {
 
         synchronized (lock) {
             sent.cancel(cancel).forEach(e -> forget(sentSuccesses, e));
+            early.cancel(cancel).forEach(e -> forget(sentSuccesses, e));
             final List<ResultQueue.Queued> removed = waiting.cancel(cancel);
             removed.forEach(e -> forget(waitingSuccesses, e));
             return removed.size();
