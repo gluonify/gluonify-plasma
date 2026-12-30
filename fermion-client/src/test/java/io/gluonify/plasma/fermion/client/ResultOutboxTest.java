@@ -296,4 +296,16 @@ class ResultOutboxTest {
             assertEquals(List.of(), warnings.with("taskId=f-0."), "the names are bounded too");
         }
     }
+
+    @Test
+    void aLateClosingErrorOfAnAcceptedConnectionNamesNothing() {
+
+        failOnePastTheBound();
+        outbox.accepted(link.id);
+        outbox.opened("next");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertFalse(outbox.refused(link.id));
+            assertEquals(List.of(), warnings.with("result-lost"), "fermion had accepted it: they are delivered");
+        }
+    }
 }

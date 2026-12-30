@@ -212,9 +212,14 @@ final class ResultOutbox {
 
         synchronized (lock) {
             final Session last = session.get();
-            final List<ResultQueue.Queued> taken = last.peer() == Peer.SILENT ? early.drain() : List.of();
-            former = new Former(last.id(), Stream.concat(passedOver.stream(), taken.stream().filter(e -> !remembered(e)).map(ResultOutbox::task)).toList());
-            taken.forEach(this::remember);
+            if (last.peer() == Peer.SILENT) {
+                final List<ResultQueue.Queued> taken = early.drain();
+                former = new Former(last.id(), Stream.concat(passedOver.stream(), taken.stream().filter(e -> !remembered(e)).map(ResultOutbox::task)).toList());
+                taken.forEach(this::remember);
+            }
+            else {
+                former = new Former(null, List.of());
+            }
             deliverEarly();
             session.set(new Session(connection, Peer.SILENT));
         }
