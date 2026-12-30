@@ -207,15 +207,15 @@ public class FermionClient {
 
     /**
      * Notes a frame of fermion: an error without an instance refuses the connection, any other frame shows that it is accepted. A refused
-     * connection is closed here too: fermion closes it, but not when the error answers a {@code Start} sent without an instance. A wrong guess
-     * so costs one reconnection. A frame of a former connection says nothing of the one held now.
+     * connection is closed here too: fermion closes it, but not when the error answers a {@code Start} sent with a {@code null}
+     * instance (a blank one comes back blank). A wrong guess so costs one reconnection. A frame of a former connection says nothing of the one held now.
      *
      * @param from the connection it came on
      * @param msg  the frame
      */
     void heard(final WebSocketClientConnection from, final FermionMsg msg) {
 
-        if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && (correlationId == null || correlationId.isBlank())) {
+        if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && correlationId == null) {
             if (outbox.refused(from.id())) {
                 Log.warnv("fermion-client=connection-refused node={0}: closed, tried again at the reconnect interval", identity.id());
                 closeQuietly(from); // before taking the lock: a send stalled under it then fails at once and frees its holder

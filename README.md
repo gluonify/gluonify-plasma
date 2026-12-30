@@ -514,6 +514,10 @@ No platform repository calls the removed forms any more (audit of every sibling 
 | `UsageMeter.add(at, subject, unit, dims, quantity, internal, onBehalfOf)` | `add(at, subject, new UsageMeter.Measure(unit, dims, quantity), new UsageMeter.Attribution(internal, onBehalfOf))` | gluonify-calorimeter `UsageLedgerLateReplicasTest.java:322` (test) |
 | `UsageReport.of(component, version, instance, node, at, process, cgroup, attribution, shares[, storageBytes])` | `UsageReport.of(new Identity(component, version, instance, node), new Snapshot(at, process, cgroup), attribution, shares[, storageBytes])` | none |
 
+**Changed in the version after 0.8.0**:
+
+- `FermionClientEndpoint.onMessage(String)` is now `onMessage(String, WebSocketClientConnection)`: a frame counts for the connection it came on. Only Quarkus calls it; an application that called it, in a test for instance, passes the connection.
+
 ## License
 
 Copyright (c) 2026 Gluonify.

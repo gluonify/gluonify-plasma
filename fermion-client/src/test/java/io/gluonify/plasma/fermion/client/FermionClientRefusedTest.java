@@ -111,7 +111,7 @@ class FermionClientRefusedTest {
 
         final PlainFermionFixtures.Link refused = connect("refused");
         refused.closeFails = true;
-        hear(refused, new FermionMsg.Error(" ", "unknown workflow"));
+        hear(refused, new FermionMsg.Error(null, "unknown workflow"));
         assertEquals(List.of("close"), refused.events, "fermion may keep it: the answer to a start without an instance");
         assertFalse(client.isConnected(), "even when it cannot be closed");
         end(FAILURE);
@@ -222,5 +222,16 @@ class FermionClientRefusedTest {
             hear(former, new FermionMsg.Error(null, "closed after an error"));
             assertEquals(List.of(), warnings.with("result-lost"));
         }
+    }
+
+    @Test
+    void theAnswerToAStartWithABlankInstanceIsNotARefusal() {
+
+        final PlainFermionFixtures.Link link = connect("accepted");
+        end(FAILURE);
+        hear(link, new FermionMsg.Error("", "unknown workflow"));
+        assertEquals(List.of(), link.events, "fermion refuses a connection without any instance: this one it kept");
+        assertTrue(client.isConnected());
+        assertEquals(0, client.queuedResultCount());
     }
 }
