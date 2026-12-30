@@ -1,6 +1,7 @@
 package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -79,7 +80,8 @@ class ResultOutboxTest {
     @Test
     void theMemoryOfTheSuccessesIsBoundedOldestFirst() {
 
-        outbox.accepted();
+        outbox.opened(link.id);
+        outbox.accepted(link.id);
         for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
             succeed("t-" + i, true);
         }
@@ -94,13 +96,15 @@ class ResultOutboxTest {
     @Test
     void theResultsSentBeforeFermionSpokeAreBoundedTheOldestTakenForDelivered() {
 
+        outbox.opened(link.id);
         for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
             succeed("t-" + i, true);
         }
-        outbox.refused();
+        assertFalse(outbox.refused("former"));
+        assertTrue(outbox.refused(link.id));
         assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting());
         assertNotNull(outbox.successOf("t-0"), "remembered as delivered");
-        outbox.refused();
+        assertFalse(outbox.refused(link.id));
         assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting(), "one refusal for each connection");
     }
 

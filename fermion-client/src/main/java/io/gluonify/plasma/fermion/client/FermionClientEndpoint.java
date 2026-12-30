@@ -88,12 +88,13 @@ public class FermionClientEndpoint {
      * Handles one frame from fermion: runs a {@code Command} (its result goes through the client, see the class comment), passes a
      * {@code Cancel}, relays {@code Error} and {@code Done}.
      *
-     * @param raw the frame
+     * @param raw        the frame
+     * @param connection the connection it came on
      * @return the immediate answer (the acknowledgement of a {@code Cancel} for a task that does not run here), {@code null} for none
      */
     @OnTextMessage
     @Blocking
-    public String onMessage(final String raw) {
+    public String onMessage(final String raw, final WebSocketClientConnection connection) {
         final FermionMsg msg;
         try {
             msg = mapper.readValue(raw, FermionMsg.class);
@@ -102,7 +103,7 @@ public class FermionClientEndpoint {
             Log.errorv(e, "fermion-client=parse error={0}", e.getMessage());
             return null;
         }
-        client.heard(msg);
+        client.heard(connection, msg);
         return switch (msg) {
             case final FermionMsg.Error error -> {
                 client.fireWorkflowError(error);

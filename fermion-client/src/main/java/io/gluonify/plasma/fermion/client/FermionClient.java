@@ -206,17 +206,26 @@ public class FermionClient {
     }
 
     /**
-     * Notes a frame of fermion: one without an instance refuses the connection, any other shows that the connection is accepted.
+     * Notes a frame of fermion: an error without an instance refuses the connection, any other frame shows that it is accepted. A refused
+     * connection is closed here too: fermion closes it, but not when the error answers a {@code Start} sent without an instance. A wrong guess
+     * so costs one reconnection. A frame of a former connection says nothing of the one held now.
      *
-     * @param msg the frame
+     * @param from the connection it came on
+     * @param msg  the frame
      */
-    void heard(final FermionMsg msg) {
+    void heard(final WebSocketClientConnection from, final FermionMsg msg) {
 
         if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && (correlationId == null || correlationId.isBlank())) {
-            outbox.refused();
+            if (outbox.refused(from.id())) {
+                Log.warnv("fermion-client=connection-refused node={0}: closed, tried again at the reconnect interval", identity.id());
+                closeQuietly(from); // before taking the lock: a send stalled under it then fails at once and frees its holder
+                synchronized (lock) {
+                    connectionLost(from);
+                }
+            }
         }
         else {
-            outbox.accepted();
+            outbox.accepted(from.id());
         }
     }
 
@@ -332,6 +341,7 @@ public class FermionClient {
                 Log.warnv("fermion-client=shutdown node={0} pending={1} not submitted", identity.id(), pending.size());
             }
         }
+        // Not counted: the results sent before fermion said anything on the connection, probably delivered
         final int waiting = outbox.waiting();
         if (waiting > 0) {
             Log.warnv("fermion-client=shutdown node={0} results={1} not delivered", identity.id(), waiting);
@@ -422,7 +432,7 @@ public class FermionClient {
                     internalTls.name().ifPresent(connector::tlsConfigurationName);
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
-                outbox.opened();
+                outbox.opened(opened.id());
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
                 connection.set(opened);

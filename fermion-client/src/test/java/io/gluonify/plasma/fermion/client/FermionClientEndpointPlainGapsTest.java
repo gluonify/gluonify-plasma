@@ -65,7 +65,7 @@ class FermionClientEndpointPlainGapsTest {
 
     /** Runs a command: no immediate answer, its result goes out through the client's connection. */
     FermionMsg.Result ran(final FermionClientEndpoint e, final String frame) {
-        assertNull(e.onMessage(frame), "a result goes through the client, not as the answer");
+        assertNull(e.onMessage(frame, link.connection()), "a result goes through the client, not as the answer");
         return results().getLast();
     }
 
@@ -91,8 +91,8 @@ class FermionClientEndpointPlainGapsTest {
     @Test
     void anUnreadableFrameIsDroppedWithoutAnAnswer() {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
-        assertNull(e.onMessage("not json"));
-        assertNull(e.onMessage("{\"type\":\"unknown-type\"}"));
+        assertNull(e.onMessage("not json", link.connection()));
+        assertNull(e.onMessage("{\"type\":\"unknown-type\"}", link.connection()));
     }
 
     @Test
@@ -101,8 +101,8 @@ class FermionClientEndpointPlainGapsTest {
         final List<String> seen = new CopyOnWriteArrayList<>();
         client.onWorkflowError((id, message) -> seen.add("error " + id + " " + message));
         client.onWorkflowDone((id, payload) -> seen.add("done " + id + " " + payload));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Error("c-9", "workflow missing"))));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Done("c-9", null, "w", Map.of("n", 1)))));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Error("c-9", "workflow missing")), link.connection()));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Done("c-9", null, "w", Map.of("n", 1))), link.connection()));
         assertEquals(List.of("error c-9 workflow missing", "done c-9 {n=1}"), seen);
     }
 
@@ -112,8 +112,8 @@ class FermionClientEndpointPlainGapsTest {
         final List<String> seen = new CopyOnWriteArrayList<>();
         client.onWorkflowErrorMessage(error -> seen.add("error " + error.correlationId() + " " + error.executionId()));
         client.onWorkflowDoneMessage(done -> seen.add("done " + done.correlationId() + " " + done.executionId()));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Error("c-9", "abandoned", "run-1"))));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Done("c-9", null, "w", Map.of(), "run-2"))));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Error("c-9", "abandoned", "run-1")), link.connection()));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Done("c-9", null, "w", Map.of(), "run-2")), link.connection()));
         assertEquals(List.of("error c-9 run-1", "done c-9 run-2"), seen);
     }
 
@@ -122,7 +122,7 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
         for (final FermionMsg unexpected : List.<FermionMsg>of(new FermionMsg.Auth("t"), new FermionMsg.Start("w", "c", null, Map.of(), null),
                 FermionMsg.Result.ok(new FermionMsg.Command("c", null, "a", Map.of(), null), Map.of()), FermionMsg.Progress.of(new FermionMsg.Command("c", null, "a", Map.of(), null), null))) {
-            assertNull(e.onMessage(mapper.writeValueAsString(unexpected)), unexpected.getClass().getSimpleName());
+            assertNull(e.onMessage(mapper.writeValueAsString(unexpected), link.connection()), unexpected.getClass().getSimpleName());
         }
     }
 
@@ -206,7 +206,7 @@ class FermionClientEndpointPlainGapsTest {
             return Map.of("done", true);
         }));
         link.open = false;
-        assertNull(e.onMessage(command("WORK", null)));
+        assertNull(e.onMessage(command("WORK", null), link.connection()));
         assertTrue(link.sent.isEmpty());
         assertEquals(1, client.queuedResultCount(), "kept for the next connection");
     }
@@ -232,7 +232,7 @@ class FermionClientEndpointPlainGapsTest {
         }
         final FermionClientEndpoint noConnection = endpoint(Duration.ofMillis(10), handler("QUICK", c -> Map.of()));
         link.open = false;
-        assertNull(noConnection.onMessage(command("QUICK", null)));
+        assertNull(noConnection.onMessage(command("QUICK", null), link.connection()));
         assertTrue(sent(FermionMsg.Progress.class).isEmpty());
         assertEquals(1, client.queuedResultCount());
     }
@@ -242,11 +242,11 @@ class FermionClientEndpointPlainGapsTest {
     @Test
     void aCancelOfATaskThatDoesNotRunHereIsAcknowledgedAsInterrupted() throws Exception {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
-        final FermionMsg.Result byInstance = answer(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "A", "deleted", false))));
+        final FermionMsg.Result byInstance = answer(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "A", "deleted", false)), link.connection()));
         assertFalse(byInstance.success());
         assertEquals(FermionMsg.Cancel.INTERRUPTED, byInstance.errorKind());
         assertEquals("deleted", byInstance.error());
-        final FermionMsg.Result byStep = answer(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", "Task_9", "A", "gone", true))));
+        final FermionMsg.Result byStep = answer(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", "Task_9", "A", "gone", true)), link.connection()));
         assertEquals("Task_9", byStep.stepId());
     }
 
@@ -278,7 +278,7 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, blocking);
         final Thread task = new Thread(() -> {
             try {
-                e.onMessage(command("BLOCK", "Task_B"));
+                e.onMessage(command("BLOCK", "Task_B"), link.connection());
             }
             catch (final Exception ex) {
                 throw new IllegalStateException(ex);
@@ -286,8 +286,8 @@ class FermionClientEndpointPlainGapsTest {
         });
         task.start();
         assertTrue(running.await(30, TimeUnit.SECONDS));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", "Task_B", "BLOCK", "stop", true))), "passed to the handler: no answer of its own");
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "BLOCK", "stop", false))), "found by instance; its failure is only logged");
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", "Task_B", "BLOCK", "stop", true)), link.connection()), "passed to the handler: no answer of its own");
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "BLOCK", "stop", false)), link.connection()), "found by instance; its failure is only logged");
         task.join(30_000);
         assertFalse(task.isAlive());
     }
@@ -343,7 +343,7 @@ class FermionClientEndpointPlainGapsTest {
 
     /** Runs {@code frame} on its own thread, as the concurrent endpoint does (its result goes out on the link). */
     Thread onThread(final FermionClientEndpoint e, final String frame) {
-        final Thread t = new Thread(() -> e.onMessage(frame));
+        final Thread t = new Thread(() -> e.onMessage(frame, link.connection()));
         t.start();
         return t;
     }
@@ -380,9 +380,9 @@ class FermionClientEndpointPlainGapsTest {
         final Thread old = onThread(e, held("t-old", "t-old"));
         final Thread fresh = onThread(e, held("t-new", "t-new"));
         assertTrue(holding.started.await(30, TimeUnit.SECONDS));
-        assertNull(e.onMessage(cancelOf("t-old")), "passed to the handler of that entry");
+        assertNull(e.onMessage(cancelOf("t-old"), link.connection()), "passed to the handler of that entry");
         assertEquals(List.of("t-old<-t-old"), holding.cancelled, "the other entry of the same step keeps running");
-        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-gone")));
+        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-gone"), link.connection()));
         assertEquals(FermionMsg.Cancel.INTERRUPTED, ack.errorKind());
         assertEquals("t-gone", ack.taskId(), "the acknowledgement names the entry fermion asked to stop");
         assertEquals("Task_T", ack.stepId());
@@ -401,8 +401,8 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
         final Thread task = onThread(e, held("a", "t-1"));
         assertTrue(holding.started.await(30, TimeUnit.SECONDS));
-        assertNull(e.onMessage(cancelOf(null)), "a fermion that sends taskId on commands only");
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "HOLD", "deleted", false))), "by instance");
+        assertNull(e.onMessage(cancelOf(null), link.connection()), "a fermion that sends taskId on commands only");
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "HOLD", "deleted", false)), link.connection()), "by instance");
         assertEquals(List.of("a<-null", "a<-null"), holding.cancelled);
         holding.release("a").countDown();
         task.join(30_000);
@@ -415,7 +415,7 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
         final Thread task = onThread(e, held("a", null));
         assertTrue(holding.started.await(30, TimeUnit.SECONDS));
-        assertNull(e.onMessage(cancelOf("t-1")), "the command came before fermion named its entries");
+        assertNull(e.onMessage(cancelOf("t-1"), link.connection()), "the command came before fermion named its entries");
         assertEquals(List.of("a<-t-1"), holding.cancelled);
         holding.release("a").countDown();
         task.join(30_000);
@@ -432,7 +432,7 @@ class FermionClientEndpointPlainGapsTest {
         assertTrue(holding.started.await(30, TimeUnit.SECONDS), "both tasks run under the same instance and step");
         holding.release("a").countDown();
         first.join(30_000);
-        assertNull(e.onMessage(cancelOf(null)), "the end of the first task did not forget the second");
+        assertNull(e.onMessage(cancelOf(null), link.connection()), "the end of the first task did not forget the second");
         assertEquals(List.of("b<-null"), holding.cancelled);
         holding.release("b").countDown();
         later.join(30_000);
@@ -519,7 +519,7 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, holding);
         final Thread task = onThread(e, held("a", "t-1"));
         assertTrue(holding.started.await(30, TimeUnit.SECONDS));
-        assertNull(e.onMessage(held("a", "t-1")), "not started: the running one answers");
+        assertNull(e.onMessage(held("a", "t-1"), link.connection()), "not started: the running one answers");
         final List<FermionMsg.Progress> beats = sent(FermionMsg.Progress.class);
         assertEquals(1, beats.size());
         assertEquals("t-1", beats.getFirst().taskId());
@@ -537,11 +537,11 @@ class FermionClientEndpointPlainGapsTest {
         }));
         final String withEntry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_1", "t-q"));
         cutTo(new PlainFermionFixtures.Link("c-2"));
-        assertNull(e.onMessage(withEntry));
-        assertNull(e.onMessage(withEntry), "its result waits for the hello");
+        assertNull(e.onMessage(withEntry, link.connection()));
+        assertNull(e.onMessage(withEntry, link.connection()), "its result waits for the hello");
         assertEquals(List.of("t-q"), runs);
-        assertNull(e.onMessage(command("ECHO", "Task_1")));
-        assertNull(e.onMessage(command("ECHO", "Task_1")));
+        assertNull(e.onMessage(command("ECHO", "Task_1"), link.connection()));
+        assertNull(e.onMessage(command("ECHO", "Task_1"), link.connection()));
         assertEquals(List.of("t-q", "null", "null"), runs, "without taskId a resend cannot be told from a new entry");
         assertEquals(3, client.queuedResultCount());
     }
@@ -559,7 +559,7 @@ class FermionClientEndpointPlainGapsTest {
         final PlainFermionFixtures.Link second = new PlainFermionFixtures.Link("c-2");
         cutTo(second);
         client.connect();
-        assertNull(e.onMessage(withEntry), "the result was sent but fermion resends after the reconnection");
+        assertNull(e.onMessage(withEntry, link.connection()), "the result was sent but fermion resends after the reconnection");
         assertEquals(List.of("t-done"), runs, "not run again");
         final FermionMsg.Result again = assertInstanceOf(FermionMsg.Result.class, frames(second).getLast());
         assertEquals(first, again, "the same result, sent again on the connection held now");
@@ -579,7 +579,7 @@ class FermionClientEndpointPlainGapsTest {
         assertFalse(ran(e, withEntry).success());
         assertTrue(ran(e, withEntry).success(), "the retry ran");
         assertEquals(List.of("t-retry", "t-retry"), runs);
-        assertNull(e.onMessage(withEntry));
+        assertNull(e.onMessage(withEntry, link.connection()));
         assertEquals(2, runs.size(), "once it succeeded, a resend is answered, not run");
         assertEquals(3, results().size());
     }
@@ -596,11 +596,11 @@ class FermionClientEndpointPlainGapsTest {
         }));
         link.onSend = f -> {
             if (f.contains("disk is gone") && during.isEmpty()) {
-                e.onMessage(retry);
+                e.onMessage(retry, link.connection());
             }
         };
         final String failing = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "FAIL", Map.of(), "Task_1", "t-f"));
-        assertNull(e.onMessage(failing));
+        assertNull(e.onMessage(failing, link.connection()));
         assertEquals(List.of("retry ran"), during, "a retry arriving while the failure is sent is not taken for a resend");
     }
 
@@ -609,10 +609,10 @@ class FermionClientEndpointPlainGapsTest {
         final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("ECHO", c -> Map.of()));
         final PlainFermionFixtures.Link second = new PlainFermionFixtures.Link("c-2");
         cutTo(second);
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_T", "t-cancelled"))));
-        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-2", "tx", "ECHO", Map.of(), "Task_T", "t-kept"))));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_T", "t-cancelled")), link.connection()));
+        assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-2", "tx", "ECHO", Map.of(), "Task_T", "t-kept")), link.connection()));
         assertEquals(2, client.queuedResultCount());
-        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-cancelled")));
+        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-cancelled"), link.connection()));
         assertEquals(FermionMsg.Cancel.INTERRUPTED, ack.errorKind());
         assertEquals("t-cancelled", ack.taskId());
         assertEquals(1, client.queuedResultCount(), "fermion no longer waits for it");

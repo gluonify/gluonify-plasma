@@ -122,4 +122,18 @@ class FermionClientReconnectTest {
         Waits.holds("a single result", () -> received(FermionMsg.Result.class, 0).size() == 1, Duration.ofMillis(500));
         assertEquals(1, TestBeans.Wait.RUNS.get("t-twice").get(), "the handler ran once");
     }
+
+    @Test
+    void anErrorWithoutAnInstanceThatFermionDoesNotFollowByACloseCostsOneReconnection() {
+
+        final int before = FakeFermionServer.sessions;
+        FakeFermionServer.dropAll();
+        await("a connection fermion said nothing on", () -> FakeFermionServer.sessions > before && client.isConnected());
+        final int silent = FakeFermionServer.sessions;
+        FakeFermionServer.send(mapper, new FermionMsg.Error(null, "unknown workflow"));
+        await("the next one", () -> FakeFermionServer.sessions > silent && client.isConnected());
+        TestBeans.Wait.GATE = new CountDownLatch(0);
+        FakeFermionServer.send(mapper, waiting("r4", "t-after"));
+        await("the results go out", () -> received(FermionMsg.Result.class, silent + 1).stream().anyMatch(r -> "t-after".equals(r.taskId())));
+    }
 }

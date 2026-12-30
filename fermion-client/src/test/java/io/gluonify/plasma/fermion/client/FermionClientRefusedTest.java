@@ -1,6 +1,7 @@
 package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -10,14 +11,16 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * A connection fermion refuses (its token) after the client has sent its frames: nothing answers an accepted {@code auth}, so the results went out on it, and fermion
- * took none of them.
+ * A connection fermion refuses (its token) after the client has sent its frames: nothing answers an accepted {@code auth}, so the results went out on it. They
+ * are sent again: fermion drops, by its {@code taskId}, one it had taken.
  *
  * @author David CABILLIC
  */
@@ -58,15 +61,25 @@ class FermionClientRefusedTest {
         return link;
     }
 
+    private static void await(final CountDownLatch latch) {
+
+        try {
+            latch.await(2, TimeUnit.SECONDS);
+        }
+        catch (final InterruptedException _) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
     private void lose(final PlainFermionFixtures.Link link) {
 
         link.open = false;
         client.connectionLost(link.connection());
     }
 
-    private void hear(final FermionMsg message) {
+    private void hear(final PlainFermionFixtures.Link link, final FermionMsg message) {
 
-        assertNull(endpoint.onMessage(mapper.writeValueAsString(message)));
+        assertNull(endpoint.onMessage(mapper.writeValueAsString(message), link.connection()));
     }
 
     private List<String> results(final PlainFermionFixtures.Link link) {
@@ -83,8 +96,8 @@ class FermionClientRefusedTest {
         for (int refusals = 0; refusals < 2; refusals++) {
             final PlainFermionFixtures.Link refused = connect("refused-" + refusals);
             assertEquals(List.of(SUCCESS, FAILURE), results(refused));
-            hear(new FermionMsg.Error(null, "invalid token"));
-            assertEquals(2, client.queuedResultCount(), "fermion took nothing");
+            hear(refused, new FermionMsg.Error(null, "invalid token"));
+            assertEquals(2, client.queuedResultCount(), "they wait again");
             assertNotNull(client.successOf(SUCCESS), "still known: a resend does not run the task again");
             lose(refused);
         }
@@ -94,16 +107,54 @@ class FermionClientRefusedTest {
     }
 
     @Test
-    void aResultThatEndsBetweenTheRefusalAndTheCloseWaits() {
+    void aRefusedConnectionIsClosedHereToo() {
 
         final PlainFermionFixtures.Link refused = connect("refused");
-        hear(new FermionMsg.Error("", "invalid token"));
+        refused.closeFails = true;
+        hear(refused, new FermionMsg.Error(" ", "unknown workflow"));
+        assertEquals(List.of("close"), refused.events, "fermion may keep it: the answer to a start without an instance");
+        assertFalse(client.isConnected(), "even when it cannot be closed");
         end(FAILURE);
-        assertEquals(List.of(), results(refused), "nobody would hear it");
+        assertEquals(List.of(), results(refused));
+        final PlainFermionFixtures.Link accepted = new PlainFermionFixtures.Link("accepted");
+        next[0] = accepted;
         client.reconnect();
-        assertEquals(List.of(), results(refused), "nor after a ping that is still answered");
-        lose(refused);
-        assertEquals(List.of(FAILURE), results(connect("accepted")));
+        assertEquals(List.of(FAILURE), results(accepted), "one reconnection, not a stop");
+    }
+
+    @Test
+    void aRefusalReadBeforeTheClientHoldsTheConnectionEndsItToo() throws InterruptedException {
+
+        final PlainFermionFixtures.Link refused = new PlainFermionFixtures.Link("refused");
+        final CountDownLatch closed = new CountDownLatch(1);
+        refused.closed.whenComplete((done, error) -> closed.countDown());
+        final Thread reader = new Thread(() -> hear(refused, new FermionMsg.Error(null, "invalid token")));
+        refused.onSend = frame -> {
+            if (mapper.readValue(frame, FermionMsg.class) instanceof FermionMsg.Hello) {
+                reader.start();
+                await(closed);
+            }
+        };
+        next[0] = refused;
+        client.connect();
+        reader.join(TimeUnit.SECONDS.toMillis(20));
+        assertFalse(client.isConnected());
+    }
+
+    @Test
+    void aLateFrameOfTheFormerConnectionSaysNothingOfTheNewOne() {
+
+        final PlainFermionFixtures.Link former = connect("former");
+        lose(former);
+        final PlainFermionFixtures.Link current = connect("current");
+        hear(former, new FermionMsg.Error(null, "invalid token"));
+        assertTrue(client.isConnected());
+        assertEquals(List.of(), current.events);
+        end(FAILURE);
+        assertEquals(List.of(FAILURE), results(current), "a healthy connection still takes the results");
+        hear(former, new FermionMsg.Error("c-other", "workflow missing"));
+        hear(current, new FermionMsg.Error(null, "invalid token"));
+        assertEquals(1, client.queuedResultCount(), "nor does it make the new one accepted");
     }
 
     @Test
@@ -112,10 +163,11 @@ class FermionClientRefusedTest {
         final PlainFermionFixtures.Link link = connect("accepted");
         end(SUCCESS);
         end(FAILURE);
-        hear(new FermionMsg.Error("c-other", "workflow missing"));
-        hear(new FermionMsg.Error(null, "closed after an error"));
+        hear(link, new FermionMsg.Error("c-other", "workflow missing"));
+        hear(link, new FermionMsg.Error(null, "closed after an error"));
         assertEquals(0, client.queuedResultCount(), "delivered: this is not a refusal of the connection");
         assertNotNull(client.successOf(SUCCESS));
+        assertEquals(List.of(), link.events, "not closed here");
         lose(link);
         assertEquals(List.of(), results(connect("next")), "nothing twice");
     }
@@ -137,7 +189,7 @@ class FermionClientRefusedTest {
         end(SUCCESS);
         client.cancelQueued(new FermionMsg.Cancel("c-" + SUCCESS, "S", "A", "deleted", false, SUCCESS));
         assertNull(client.successOf(SUCCESS));
-        hear(new FermionMsg.Error(null, "invalid token"));
+        hear(link, new FermionMsg.Error(null, "invalid token"));
         assertEquals(0, client.queuedResultCount());
         assertTrue(link.sent.size() > 0);
     }
