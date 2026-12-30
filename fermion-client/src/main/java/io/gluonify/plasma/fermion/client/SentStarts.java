@@ -2,15 +2,20 @@ package io.gluonify.plasma.fermion.client;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * The {@code Start}s sent on a connection since fermion last said something on it, for the connection held now and the one before: they are sent
- * again if that connection turns out never to have been signed in, and only then. Bounded: past the bound they are counted, not kept.
+ * again if that connection turns out never to have been signed in, and only then. Bounded: past the bound only the first {@link #NAMED} names are kept.
  * Thread-safe; nothing is sent under its lock.
  *
  * @author David CABILLIC
  */
 final class SentStarts {
+
+    /** How many {@code correlationId}s a log line names; the others are counted. */
+    static final int NAMED = 100;
 
     private Sent current = new Sent(null);
 
@@ -27,7 +32,11 @@ final class SentStarts {
 
         private final List<WrittenStart> kept = new ArrayList<>();
 
+        private final List<String> beyondNames = new ArrayList<>();
+
         private int beyondCount;
+
+        private boolean told;
 
         private WrittenStart failedSend;
 
@@ -42,10 +51,16 @@ final class SentStarts {
             return kept;
         }
 
-        /** How many more were sent. */
-        int beyond() {
+        /** Those sent past the bound, not kept. */
+        Named beyond() {
 
-            return beyondCount;
+            return Named.of(beyondCount, beyondNames.stream());
+        }
+
+        /** Those not named yet: every one, or none when the next connection has opened since. */
+        Named untold() {
+
+            return told ? Named.of(0, Stream.empty()) : Named.of(kept.size() + beyondCount, Stream.concat(kept.stream().map(WrittenStart::correlationId), beyondNames.stream()));
         }
 
         /** The one whose send failed, {@code null} for none: fermion may have received it, though it is still queued. */
@@ -56,14 +71,34 @@ final class SentStarts {
     }
 
     /**
+     * Some starts, for a log line.
+     *
+     * @param count how many
+     * @param names the {@code correlationId}s of the first {@link #NAMED}
+     * @author David CABILLIC
+     */
+    record Named(int count, String names) {
+
+        private static Named of(final int count, final Stream<String> ids) {
+
+            final String names = ids.limit(NAMED).collect(Collectors.joining(", "));
+            return new Named(count, count > NAMED ? names + " and " + (count - NAMED) + " more" : names);
+        }
+    }
+
+    /**
      * A new connection.
      *
      * @param connection its identifier
+     * @return the starts of the one before, on which fermion had said nothing since; they are kept, for a refusal read late
      */
-    synchronized void opened(final String connection) {
+    synchronized Named opened(final String connection) {
 
         former = current;
         current = new Sent(connection);
+        final Named names = former.untold();
+        former.told = true;
+        return names;
     }
 
     /**
@@ -80,6 +115,9 @@ final class SentStarts {
         }
         else {
             current.beyondCount++;
+            if (current.beyondNames.size() < NAMED) {
+                current.beyondNames.add(start.correlationId());
+            }
         }
     }
 

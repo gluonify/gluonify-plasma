@@ -332,7 +332,7 @@ class FermionClientRefusedTest {
         end(FAILURE);
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(link, ending(code));
-            assertEquals(1, warnings.with("start-unknown correlationId=s-1").size());
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
         }
         assertEquals(List.of("close"), link.events);
         assertEquals(0, client.pendingCount());
@@ -400,7 +400,7 @@ class FermionClientRefusedTest {
         }
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(refused, ending(REFUSED));
-            assertEquals(1, warnings.with("starts-lost count=1").size());
+            assertEquals(1, warnings.with("starts-lost count=1 correlationIds=s-3:").size());
         }
         assertEquals(List.of("s-1", "s-2"), starts(connect("next")), "queue-size of them");
     }
@@ -565,6 +565,51 @@ class FermionClientRefusedTest {
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(link, ending(ENDED));
             assertEquals(1, warnings.with("start-unknown").size(), "named once");
+        }
+    }
+
+    @Test
+    void theStartsOfAConnectionCutWithoutAWordAreNamedWhenTheNextOneOpens() {
+
+        final PlainFermionFixtures.Link cut = connect("cut");
+        start("s-1");
+        start("s-2");
+        lose(cut);
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            final PlainFermionFixtures.Link current = connect("current");
+            assertEquals(1, warnings.with("start-unknown count=2 correlationIds=s-1, s-2:").size());
+            hear(cut, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown").size(), "not named twice");
+            start("s-3");
+            hear(current, new FermionMsg.Error("c-other", "workflow missing"));
+            lose(current);
+            connect("next");
+            assertEquals(1, warnings.with("start-unknown").size(), "fermion spoke after that one");
+        }
+    }
+
+    @Test
+    void theNamesOfTheStartsAreBounded() {
+
+        final int count = 2 + 2 * SentStarts.NAMED;
+        final PlainFermionFixtures.Link link = connect("silent");
+        for (int i = 1; i <= count; i++) {
+            start("s-" + i);
+        }
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown count=202 correlationIds=s-1, s-2, ").size());
+            assertEquals(1, warnings.with(", s-100 and 102 more:").size());
+            assertEquals(1, warnings.with("correlationIds=").size(), "one line");
+        }
+        final PlainFermionFixtures.Link refused = connect("refused");
+        for (int i = 1; i <= count; i++) {
+            start("r-" + i);
+        }
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(refused, ending(REFUSED));
+            assertEquals(1, warnings.with("starts-lost count=200 correlationIds=r-3, ").size());
+            assertEquals(1, warnings.with(", r-102 and 100 more:").size());
         }
     }
 }

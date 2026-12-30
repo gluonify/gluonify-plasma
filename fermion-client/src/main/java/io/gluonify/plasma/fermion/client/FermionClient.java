@@ -248,18 +248,24 @@ public class FermionClient {
         final SentStarts.Sent sent = starts.take(ended.id());
         if (ending == Ending.REFUSED) {
             sent.starts().reversed().forEach(pending::addFirst);
-        }
-        else {
-            final List<WrittenStart> unknown = new ArrayList<>(sent.starts());
-            if (sent.failed() != null && pending.remove(sent.failed())) {
-                unknown.add(sent.failed());
+            final SentStarts.Named lost = sent.beyond();
+            if (lost.count() > 0) {
+                Log.warnv("fermion-client=starts-lost count={0} correlationIds={1}: their connection was refused, so fermion did not start them, and more than"
+                        + " queue-size had been sent: submit them again", lost.count(), lost.names());
             }
-            unknown.forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
-                    + " started it; not sent again, look for its execution first", start.correlationId(), start.workflow()));
+            return;
         }
-        if (sent.beyond() > 0) {
-            Log.warnv("fermion-client=starts-lost count={0} ending={1}: more starts than queue-size were sent before fermion spoke, not sent again", sent.beyond(),
-                    ending);
+        if (sent.failed() != null && pending.remove(sent.failed())) {
+            unknown(new SentStarts.Named(1, sent.failed().correlationId()), "ended");
+        }
+        unknown(sent.untold(), "ended");
+    }
+
+    private static void unknown(final SentStarts.Named starts, final String how) {
+
+        if (starts.count() > 0) {
+            Log.warnv("fermion-client=start-unknown count={0} correlationIds={1}: their connection {2}, fermion may have started them; not sent again unless it says"
+                    + " that it had refused that connection, look for their executions first", starts.count(), starts.names(), how);
         }
     }
 
@@ -477,7 +483,7 @@ public class FermionClient {
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
                 outbox.opened(opened.id());
-                starts.opened(opened.id());
+                unknown(starts.opened(opened.id()), "was cut");
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
                 connection.set(opened);
