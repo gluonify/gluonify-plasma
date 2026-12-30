@@ -30,6 +30,7 @@ import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.eclipse.microprofile.config.ConfigProvider;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
 
 /**
@@ -82,7 +83,7 @@ public class FermionClient {
 
     private final Object lock = new Object();
     private final Object urlLock = new Object();
-    private final Deque<FermionMsg.Start> pending = new ArrayDeque<>();
+    private final Deque<WrittenStart> pending = new ArrayDeque<>();
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
     private final ResultOutbox outbox = new ResultOutbox(() -> config);
     /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
@@ -484,7 +485,7 @@ public class FermionClient {
     }
 
     private void replay(final WebSocketClientConnection target) {
-        FermionMsg.Start next;
+        WrittenStart next;
         while ((next = pending.peekFirst()) != null) {
             submit(target, next);
             pending.pollFirst();
@@ -510,10 +511,22 @@ public class FermionClient {
         }
     }
 
-    /** Sends a {@code Start}, and keeps it until fermion says something on the connection. Under the client's lock. */
-    private void submit(final WebSocketClientConnection target, final FermionMsg.Start start) {
+    private WrittenStart write(final FermionMsg.Start start) {
 
-        send(target, mapper.writeValueAsString(start));
+        try {
+            return new WrittenStart(start.correlationId(), start.workflow(), mapper.writeValueAsString(start));
+        }
+        catch (final JacksonException e) {
+            final FermionClientException refused = new FermionClientException("the start of workflow " + start.workflow() + " cannot be written as JSON");
+            refused.initCause(e);
+            throw refused;
+        }
+    }
+
+    /** Sends a {@code Start}, and keeps it until fermion says something on the connection. Under the client's lock. */
+    private void submit(final WebSocketClientConnection target, final WrittenStart start) {
+
+        send(target, start.frame());
         starts.sent(start, config.queueSize());
     }
 
@@ -675,7 +688,7 @@ public class FermionClient {
         if (!isActive()) {
             throw new FermionClientException("fermion client is not active (no URL or enabled=false)");
         }
-        final FermionMsg.Start start = new FermionMsg.Start(workflow, correlationId, globalTransactionId, payload, organization);
+        final WrittenStart start = write(new FermionMsg.Start(workflow, correlationId, globalTransactionId, payload, organization));
         synchronized (lock) {
             if (pending.isEmpty() && isConnected()) {
                 try {

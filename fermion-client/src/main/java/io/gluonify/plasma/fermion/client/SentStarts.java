@@ -1,6 +1,5 @@
 package io.gluonify.plasma.fermion.client;
 
-import io.gluonify.plasma.fermion.FermionMsg;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -27,7 +26,7 @@ final class SentStarts {
      * @param beyond     how many more were sent
      * @author David CABILLIC
      */
-    record Sent(String connection, List<FermionMsg.Start> starts, int beyond) {
+    record Sent(String connection, List<WrittenStart> starts, int beyond) {
 
         private boolean on(final String id) {
 
@@ -52,13 +51,13 @@ final class SentStarts {
      * @param start the start
      * @param bound how many are kept
      */
-    synchronized void sent(final FermionMsg.Start start, final int bound) {
+    synchronized void sent(final WrittenStart start, final int bound) {
 
         if (current.starts().size() >= bound) {
             current = new Sent(current.connection(), current.starts(), current.beyond() + 1);
             return;
         }
-        final List<FermionMsg.Start> starts = new ArrayList<>(current.starts());
+        final List<WrittenStart> starts = new ArrayList<>(current.starts());
         starts.add(start);
         current = new Sent(current.connection(), List.copyOf(starts), current.beyond());
     }

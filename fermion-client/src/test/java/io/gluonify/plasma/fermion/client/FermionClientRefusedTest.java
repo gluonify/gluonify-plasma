@@ -4,9 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.fermion.FermionMsg;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -430,5 +432,34 @@ class FermionClientRefusedTest {
             assertEquals(1, warnings.with("result-unknown").size());
             assertEquals(List.of(), warnings.with("refused"));
         }
+    }
+
+    @Test
+    void aStartSentAgainIsTheOneSubmitted() {
+
+        final Map<String, Object> payload = new HashMap<>(Map.of("n", 1));
+        final PlainFermionFixtures.Link refused = connect("refused");
+        client.startWorkflow("w", "s-1", payload);
+        payload.put("n", 2);
+        hear(refused, ending(REFUSED));
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(1, after.sent.stream().filter(refused.sent.getLast()::equals).count(), "the same frame");
+    }
+
+    /** A payload that cannot be written. */
+    static final class Unwritable {
+
+        public String getValue() {
+
+            throw new IllegalStateException("no value");
+        }
+    }
+
+    @Test
+    void aStartThatCannotBeWrittenIsRefusedAtOnce() {
+
+        final Map<String, Object> payload = Map.of("bad", new Unwritable());
+        assertThrows(FermionClientException.class, () -> client.startWorkflow("w", "s-1", payload));
+        assertEquals(0, client.pendingCount(), "it would hold the others back for ever");
     }
 }
