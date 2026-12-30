@@ -65,6 +65,9 @@ public class KeyRefresh {
 
         gate.start();
         final Duration time = KeyRefresher.capped(interval);
+        if (!time.equals(interval)) {
+            LOG.warnf("%s (%s) is too long for keys trusted %d minutes: %s applies", OidcTenants.REFRESH_INTERVAL, interval, KeyReads.LONGEST.toMinutes(), time);
+        }
         final Map<String, TenantIdentityProvider> refreshed = new TreeMap<>();
         final Map<String, String> active = OidcTenants.of(config.getPropertyNames());
         active.values().removeIf(prefix -> !OidcTenants.active(config, prefix));

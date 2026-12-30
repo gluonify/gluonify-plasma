@@ -18,13 +18,20 @@ final class CapturedLog extends ExtHandler {
 
     private final List<String> messages = new CopyOnWriteArrayList<>();
 
-    private final Logger logger = Logger.getLogger(KeyRefresher.class.getName());
+    private final Logger logger;
 
     private final String start;
 
     CapturedLog(final String tenant) {
 
-        start = "OIDC tenant " + tenant + ":";
+        this(KeyRefresher.class, "OIDC tenant " + tenant + ":");
+    }
+
+    /** What a class logs, of the messages that start with this text. */
+    CapturedLog(final Class<?> source, final String start) {
+
+        this.start = start;
+        logger = Logger.getLogger(source.getName());
         logger.addHandler(this);
     }
 
