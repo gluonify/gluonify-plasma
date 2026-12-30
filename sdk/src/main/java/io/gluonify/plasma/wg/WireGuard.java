@@ -69,7 +69,7 @@ public final class WireGuard {
     /** Metric of the guard route: any value above 0, the metric of the route the kernel adds with the interface's address, which must win while the tunnel is up. */
     private static final String GUARD_METRIC = "9999";
     /**
-     * Origin of the guard route. By default {@code ip} writes {@code boot}, and systemd-networkd, where it manages the interfaces, removes at each of its starts the routes
+     * Origin of the guard route, and of the mesh's own, which the kernel writes itself. By default {@code ip} writes {@code boot}, and systemd-networkd, where it manages the interfaces, removes at each of its starts the routes
      * of that origin that it did not set itself. It leaves those of the kernel.
      */
     private static final String GUARD_PROTOCOL = "kernel";
@@ -300,7 +300,7 @@ public final class WireGuard {
     private final Property tunnel = new Property("private key or port");
     private final Property address = new Property("address");
     private final Property frame = new Property("MTU");
-    private final Property meshRoute = new Property("route");
+    private final Property meshRoute = new Property(ROUTE);
     /** Whether this process has said that the interface could not be marked. */
     private boolean unmarkedSaid;
     /** Calls in a row that found the interface down. */
@@ -686,7 +686,8 @@ public final class WireGuard {
 
     /**
      * The route the kernel adds with the address, gone when somebody deleted it or when the address was given without it ({@code noprefixroute}): the guard route then refuses
-     * all the traffic of the mesh. It is added, never put in the place of another: a route of the same range through another interface makes the call fail and say so.
+     * all the traffic of the mesh. It is added, never put in the place of another: a route of the same range and the same metric (0) through another interface makes the call
+     * fail and say so. One with another metric stays in the table, and the mesh's wins over it.
      */
     private void repairRoute(final String self) throws IOException, InterruptedException {
 
@@ -730,7 +731,7 @@ public final class WireGuard {
     /** The route as the kernel writes it. */
     private static List<String> routeCommand(final String self) {
 
-        return List.of("ip", ROUTE, ADD, Overlay.SUBNET, DEV, Overlay.INTERFACE, "proto", "kernel", "scope", LINK, "src", self);
+        return List.of("ip", ROUTE, ADD, Overlay.SUBNET, DEV, Overlay.INTERFACE, "proto", GUARD_PROTOCOL, "scope", LINK, "src", self);
     }
 
     /** A peer: only its mesh address is routed to it ({@code allowed-ips} as /32), keepalive to traverse NATs. */

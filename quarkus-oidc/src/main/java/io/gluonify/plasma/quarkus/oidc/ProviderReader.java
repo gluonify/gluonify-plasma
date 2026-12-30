@@ -25,8 +25,8 @@ import org.eclipse.microprofile.config.Config;
 /**
  * Reads a document of the provider in place of Quarkus, whose own client cannot be stopped once the headers are there: a server that sent them and then nothing
  * kept one of its five connections for good. Here one time covers the whole exchange, from the connection to the last byte, and past it the request is reset,
- * which closes its connection. An attempt to connect ends with its read too: the client has five connections for each address, which abandoned attempts would
- * otherwise hold for up to a minute. No redirection is followed: the keys of another host are not the provider's. One client for all tenants, never blocking.
+ * which closes its connection. An attempt to connect ends by itself, at most about twice that time after its start (TCP then TLS, each with the time of the read): the
+ * client has five connections for each address, which abandoned attempts would otherwise hold for up to a minute. No redirection is followed: the keys of another host are not the provider's. One client for all tenants, never blocking.
  *
  * @author David CABILLIC
  */
@@ -72,14 +72,14 @@ public class ProviderReader {
     }
 
     /**
-     * The options of the client: a connection is waited for as long as the read that needs it, not for the minute of Vert.x.
+     * The options of the client: a TCP connection is attempted for as long as a document may take, not for the minute of Vert.x.
      *
      * @param timeout Longest time a read may take, its {@code HEAD} included
      * @return The options
      */
     static HttpClientOptions options(final Duration timeout) {
 
-        return new HttpClientOptions().setConnectTimeout((int) Math.clamp(ProviderReadFilter.forDocument(timeout).toMillis(), 1, Integer.MAX_VALUE));
+        return new HttpClientOptions().setConnectTimeout(Math.clamp(ProviderReadFilter.forDocument(timeout).toMillis(), 1, Integer.MAX_VALUE));
     }
 
     @PreDestroy
