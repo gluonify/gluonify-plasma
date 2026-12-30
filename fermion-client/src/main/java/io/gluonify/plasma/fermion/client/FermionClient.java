@@ -234,21 +234,28 @@ public class FermionClient {
 
         if (outbox.ended(from.id(), ending)) {
             Log.warnv("fermion-client=connection-ended node={0} ending={1}: closed, tried again at the reconnect interval", identity.id(), ending);
-            end(from);
+            closeQuietly(from); // before taking the lock, as in end
         }
-        synchronized (lock) { // a start being sent on it is noted before the lock is free
-            final SentStarts.Sent sent = starts.take(from.id());
-            if (ending == Ending.REFUSED) {
-                sent.starts().reversed().forEach(pending::addFirst);
-            }
-            else {
-                sent.starts().forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
-                        + " started it; not sent again, look for its execution first", start.correlationId(), start.workflow()));
-            }
-            if (sent.beyond() > 0) {
-                Log.warnv("fermion-client=starts-lost count={0} ending={1}: more starts than queue-size were sent before fermion spoke, not sent again", sent.beyond(),
-                        ending);
-            }
+        synchronized (lock) { // a start being sent on it is noted before the lock is free, and no connection opens before its starts are settled
+            connectionLost(from);
+            settle(from, ending);
+        }
+    }
+
+    /** What becomes of the {@code Start}s sent on a connection that ended. Under the client's lock. */
+    private void settle(final WebSocketClientConnection ended, final Ending ending) {
+
+        final SentStarts.Sent sent = starts.take(ended.id());
+        if (ending == Ending.REFUSED) {
+            sent.starts().reversed().forEach(pending::addFirst);
+        }
+        else {
+            sent.starts().forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
+                    + " started it; not sent again, look for its execution first", start.correlationId(), start.workflow()));
+        }
+        if (sent.beyond() > 0) {
+            Log.warnv("fermion-client=starts-lost count={0} ending={1}: more starts than queue-size were sent before fermion spoke, not sent again", sent.beyond(),
+                    ending);
         }
     }
 

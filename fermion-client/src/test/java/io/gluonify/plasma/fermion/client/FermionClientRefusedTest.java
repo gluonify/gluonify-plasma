@@ -461,4 +461,20 @@ class FermionClientRefusedTest {
         assertThrows(FermionClientException.class, () -> client.startWorkflow("w", "s-1", payload));
         assertEquals(0, client.pendingCount(), "it would hold the others back for ever");
     }
+
+    @Test
+    void aStartBeingSentWhenTheRefusalIsReadIsSentAgain() throws InterruptedException {
+
+        final PlainFermionFixtures.Link refused = connect("refused");
+        final Thread reader = new Thread(() -> hear(refused, ending(REFUSED)));
+        refused.onSend = frame -> {
+            reader.start();
+            while (reader.getState() != Thread.State.BLOCKED && reader.getState() != Thread.State.TERMINATED) {
+                Thread.onSpinWait();
+            }
+        };
+        start("s-1");
+        reader.join(TimeUnit.SECONDS.toMillis(20));
+        assertEquals(1, client.pendingCount(), "the refusal waits until the start is noted");
+    }
 }
