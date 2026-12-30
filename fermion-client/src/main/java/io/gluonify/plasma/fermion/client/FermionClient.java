@@ -173,7 +173,7 @@ public class FermionClient {
 
     /**
      * Number of task results dropped since start-up because the result queue was full ({@code result-queue-size},
-     * {@code result-queue-bytes}): fermion sends those tasks again once its result deadline passes.
+     * {@code result-queue-bytes}), or because their send failed on too many connections and they cannot answer a resend: fermion sends those tasks again once its result deadline passes.
      *
      * @return the count
      */

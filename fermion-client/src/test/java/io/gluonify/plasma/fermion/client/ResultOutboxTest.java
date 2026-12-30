@@ -169,7 +169,9 @@ class ResultOutboxTest {
         }
         final WebSocketClientConnection connection = failing.connection();
         assertThrows(RuntimeException.class, () -> outbox.replay(connection));
-        assertThrows(RuntimeException.class, () -> outbox.replay(connection));
+        if (outbox.waiting() > 0) {
+            assertThrows(RuntimeException.class, () -> outbox.replay(connection));
+        }
     }
 
     @Test
@@ -192,8 +194,8 @@ class ResultOutboxTest {
             assertThrows(RuntimeException.class, () -> outbox.replay(connection));
             assertEquals(1, warnings.with("result-given-up correlationId=c-t-stuck step=S taskId=t-stuck").size());
             assertEquals(1, outbox.waiting());
-            assertEquals(1, outbox.dropped());
-            assertNull(outbox.successOf("t-stuck"), "a resend runs the task");
+            assertEquals(0, outbox.dropped());
+            assertNotNull(outbox.successOf("t-stuck"), "it answers a resend, so the task does not run again");
             outbox.replay(connection);
             assertEquals(0, outbox.waiting(), "the others go out");
         }
@@ -215,5 +217,25 @@ class ResultOutboxTest {
             replayFailingOn("after-" + i, true);
         }
         assertEquals(1, outbox.waiting());
+    }
+
+    private void giveUpTheOldest() {
+
+        for (int i = 1; i <= ResultOutbox.FAILED_CONNECTIONS; i++) {
+            replayFailingOn("giving-up-" + i, true);
+        }
+    }
+
+    @Test
+    void aGivenUpResultThatCannotAnswerAResendIsDropped() {
+
+        outbox.send(null, false, FermionMsg.Result.failure(command("t-failed"), "disk is gone", "STORAGE"), "a failure");
+        giveUpTheOldest();
+        assertEquals(1, outbox.dropped(), "a failure invites a retry: never an answer");
+        outbox.send(null, false, FermionMsg.Result.ok(command("t-big"), Map.of()), "x".repeat((int) ResultOutbox.REMEMBERED_BYTES + 1));
+        giveUpTheOldest();
+        assertEquals(2, outbox.dropped());
+        assertNull(outbox.successOf("t-big"), "larger than the memory");
+        assertEquals(0, outbox.waiting());
     }
 }

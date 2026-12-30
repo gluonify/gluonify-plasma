@@ -25,7 +25,8 @@ import java.util.function.Supplier;
  * only for the connection it said it on.
  * <p>
  * A result whose send fails waits again, first in the queue. One that fails on {@link #FAILED_CONNECTIONS} connections in a row, all accepted by
- * fermion, is given up with a WARN, so that it does not hold the others back for ever. A connection fermion has said nothing on does not
+ * fermion, is given up with a WARN, so that it does not hold the others back for ever: a success is then remembered as if it were sent, a
+ * failure is dropped and its task runs again. A connection fermion has said nothing on does not
  * count: a refused token looks the same, and loses nothing.
  * <p>
  * Thread-safe: every change happens under the outbox's own lock, every send under it is bounded ({@code send-timeout}); the lookup of a
@@ -274,10 +275,10 @@ final class ResultOutbox {
         return "correlationId=" + entry.correlationId() + " step=" + entry.stepId() + " taskId=" + entry.taskId();
     }
 
-    /** Whether a result, once sent, answers a command fermion sends again. */
+    /** Whether a result, once sent, answers a command fermion sends again: a success with a {@code taskId}, not larger than the memory. */
     private static boolean remembered(final ResultQueue.Queued entry) {
 
-        return entry.success() && entry.taskId() != null;
+        return entry.success() && entry.taskId() != null && entry.size() <= REMEMBERED_BYTES;
     }
 
     private void deliverEarly() {
@@ -316,6 +317,18 @@ final class ResultOutbox {
             Log.warnv("fermion-client=result-given-up correlationId={0} step={1} taskId={2} success={3} bytes={4}: its send failed on {5} connections in a row",
                     entry.correlationId(), entry.stepId(), entry.taskId(), entry.success(), entry.size(), FAILED_CONNECTIONS);
             stuck = new Stuck(null, null, 0);
+            giveUp(entry);
+        }
+    }
+
+    /** The oldest result waiting leaves the queue: remembered as if it were sent when it can answer a resend, else dropped. */
+    private void giveUp(final ResultQueue.Queued oldest) {
+
+        if (remembered(oldest)) {
+            remember(oldest);
+            forget(waitingSuccesses, waiting.poll());
+        }
+        else {
             waiting.giveUp();
         }
     }
@@ -328,7 +341,9 @@ final class ResultOutbox {
             remember(entry);
             return;
         }
-        index(sentSuccesses, entry);
+        if (remembered(entry)) {
+            index(sentSuccesses, entry);
+        }
         early.add(entry, REMEMBERED_COUNT, REMEMBERED_BYTES);
     }
 
@@ -440,7 +455,7 @@ final class ResultOutbox {
     }
 
     /**
-     * Number of results dropped since start-up because the queue was full.
+     * Number of results dropped since start-up: the queue was full, or they were given up and no memory can hold them.
      *
      * @return the count
      */
