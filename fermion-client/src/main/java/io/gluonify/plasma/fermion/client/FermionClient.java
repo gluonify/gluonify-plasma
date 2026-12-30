@@ -85,6 +85,8 @@ public class FermionClient {
     private final Deque<FermionMsg.Start> pending = new ArrayDeque<>();
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
     private final ResultOutbox outbox = new ResultOutbox(() -> config);
+    /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
+    private final SentStarts starts = new SentStarts();
     /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */
     private final AtomicReference<Supplier<List<String>>> runningBeats = new AtomicReference<>();
     private final AtomicReference<WebSocketClientConnection> connection = new AtomicReference<>();
@@ -196,7 +198,8 @@ public class FermionClient {
     /**
      * Callback invoked with fermion's whole {@code Error} frame when it refuses or abandons a submitted workflow: unlike
      * {@link #onWorkflowError(BiConsumer)} it hands {@link FermionMsg.Error#executionId()}, the run of the execution the report belongs to
-     * ({@code null} from a fermion that does not send it). Only one: the last replaces the previous; independent of
+     * ({@code null} from a fermion that does not send it), and, for the end of a connection (no {@code correlationId}),
+     * {@link FermionMsg.Error#code()}. Only one: the last replaces the previous; independent of
      * {@link #onWorkflowError(BiConsumer)}, both are called when both are set.
      *
      * @param sink the callback, or {@code null} to remove it
@@ -207,23 +210,44 @@ public class FermionClient {
     }
 
     /**
-     * Notes a frame of fermion: an error without an instance refuses the connection, any other frame shows that it is accepted. A refused
-     * connection is closed here too: fermion closes it, but not when the error answers a {@code Start} sent with a {@code null}
-     * instance (a blank one comes back blank). A wrong guess so costs one reconnection. A frame of a former connection says nothing of the one held now.
+     * Notes a frame of fermion: an error without an instance ends the connection, any other frame shows that it is accepted. A connection that
+     * ends is closed here too: fermion closes it, but not when an error without a {@code code} answers a {@code Start} sent with a {@code null}
+     * instance (a blank one comes back blank). A wrong guess so costs one reconnection. A frame of a former connection says nothing of the one
+     * held now.
      *
      * @param from the connection it came on
      * @param msg  the frame
      */
     void heard(final WebSocketClientConnection from, final FermionMsg msg) {
 
-        if (msg instanceof FermionMsg.Error(final String correlationId, _, _, _) && correlationId == null) {
-            if (outbox.refused(from.id())) {
-                Log.warnv("fermion-client=connection-refused node={0}: closed, tried again at the reconnect interval", identity.id());
-                end(from);
-            }
+        if (msg instanceof FermionMsg.Error(final String correlationId, _, _, final String code) && correlationId == null) {
+            ended(from, Ending.of(code));
         }
         else {
             outbox.accepted(from.id());
+            starts.take(from.id());
+        }
+    }
+
+    private void ended(final WebSocketClientConnection from, final Ending ending) {
+
+        if (outbox.ended(from.id(), ending)) {
+            Log.warnv("fermion-client=connection-ended node={0} ending={1}: closed, tried again at the reconnect interval", identity.id(), ending);
+            end(from);
+        }
+        synchronized (lock) { // a start being sent on it is noted before the lock is free
+            final SentStarts.Sent sent = starts.take(from.id());
+            if (ending == Ending.REFUSED) {
+                sent.starts().reversed().forEach(pending::addFirst);
+            }
+            else {
+                sent.starts().forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
+                        + " started it; not sent again, look for its execution first", start.correlationId(), start.workflow()));
+            }
+            if (sent.beyond() > 0) {
+                Log.warnv("fermion-client=starts-lost count={0} ending={1}: more starts than queue-size were sent before fermion spoke, not sent again", sent.beyond(),
+                        ending);
+            }
         }
     }
 
@@ -441,6 +465,7 @@ public class FermionClient {
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
                 outbox.opened(opened.id());
+                starts.opened(opened.id());
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
                 connection.set(opened);
@@ -461,7 +486,7 @@ public class FermionClient {
     private void replay(final WebSocketClientConnection target) {
         FermionMsg.Start next;
         while ((next = pending.peekFirst()) != null) {
-            send(target, mapper.writeValueAsString(next));
+            submit(target, next);
             pending.pollFirst();
         }
     }
@@ -483,6 +508,13 @@ public class FermionClient {
         catch (final RuntimeException e) {
             Log.warnv("fermion-client=reply node={0} error={1}", identity.id(), e.getMessage());
         }
+    }
+
+    /** Sends a {@code Start}, and keeps it until fermion says something on the connection. Under the client's lock. */
+    private void submit(final WebSocketClientConnection target, final FermionMsg.Start start) {
+
+        send(target, mapper.writeValueAsString(start));
+        starts.sent(start, config.queueSize());
     }
 
     /** A send bounded by {@code send-timeout}: a stalled connection fails it instead of holding the lock. */
@@ -647,7 +679,7 @@ public class FermionClient {
         synchronized (lock) {
             if (pending.isEmpty() && isConnected()) {
                 try {
-                    send(connection.get(), mapper.writeValueAsString(start));
+                    submit(connection.get(), start);
                     return;
                 }
                 catch (final Exception e) {

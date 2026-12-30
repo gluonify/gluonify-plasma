@@ -15,6 +15,9 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -29,6 +32,10 @@ class FermionClientRefusedTest {
     private static final String SUCCESS = "t-success";
 
     private static final String FAILURE = "t-failure";
+
+    private static final String REFUSED = "SIGN_IN_REFUSED";
+
+    private static final String ENDED = "CONNECTION_ENDED";
 
     private final ObjectMapper mapper = JsonMapper.builder().build();
 
@@ -278,5 +285,122 @@ class FermionClientRefusedTest {
         assertEquals(List.of(), link.events);
         assertTrue(client.isConnected());
         assertEquals(1, client.queuedResultCount());
+    }
+
+    private void start(final String correlationId) {
+
+        client.startWorkflow("w", correlationId, Map.of());
+    }
+
+    private List<String> starts(final PlainFermionFixtures.Link link) {
+
+        return link.sent.stream().map(frame -> mapper.readValue(frame, FermionMsg.class)).filter(FermionMsg.Start.class::isInstance)
+                .map(frame -> ((FermionMsg.Start) frame).correlationId()).toList();
+    }
+
+    private void endWithoutEntry() {
+
+        final FermionMsg.Result result = FermionMsg.Result.failure(new FermionMsg.Command("c-old", null, "A", Map.of(), "S", null), "disk is gone", "STORAGE");
+        client.sendResult(result, mapper.writeValueAsString(result));
+    }
+
+    private static FermionMsg.Error ending(final String code) {
+
+        return new FermionMsg.Error(null, "the connection ends", null, code);
+    }
+
+    @Test
+    void theStartsOfAConnectionNeverSignedInAreSentAgain() {
+
+        start("s-1");
+        final PlainFermionFixtures.Link refused = connect("refused");
+        assertEquals(List.of("s-1"), starts(refused));
+        hear(refused, ending(REFUSED));
+        assertEquals(List.of("close"), refused.events);
+        assertEquals(1, client.pendingCount());
+        start("s-2");
+        assertEquals(List.of("s-1", "s-2"), starts(connect("next")), "before the later ones");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {ENDED, "sign_in_refused", "SOMETHING_NEW"})
+    void theStartsOfAConnectionThatMayHaveAppliedThemAreNamedAndNotSentAgain(final String code) {
+
+        final PlainFermionFixtures.Link link = connect("silent");
+        start("s-1");
+        end(FAILURE);
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(code));
+            assertEquals(1, warnings.with("start-unknown correlationId=s-1").size());
+        }
+        assertEquals(List.of("close"), link.events);
+        assertEquals(0, client.pendingCount());
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(List.of(), starts(after));
+        assertEquals(List.of(FAILURE), results(after), "fermion drops a second one by its taskId");
+    }
+
+    @Test
+    void aResultWithoutAnEntryIsNotSentTwiceToAFermionThatHadSignedTheNodeIn() {
+
+        final PlainFermionFixtures.Link link = connect("silent");
+        endWithoutEntry();
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-old").size());
+        }
+        assertEquals(0, client.queuedResultCount());
+        final PlainFermionFixtures.Link refused = connect("refused");
+        endWithoutEntry();
+        hear(refused, ending(REFUSED));
+        assertEquals(1, client.queuedResultCount(), "nothing was applied there");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {REFUSED, ENDED})
+    void aCodeEndsAConnectionFermionHadSpokenOn(final String code) {
+
+        final PlainFermionFixtures.Link link = connect("accepted");
+        start("s-1");
+        end(FAILURE);
+        hear(link, new FermionMsg.Error("c-other", "workflow missing"));
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(code));
+            assertEquals(List.of(), warnings.with("start-"), "taken when fermion spoke");
+        }
+        assertEquals(List.of("close"), link.events, "nothing more goes out on a connection that is closing");
+        assertFalse(client.isConnected());
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(List.of(), starts(after));
+        assertEquals(List.of(), results(after));
+    }
+
+    @Test
+    void theStartsOfARefusalReadLateAreSentOnTheNewConnection() {
+
+        final PlainFermionFixtures.Link former = connect("former");
+        start("s-1");
+        lose(former);
+        final PlainFermionFixtures.Link current = connect("current");
+        hear(former, ending(REFUSED));
+        hear(former, ending(REFUSED));
+        assertEquals(List.of(), current.events);
+        client.reconnect();
+        assertEquals(List.of("s-1"), starts(current), "once, at the next ping");
+    }
+
+    @Test
+    void theStartsKeptForARefusalAreBounded() {
+
+        final PlainFermionFixtures.Link refused = connect("refused");
+        for (int i = 1; i <= 3; i++) {
+            start("s-" + i);
+        }
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(refused, ending(REFUSED));
+            assertEquals(1, warnings.with("starts-lost count=1").size());
+        }
+        assertEquals(List.of("s-1", "s-2"), starts(connect("next")), "queue-size of them");
     }
 }

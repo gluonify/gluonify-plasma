@@ -6,6 +6,7 @@ import io.quarkus.websockets.next.WebSocketClientConnection;
 import io.smallrye.mutiny.Uni;
 import java.time.Duration;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
 import java.util.Map;
@@ -26,7 +27,8 @@ import java.util.stream.Stream;
  * <p>
  * Nothing answers an accepted {@code auth}: until fermion says something on a connection it may still refuse it. The results sent meanwhile are
  * kept (same bounds as the memory) and wait again after a refusal, in their order. Fermion says the same when it closes, after an error, a
- * connection it had accepted: a result it took may so be sent twice, and it drops the second by its {@code taskId}. What fermion says counts
+ * connection it had accepted, unless it adds a code ({@link Ending}): a result it took may so be sent twice, and it drops the second by its
+ * {@code taskId}. What fermion says counts
  * only for the connection it said it on.
  * <p>
  * A result whose send fails waits again, first in the queue. One that fails on {@link #FAILED_CONNECTIONS} connections in a row, all accepted by
@@ -59,8 +61,8 @@ final class ResultOutbox {
         /** Something else than a refusal. */
         ACCEPTED,
 
-        /** A refusal: the connection is being closed, nothing more is sent on it. */
-        REFUSED
+        /** A refusal, or the end of the connection: it is being closed, nothing more is sent on it. */
+        OVER
     }
 
     /**
@@ -75,6 +77,11 @@ final class ResultOutbox {
         private boolean silent(final String connection) {
 
             return peer == Peer.SILENT && Objects.equals(id, connection);
+        }
+
+        private boolean endedBy(final String connection, final Ending ending) {
+
+            return silent(connection) || peer == Peer.ACCEPTED && ending != Ending.UNKNOWN && Objects.equals(id, connection);
         }
     }
 
@@ -194,7 +201,7 @@ final class ResultOutbox {
 
         final ResultQueue.Queued entry = ResultQueue.Queued.of(result, frame);
         synchronized (lock) {
-            if (current != null && current.isOpen() && session.get().peer() != Peer.REFUSED) {
+            if (current != null && current.isOpen() && session.get().peer() != Peer.OVER) {
                 try {
                     replay(current);
                     sendResult(current, frame);
@@ -263,41 +270,60 @@ final class ResultOutbox {
     }
 
     /**
-     * Fermion refused a connection. The results sent on it wait again, before the others.
+     * Fermion ends a connection. The results sent on it before it said anything wait again, before the others: fermion drops the second of two
+     * by its {@code taskId}. One without a {@code taskId} does so only when fermion does not say that it had signed the node in.
      *
      * @param connection its identifier
-     * @return whether this ends the connection held now: not once fermion had accepted it, nor for a former one
+     * @param ending     what fermion says of it
+     * @return whether this ends the connection held now: not a former one, nor, without a known code, one that fermion had accepted
      */
-    boolean refused(final String connection) {
+    boolean ended(final String connection, final Ending ending) {
 
         synchronized (lock) {
-            final Session now = session.get();
-            if (!now.silent(connection) || !session.compareAndSet(now, new Session(connection, Peer.REFUSED))) {
-                refusedTooLate(connection);
+            final Session before = session.getAndUpdate(now -> now.endedBy(connection, ending) ? new Session(connection, Peer.OVER) : now);
+            if (!before.endedBy(connection, ending)) {
+                endedTooLate(connection, ending);
                 return false;
             }
-            final List<ResultQueue.Queued> again = early.drain();
-            again.forEach(e -> forget(sentSuccesses, e));
+            if (before.peer() == Peer.ACCEPTED) {
+                deliverEarly();
+                return true;
+            }
+            final List<ResultQueue.Queued> again = new ArrayList<>();
+            for (final ResultQueue.Queued entry : early.drain()) {
+                forget(sentSuccesses, entry);
+                if (ending == Ending.ENDED && entry.taskId() == null) {
+                    lost(task(entry), ending);
+                }
+                else {
+                    again.add(entry);
+                }
+            }
             again.addAll(waiting.drain());
             again.forEach(this::await);
-            passedOver.forEach(ResultOutbox::lost);
+            passedOver.forEach(task -> lost(task, ending));
             passedOver.clear();
             return true;
         }
     }
 
-    /** A refusal read after the next connection opened: too late to send its results again, those fermion will ask to run again are named. */
-    private void refusedTooLate(final String connection) {
+    /** The end of a connection read after the next one opened: too late to send its results again, those no memory answers for are named. */
+    private void endedTooLate(final String connection, final Ending ending) {
 
         if (Objects.equals(former.id(), connection)) {
-            former.taken().forEach(ResultOutbox::lost);
+            former.taken().forEach(task -> lost(task, ending));
             former = new Former(null, List.of());
         }
     }
 
-    private static void lost(final String task) {
+    private static void lost(final String task, final Ending ending) {
 
-        Log.warnv("fermion-client=result-lost {0}: its connection was refused, too late to send it once more; fermion sends the task again, which runs again", task);
+        if (ending == Ending.ENDED) {
+            Log.warnv("fermion-client=result-unknown {0}: its connection ended, fermion may have taken it; not sent again", task);
+        }
+        else {
+            Log.warnv("fermion-client=result-lost {0}: its connection was refused, too late to send it once more; fermion sends the task again, which runs again", task);
+        }
     }
 
     /** A result past the bounds of the early ones: taken for delivered. */
@@ -414,7 +440,7 @@ final class ResultOutbox {
 
     /**
      * Sends the results waiting, oldest first; each leaves the queue once sent. A failure stops the replay and leaves the rest waiting. Nothing on
-     * a connection fermion refused.
+     * a connection fermion ended.
      *
      * @param target the connection
      * @throws RuntimeException when a send fails or times out
@@ -422,7 +448,7 @@ final class ResultOutbox {
     void replay(final WebSocketClientConnection target) {
 
         synchronized (lock) {
-            if (session.get().peer() == Peer.REFUSED) {
+            if (session.get().peer() == Peer.OVER) {
                 return;
             }
             final int count = waiting.size();

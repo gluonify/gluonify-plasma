@@ -102,11 +102,11 @@ class ResultOutboxTest {
         for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
             succeed("t-" + i, true);
         }
-        assertFalse(outbox.refused("former"));
-        assertTrue(outbox.refused(link.id));
+        assertFalse(outbox.ended("former", Ending.UNKNOWN));
+        assertTrue(outbox.ended(link.id, Ending.UNKNOWN));
         assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting());
         assertNotNull(outbox.successOf("t-0"), "remembered as delivered");
-        assertFalse(outbox.refused(link.id));
+        assertFalse(outbox.ended(link.id, Ending.UNKNOWN));
         assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting(), "one refusal for each connection");
     }
 
@@ -248,7 +248,7 @@ class ResultOutboxTest {
         }
         outbox.opened(link.id);
         outbox.replay(link.connection());
-        assertTrue(outbox.refused(link.id));
+        assertTrue(outbox.ended(link.id, Ending.UNKNOWN));
         replayFailingOn("after", true);
         assertEquals(1, outbox.waiting(), "not ten in a row");
     }
@@ -266,7 +266,7 @@ class ResultOutboxTest {
 
         failOnePastTheBound();
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
-            assertTrue(outbox.refused(link.id));
+            assertTrue(outbox.ended(link.id, Ending.UNKNOWN));
             assertEquals(1, warnings.with("result-lost").size());
             assertEquals(1, warnings.with("taskId=f-0.").size());
         }
@@ -278,8 +278,11 @@ class ResultOutboxTest {
         failOnePastTheBound();
         outbox.opened("next");
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
-            assertFalse(outbox.refused(link.id));
+            assertFalse(outbox.ended(link.id, Ending.UNKNOWN));
             assertEquals(ResultOutbox.REMEMBERED_COUNT + 1, warnings.with("result-lost").size());
+            outbox.opened("last");
+            assertFalse(outbox.ended("next", Ending.ENDED), "nothing was sent on that one");
+            assertEquals(List.of(), warnings.with("result-unknown"));
         }
     }
 
@@ -291,7 +294,7 @@ class ResultOutboxTest {
             fail("g-" + i + ".");
         }
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
-            assertTrue(outbox.refused(link.id));
+            assertTrue(outbox.ended(link.id, Ending.UNKNOWN));
             assertEquals(ResultOutbox.REMEMBERED_COUNT, warnings.with("result-lost").size());
             assertEquals(List.of(), warnings.with("taskId=f-0."), "the names are bounded too");
         }
@@ -304,7 +307,7 @@ class ResultOutboxTest {
         outbox.accepted(link.id);
         outbox.opened("next");
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
-            assertFalse(outbox.refused(link.id));
+            assertFalse(outbox.ended(link.id, Ending.UNKNOWN));
             assertEquals(List.of(), warnings.with("result-lost"), "fermion had accepted it: they are delivered");
         }
     }

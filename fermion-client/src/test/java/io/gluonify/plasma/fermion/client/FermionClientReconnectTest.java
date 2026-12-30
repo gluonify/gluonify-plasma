@@ -138,4 +138,18 @@ class FermionClientReconnectTest {
         assertEquals(List.of("t-after"), received(FermionMsg.Result.class, silent + 1).stream().map(FermionMsg.Result::taskId).toList(), "the new connection takes the results");
         assertEquals(silent + 1, FakeFermionServer.sessions, "one reconnection, no more");
     }
+
+    @Test
+    void aStartSentBeforeTheSignInIsRefusedArrivesOnTheNextConnection() {
+
+        final int before = FakeFermionServer.sessions;
+        FakeFermionServer.dropAll();
+        await("a connection fermion said nothing on", () -> FakeFermionServer.sessions > before && client.isConnected());
+        final int silent = FakeFermionServer.sessions;
+        client.startWorkflow("w", "s-refused", Map.of());
+        await("the start arrives", () -> !received(FermionMsg.Start.class, silent).isEmpty());
+        FakeFermionServer.send(mapper, new FermionMsg.Error(null, "the name is taken", null, "SIGN_IN_REFUSED"));
+        await("the start arrives again", () -> !received(FermionMsg.Start.class, silent + 1).isEmpty());
+        assertEquals(List.of("s-refused"), received(FermionMsg.Start.class, silent + 1).stream().map(FermionMsg.Start::correlationId).toList());
+    }
 }
