@@ -212,8 +212,8 @@ public class FermionClient {
 
     /**
      * Notes a frame of fermion: an error without an instance ends the connection, any other frame shows that it is accepted. A connection that
-     * ends is closed here too: fermion closes it, but not when an error without a {@code code} answers a {@code Start} sent with a {@code null}
-     * instance (a blank one comes back blank). A wrong guess so costs one reconnection. A frame of a former connection says nothing of the one
+     * ends is closed here too, as fermion's contract asks: an error without a {@code code} may also answer a {@code Start} sent with a {@code null}
+     * instance (a blank one comes back blank), and fermion then does not close. That costs one reconnection. A frame of a former connection says nothing of the one
      * held now.
      *
      * @param from the connection it came on

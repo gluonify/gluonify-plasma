@@ -79,9 +79,9 @@ final class ResultOutbox {
             return peer == Peer.SILENT && Objects.equals(id, connection);
         }
 
-        private boolean endedBy(final String connection, final Ending ending) {
+        private boolean endedBy(final String connection) {
 
-            return silent(connection) || peer == Peer.ACCEPTED && ending != Ending.UNKNOWN && Objects.equals(id, connection);
+            return peer != Peer.OVER && Objects.equals(id, connection);
         }
     }
 
@@ -275,13 +275,13 @@ final class ResultOutbox {
      *
      * @param connection its identifier
      * @param ending     what fermion says of it
-     * @return whether this ends the connection held now: not a former one, nor, without a known code, one that fermion had accepted
+     * @return whether this ends the connection held now: not a former one, nor one that had ended already
      */
     boolean ended(final String connection, final Ending ending) {
 
         synchronized (lock) {
-            final Session before = session.getAndUpdate(now -> now.endedBy(connection, ending) ? new Session(connection, Peer.OVER) : now);
-            if (!before.endedBy(connection, ending)) {
+            final Session before = session.getAndUpdate(now -> now.endedBy(connection) ? new Session(connection, Peer.OVER) : now);
+            if (!before.endedBy(connection)) {
                 endedTooLate(connection, ending);
                 return false;
             }

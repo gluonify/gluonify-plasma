@@ -176,8 +176,6 @@ class FermionClientRefusedTest {
         hear(link, new FermionMsg.Error(null, "closed after an error"));
         assertEquals(0, client.queuedResultCount(), "delivered: this is not a refusal of the connection");
         assertNotNull(client.successOf(SUCCESS));
-        assertEquals(List.of(), link.events, "not closed here");
-        lose(link);
         assertEquals(List.of(), results(connect("next")), "nothing twice");
     }
 
@@ -360,8 +358,9 @@ class FermionClientRefusedTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {REFUSED, ENDED})
-    void aCodeEndsAConnectionFermionHadSpokenOn(final String code) {
+    @NullSource
+    @ValueSource(strings = {REFUSED, ENDED, "SOMETHING_NEW"})
+    void anErrorWithoutAnInstanceEndsAConnectionFermionHadSpokenOn(final String code) {
 
         final PlainFermionFixtures.Link link = connect("accepted");
         start("s-1");
