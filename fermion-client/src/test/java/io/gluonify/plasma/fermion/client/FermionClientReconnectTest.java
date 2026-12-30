@@ -134,6 +134,8 @@ class FermionClientReconnectTest {
         await("the next one", () -> FakeFermionServer.sessions > silent && client.isConnected());
         TestBeans.Wait.GATE = new CountDownLatch(0);
         FakeFermionServer.send(mapper, waiting("r4", "t-after"));
-        await("the results go out", () -> received(FermionMsg.Result.class, silent + 1).stream().anyMatch(r -> "t-after".equals(r.taskId())));
+        await("a result goes out", () -> !received(FermionMsg.Result.class, silent + 1).isEmpty());
+        assertEquals(List.of("t-after"), received(FermionMsg.Result.class, silent + 1).stream().map(FermionMsg.Result::taskId).toList(), "the new connection takes the results");
+        assertEquals(silent + 1, FakeFermionServer.sessions, "one reconnection, no more");
     }
 }
