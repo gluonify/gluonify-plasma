@@ -58,8 +58,14 @@ final class KeyControl {
     /** A new token with valid dates, signed by this key. */
     String token(final String kid) {
 
+        return token(kid, 300);
+    }
+
+    /** A new token that ends in this many seconds, in the past when negative. */
+    String token(final String kid, final long seconds) {
+
         final long now = System.currentTimeMillis() / 1000;
-        final String claims = "{\"iss\":\"charm\",\"sub\":\"tom\",\"iat\":" + now + ",\"exp\":" + (now + 300) + ",\"jti\":\"" + UUID.randomUUID() + "\"}";
+        final String claims = "{\"iss\":\"charm\",\"sub\":\"tom\",\"iat\":" + Math.min(now, now + seconds - 1) + ",\"exp\":" + (now + seconds) + ",\"jti\":\"" + UUID.randomUUID() + "\"}";
         return send(HttpRequest.newBuilder(URI.create(base + "/sign/" + kid)).POST(HttpRequest.BodyPublishers.ofString(claims)).build());
     }
 

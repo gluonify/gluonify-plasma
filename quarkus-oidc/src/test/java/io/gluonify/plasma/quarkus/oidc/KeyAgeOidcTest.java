@@ -133,8 +133,11 @@ class KeyAgeOidcTest {
         assertTrue(refused.body().contains("KEYS_UNAVAILABLE"), refused.body());
         assertEquals(UNAVAILABLE, relayed(good), "a token the application verifies itself");
         assertEquals(401, status(MAIN, badlySigned), "a bad token stays bad");
+        assertEquals(401, status(MAIN, control.token(KNOWN, -60)), "an expired one too");
         assertEquals(200, status(LAZY, control.token(LAZY_KEY)), "nobody has tried to read this one");
 
+        control.publish(MAIN, "b");
+        KeyControl.await(() -> status(MAIN, good) == 401, "withdrawn meanwhile: after a good read without this key the token is a bad one");
         List.of(MAIN, GuardedResource.RELAY).forEach(realm -> control.publish(realm, KNOWN));
         KeyControl.await(() -> status(MAIN, good) == 200 && relayed(good) == 200, "trusted again after a good read");
     }

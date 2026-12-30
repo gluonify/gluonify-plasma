@@ -117,6 +117,22 @@ final class ColdStart {
     }
 
     /**
+     * The same with the authentication of the platform's services, which Quarkus does for every request.
+     *
+     * @author David CABILLIC
+     */
+    public static class OnProactive extends On {
+
+        @Override
+        public Map<String, String> getConfigOverrides() {
+
+            final Map<String, String> config = super.getConfigOverrides();
+            config.put("quarkus.http.auth.proactive", "true");
+            return config;
+        }
+    }
+
+    /**
      * The same with a third tenant that nothing reads but a request.
      *
      * @author David CABILLIC
