@@ -234,4 +234,49 @@ class FermionClientRefusedTest {
         assertTrue(client.isConnected());
         assertEquals(0, client.queuedResultCount());
     }
+
+    /** A connection that answers its pings and takes every frame but the results of one task. */
+    private PlainFermionFixtures.Link refusing(final String id, final String taskId) {
+
+        final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link(id);
+        link.onSend = frame -> {
+            if (frame.contains(taskId)) {
+                throw new IllegalStateException("not taken");
+            }
+        };
+        return link;
+    }
+
+    @Test
+    void aResultThatFailsOnConnectionsThatStayOpenDoesNotHoldTheOthersBackForEver() {
+
+        end(FAILURE);
+        end(SUCCESS);
+        int turns = 0;
+        while (client.queuedResultCount() > 0 && turns < 100) {
+            turns++;
+            final PlainFermionFixtures.Link link = refusing("c-" + turns, FAILURE);
+            if (!client.isConnected()) {
+                next[0] = link;
+            }
+            client.reconnect();
+            hear(next[0], new FermionMsg.Error("c-other", "workflow missing"));
+        }
+        assertEquals(0, client.queuedResultCount());
+        assertEquals(1, client.droppedResultCount(), "the one that never goes out");
+        assertEquals(List.of(SUCCESS), results(next[0]));
+    }
+
+    @Test
+    void aConnectionFermionSaidNothingOnIsKeptWhenAResultFails() {
+
+        end(FAILURE);
+        final PlainFermionFixtures.Link link = refusing("silent", FAILURE);
+        next[0] = link;
+        client.connect();
+        client.reconnect();
+        assertEquals(List.of(), link.events);
+        assertTrue(client.isConnected());
+        assertEquals(1, client.queuedResultCount());
+    }
 }

@@ -226,6 +226,18 @@ final class ResultOutbox {
     }
 
     /**
+     * Whether fermion has accepted a connection.
+     *
+     * @param connection its identifier
+     * @return true once it said something else than a refusal on it, while it is the one held now
+     */
+    boolean isAccepted(final String connection) {
+
+        final Session now = session.get();
+        return now.peer() == Peer.ACCEPTED && Objects.equals(now.id(), connection);
+    }
+
+    /**
      * Fermion refused a connection. The results sent on it wait again, before the others.
      *
      * @param connection its identifier

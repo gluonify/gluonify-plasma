@@ -218,14 +218,20 @@ public class FermionClient {
         if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && correlationId == null) {
             if (outbox.refused(from.id())) {
                 Log.warnv("fermion-client=connection-refused node={0}: closed, tried again at the reconnect interval", identity.id());
-                closeQuietly(from); // before taking the lock: a send stalled under it then fails at once and frees its holder
-                synchronized (lock) {
-                    connectionLost(from);
-                }
+                end(from);
             }
         }
         else {
             outbox.accepted(from.id());
+        }
+    }
+
+    /** Closes a connection and lets go of it, even when it cannot be closed: the next one opens at the reconnect interval. */
+    private void end(final WebSocketClientConnection ended) {
+
+        closeQuietly(ended); // before taking the lock: a send stalled under it then fails at once and frees its holder
+        synchronized (lock) {
+            connectionLost(ended);
         }
     }
 
@@ -485,12 +491,23 @@ public class FermionClient {
 
     /**
      * Sends what a failed replay left queued (results, then {@code Start}s) on a connection that answered its ping; a failure leaves the rest
-     * queued for the next attempt.
+     * queued for the next attempt. When a result fails on a connection fermion had accepted, the connection is closed although it answered: a
+     * failed result counts once for each connection ({@link ResultOutbox#FAILED_CONNECTIONS}), and would hold the others back on this one.
      */
     private void flush(final WebSocketClientConnection target) {
 
         try {
             outbox.replay(target);
+        }
+        catch (final RuntimeException e) {
+            final boolean accepted = outbox.isAccepted(target.id());
+            Log.warnv("fermion-client=flush node={0} error={1}, results kept for the next attempt, connection closed={2}", identity.id(), e.getMessage(), accepted);
+            if (accepted) {
+                end(target);
+            }
+            return;
+        }
+        try {
             synchronized (lock) {
                 replay(target);
             }
