@@ -61,7 +61,7 @@ class SleepSpecTest {
     @Test
     void desiredCompatibility() {
         var d = new io.gluonify.plasma.ws.Msg.Desired(List.of(), List.of());
-        assertTrue(d.sleeping().isEmpty(), "ancien constructeur : personne n'est endormi");
+        assertTrue(d.sleeping().isEmpty(), "former constructor: nobody sleeps");
         var d2 = new io.gluonify.plasma.ws.Msg.Desired(List.of(), List.of(), null, java.util.Map.of(), java.util.Map.of(), null, List.of(), null, List.of(), null, java.util.Map.of("a-0", "frozen"));
         assertEquals("frozen", d2.sleeping().get("a-0"));
     }

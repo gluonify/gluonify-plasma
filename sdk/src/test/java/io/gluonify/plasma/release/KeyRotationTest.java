@@ -147,6 +147,52 @@ class KeyRotationTest {
         assertThrows(ReleaseManifest.Invalid.class, () -> apply(tk, onlyNew, 0, NOW));
     }
 
+    private static Transition announced(final byte[] manifest, final KeyRollover announcement, final KeyPair oldK, final KeyPair newK) {
+        final byte[] rb = announcement.toJson().getBytes(StandardCharsets.UTF_8);
+        return new Transition(manifest, ReleaseSigner.sign(manifest, oldK.getPrivate()), null, rb, ReleaseSigner.sign(rb, oldK.getPrivate()), ReleaseSigner.sign(rb, newK.getPrivate()));
+    }
+
+    /** Every announcement here is signed by the right keys: only what it says of the manifest is wrong. */
+    @Test void anAnnouncementHoldsForItsOwnManifestOnly() throws Exception {
+        final KeyPair o = gen();
+        final KeyPair n = gen();
+        final TrustedKeys tk = TrustedKeys.single(key(o));
+        final Instant expires = NOW.plusSeconds(86400L * 200);
+        final ReleaseManifest m = manifest("1.1.0", 5, expires);
+        final byte[] mb = bytes(m);
+        assertTrue(apply(tk, announced(mb, ReleaseSigner.rollover(mb, m, n.getPublic(), NOW, RETIRE), o, n), 0, NOW).changed(), "without the optional countersignature of the manifest");
+
+        final byte[] twin = bytes(manifest("1.1.0", 5, expires.plusSeconds(1)));
+        assertRefused("not bound to this manifest", tk, announced(mb, ReleaseSigner.rollover(twin, m, n.getPublic(), NOW, RETIRE), o, n));
+        assertRefused("version or sequence differs", tk, announced(mb, ReleaseSigner.rollover(mb, manifest("1.1.1", 5, expires), n.getPublic(), NOW, RETIRE), o, n));
+        assertRefused("version or sequence differs", tk, announced(mb, ReleaseSigner.rollover(mb, manifest("1.1.0", 6, expires), n.getPublic(), NOW, RETIRE), o, n));
+    }
+
+    private void assertRefused(final String reason, final TrustedKeys tk, final Transition t) {
+        final String message = assertThrows(ReleaseManifest.Invalid.class, () -> apply(tk, t, 0, NOW)).getMessage();
+        assertTrue(message.contains(reason), message);
+    }
+
+    @Test void anAnnouncementIsCompleteOrRefused() throws Exception {
+        final KeyPair o = gen();
+        final KeyPair n = gen();
+        final TrustedKeys tk = TrustedKeys.single(key(o));
+        final Transition t = transition(o, n, 5);
+        for (Transition missing : List.of(new Transition(t.manifest, null, t.sig2, t.rollover, t.rsig, t.rsig2), new Transition(t.manifest, t.sig, t.sig2, null, t.rsig, t.rsig2),
+                new Transition(t.manifest, t.sig, t.sig2, t.rollover, null, t.rsig2), new Transition(t.manifest, t.sig, t.sig2, t.rollover, t.rsig, null))) {
+            assertRefused("incomplete key announcement", tk, missing);
+        }
+    }
+
+    @Test void theNextKeyCannotBringTheCurrentOneBack() throws Exception {
+        final KeyPair o = gen();
+        final KeyPair n = gen();
+        final TrustedKeys rotating = apply(TrustedKeys.single(key(o)), transition(o, n, 5), 0, NOW).keys();
+        final TrustedKeys.Applied back = apply(rotating, transition(n, o, 6), 5, NOW);
+        assertFalse(back.changed());
+        assertEquals(rotating, back.keys(), "the switch date of the current key stays");
+    }
+
     @Test void idempotenceAndConcurrentRotation() throws Exception {
         KeyPair o = gen(), n = gen(), m = gen();
         var a = apply(TrustedKeys.single(key(o)), transition(o, n, 5), 0, NOW);
@@ -164,7 +210,8 @@ class KeyRotationTest {
         assertEquals(TrustedKeys.single(key(o)), TrustedKeys.parse(TrustedKeys.single(key(o)).toText()));
         String ok = a.keys().toText();
         for (String bad : new String[]{"", "x\n", ok.replace("current ", "curent "), ok + "extra\n", ok.replace("sequence 5", "sequence -5"), ok.replace(key(n).sha256(), "0".repeat(64)),
-                ok.substring(0, ok.length() - 1), ok.replace("gluonify-release-keys 1", "gluonify-release-keys 2")}) {
+                ok.substring(0, ok.length() - 1), ok.replace("current " + key(o).sha256() + " ", "current " + key(o).sha256()),
+                ok.replace(" " + RETIRE, ""), ok.replace(RETIRE.toString(), "soon"), ok.replace("next ", "later "), ok.replace("current " + key(o).sha256(), "current " + "g".repeat(64)), ok.replace("gluonify-release-keys 1", "gluonify-release-keys 2")}) {
             assertThrows(ReleaseManifest.Invalid.class, () -> TrustedKeys.parse(bad), bad);
         }
         assertTrue(key(o).pem().startsWith("-----BEGIN PUBLIC KEY-----\n"));

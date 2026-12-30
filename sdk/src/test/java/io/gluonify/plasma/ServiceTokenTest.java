@@ -43,8 +43,8 @@ class ServiceTokenTest {
     @Test
     void policyFingerprintOptional() {
         var tok = new ServiceToken("crystallon", "gluonify-crystallon", "jwt", 1700000900000L);
-        var avec = new Msg.ServiceTokens(7, 200, Map.of("shop", List.of(tok)), null, "a1b2c3d4e5f60718");
-        assertEquals(avec, json.readValue(json.writeValueAsString((Msg) avec), Msg.class));
+        var with = new Msg.ServiceTokens(7, 200, Map.of("shop", List.of(tok)), null, "a1b2c3d4e5f60718");
+        assertEquals(with, json.readValue(json.writeValueAsString((Msg) with), Msg.class));
         // older control-plane: field absent from the JSON, read as null
         Msg ancien = json.readValue("{\"t\":\"service-tokens\",\"id\":7,\"status\":200,\"tokens\":{},\"error\":null}", Msg.class);
         assertEquals(null, ((Msg.ServiceTokens) ancien).policy());

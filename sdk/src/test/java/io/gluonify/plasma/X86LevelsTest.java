@@ -30,7 +30,7 @@ class X86LevelsTest {
         assertEquals(3, spec("AMD64:v3").requiredX86Level("amd64"));
         assertEquals("amd64:v3", spec("AMD64:v3").artifactLevel());
         assertEquals(1, spec("amd64:v3").requiredX86Level("arm64"));
-        assertEquals(1, spec(null).requiredX86Level("amd64"), "sans niveau : v1");
+        assertEquals(1, spec(null).requiredX86Level("amd64"), "without a level: v1");
         assertNull(spec(" ").artifactLevel());
         assertThrows(IllegalArgumentException.class, () -> spec("arm64:v3"));
         assertThrows(IllegalArgumentException.class, () -> spec("amd64:v5"));

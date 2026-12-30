@@ -82,7 +82,7 @@ public record ReleaseManifest(int schema, String version, long sequence, String 
     }
 
     private void requireDates() {
-        if (createdAt == null || expires == null) throw new Invalid("dates absentes");
+        if (createdAt == null || expires == null) throw new Invalid("dates missing");
         try {
             java.time.Instant.parse(createdAt);
             java.time.Instant.parse(expires);

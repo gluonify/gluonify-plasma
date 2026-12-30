@@ -109,7 +109,7 @@ class ProvenanceTest {
         assertNotNull(Provenance.mismatch(s, "shop2", arts, null), "autre application");
         assertNotNull(Provenance.mismatch(s, "shop", Map.of("amd64", "https://b/x#sha256=" + SHA_B), null), "autre empreinte");
         assertNotNull(Provenance.mismatch(s, "shop", Map.of("darwin-arm64", "https://b/x#sha256=" + SHA_A), null), "architecture non couverte");
-        assertNotNull(Provenance.mismatch(s, "shop", Map.of("amd64", "https://b/x"), null), "sans empreinte");
+        assertNotNull(Provenance.mismatch(s, "shop", Map.of("amd64", "https://b/x"), null), "without a digest");
         assertNotNull(Provenance.mismatch(s, "shop", null, "reg/shop@sha256:" + SHA_A), "executables statement, not an image");
         var img = new ProvenanceStatement("shop", null, "sha256:" + SHA_A, "bup-2026", AT);
         assertNull(Provenance.mismatch(img, "shop", null, "reg.example.org/shop@sha256:" + SHA_A));

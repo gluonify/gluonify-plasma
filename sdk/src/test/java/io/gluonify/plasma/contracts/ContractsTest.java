@@ -159,7 +159,7 @@ class ContractsTest {
         assertEquals(1, o2.versions().size());
         assertTrue(o2.version(1).cancelled());
         assertTrue(Organization.validId("acme"));
-        assertFalse(Organization.validId(Organization.DEFAULT), "_default n'est pas un identifiant d'organisation");
+        assertFalse(Organization.validId(Organization.DEFAULT), "_default is not an organization identifier");
         assertFalse(Organization.validName(""));
         assertFalse(Organization.validName("a\nb"));
         assertTrue(Organization.validName("Acme SA"));

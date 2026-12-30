@@ -125,7 +125,7 @@ class AppSpecTest {
             var r = new DeployRequest("img:1", 1, null, null, null, null, null, null, null, null, null, null, null, null, null, java.util.List.of("std"), null, bad);
             assertThrows(IllegalArgumentException.class, () -> r.toSpec("shop"), "quota " + bad);
         }
-        var sans = new DeployRequest("img:1", 1, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 100);
-        assertThrows(IllegalArgumentException.class, () -> sans.toSpec("shop"), "a quota without a distributed file system");
+        var without = new DeployRequest("img:1", 1, null, null, null, null, null, null, null, null, null, null, null, null, null, null, null, 100);
+        assertThrows(IllegalArgumentException.class, () -> without.toSpec("shop"), "a quota without a distributed file system");
     }
 }

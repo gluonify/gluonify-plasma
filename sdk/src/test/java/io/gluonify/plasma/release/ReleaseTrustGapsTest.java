@@ -62,8 +62,8 @@ class ReleaseTrustGapsTest {
     @Test
     void manifestDatesAndArtifactListAreValidated() {
         final ReleaseManifest g = good();
-        assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, null, NOW.toString(), g.artifacts()).validate()).contains("dates absentes"));
-        assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, NOW.toString(), null, g.artifacts()).validate()).contains("dates absentes"));
+        assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, null, NOW.toString(), g.artifacts()).validate()).contains("dates missing"));
+        assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, NOW.toString(), null, g.artifacts()).validate()).contains("dates missing"));
         assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, "yesterday", NOW.toString(), g.artifacts()).validate()).contains("invalid date"));
         assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, NOW.toString(), "tomorrow", g.artifacts()).validate()).contains("invalid date"));
         assertTrue(refusal(() -> new ReleaseManifest(1, "1.2.3", 5, NOW.toString(), NOW.toString(), null).validate()).contains("invalid artifact list"));

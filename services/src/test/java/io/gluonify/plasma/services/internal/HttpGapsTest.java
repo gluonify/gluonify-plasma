@@ -18,13 +18,17 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyStore;
+import java.security.cert.CertificateException;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
+import javax.net.ssl.X509TrustManager;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.RepeatedTest;
 import org.junit.jupiter.api.Test;
@@ -212,6 +216,27 @@ class HttpGapsTest {
         final Http.Response r = Http.getJson(Http.client(pem), uri);
         assertEquals(Map.of("tls", Boolean.TRUE), r.json());
         assertThrows(IOException.class, () -> Http.getJson(Http.client(null), uri), "the JDK's authorities do not know it");
+    }
+
+    @Test
+    void theAuthorityOfTheFileIsAddedForServersOnly() throws Exception {
+        assumeTrue(keytoolAvailable(), "keytool is part of the JDK");
+        final Path keystore = dir.resolve("ks.p12");
+        final Path pem = dir.resolve("ca.pem");
+        certificate(keystore, pem);
+        final KeyStore ks = KeyStore.getInstance("PKCS12");
+        try (InputStream in = Files.newInputStream(keystore)) {
+            ks.load(in, "changeit".toCharArray());
+        }
+        final X509Certificate own = (X509Certificate) ks.getCertificate("t");
+        final X509Certificate[] chain = {own};
+
+        final X509TrustManager both = Http.trustManager(pem);
+        assertDoesNotThrow(() -> both.checkServerTrusted(chain, "ECDHE_ECDSA"));
+        assertThrows(CertificateException.class, () -> both.checkClientTrusted(chain, "EC"), "a client is judged by the authorities of the system alone");
+        final List<X509Certificate> issuers = List.of(both.getAcceptedIssuers());
+        assertEquals(own, issuers.get(issuers.size() - 1));
+        assertTrue(issuers.size() > 1, "after those of the system");
     }
 
     @Test
