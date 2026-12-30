@@ -19,12 +19,14 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Duration;
 import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 import org.eclipse.microprofile.config.Config;
 
 /**
  * Reads a document of the provider in place of Quarkus, whose own client cannot be stopped once the headers are there: a server that sent them and then nothing
  * kept one of its five connections for good. Here one time covers the whole exchange, from the connection to the last byte, and past it the request is reset,
- * which closes its connection. No redirection is followed: the keys of another host are not the provider's. One client for all tenants, never blocking.
+ * which closes its connection. An attempt to connect ends with its read too: the client has five connections for each address, which abandoned attempts would
+ * otherwise hold for up to a minute. No redirection is followed: the keys of another host are not the provider's. One client for all tenants, never blocking.
  *
  * @author David CABILLIC
  */
@@ -57,7 +59,7 @@ public class ProviderReader {
      *
      * @param vertx    Gives the client and the timer
      * @param registry The TLS configurations of the application
-     * @param config   Names the one of each tenant
+     * @param config   Names the one of each tenant, and gives the longest time of a read
      */
     @Inject
     public ProviderReader(final Vertx vertx, final TlsConfigurationRegistry registry, final Config config) {
@@ -65,7 +67,19 @@ public class ProviderReader {
         this.vertx = vertx;
         this.registry = registry;
         this.config = config;
-        this.client = vertx.createHttpClient(new HttpClientOptions());
+        this.client = vertx.createHttpClient(options(config.getOptionalValue(KeySetFilter.READ_TIMEOUT, Duration.class)
+            .orElseGet(() -> Duration.parse("PT" + KeySetFilter.READ_TIMEOUT_DEFAULT))));
+    }
+
+    /**
+     * The options of the client: a connection is waited for as long as the read that needs it, not for the minute of Vert.x.
+     *
+     * @param timeout Longest time a read may take, its {@code HEAD} included
+     * @return The options
+     */
+    static HttpClientOptions options(final Duration timeout) {
+
+        return new HttpClientOptions().setConnectTimeout((int) Math.clamp(ProviderReadFilter.forDocument(timeout).toMillis(), 1, Integer.MAX_VALUE));
     }
 
     @PreDestroy
@@ -87,7 +101,7 @@ public class ProviderReader {
         final RequestOptions options = new RequestOptions().setMethod(HttpMethod.GET).setHost(asked.host()).setPort(asked.port()).setURI(asked.uri())
             .setHeaders(asked.headers()).setFollowRedirects(false);
         if (Boolean.TRUE.equals(asked.ssl())) {
-            options.setSsl(true).setSslOptions(tls(tenant));
+            options.setSsl(true).setSslOptions(tls(tenant).setSslHandshakeTimeoutUnit(TimeUnit.MILLISECONDS).setSslHandshakeTimeout(Math.max(1, budget.toMillis())));
         }
         final Promise<Buffer> answer = Promise.promise();
         final long timer = vertx.setTimer(Math.max(1, budget.toMillis()), id -> answer.tryFail(new KeyReadException("the provider has not answered in time")));

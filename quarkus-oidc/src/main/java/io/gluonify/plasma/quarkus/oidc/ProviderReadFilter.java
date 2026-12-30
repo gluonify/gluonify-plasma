@@ -22,7 +22,7 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
 
     private static final int OK = 200;
 
-    /** The time of a read is cut in three: two parts for the document, one for the {@code HEAD}. */
+    /** The time of a read is cut in three: two parts for the document, and at least one for the {@code HEAD}, which has what the document leaves. */
     private static final int PARTS = 3;
 
     private final String document;
@@ -31,7 +31,7 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
 
     private final ProviderReader reader;
 
-    private final Duration part;
+    private final Duration timeout;
 
     /**
      * Only for the client proxy of a filter, a subclass made by the build. A bean built through it is never used: the fields left unset are the proxy's, which hands
@@ -55,7 +55,30 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
         this.document = document;
         this.gate = gate;
         this.reader = reader;
-        this.part = timeout.dividedBy(PARTS);
+        this.timeout = timeout;
+    }
+
+    /**
+     * The time of the document.
+     *
+     * @param timeout Longest time a read may take
+     * @return The part of it within which the document must be there
+     */
+    static Duration forDocument(final Duration timeout) {
+
+        return timeout.dividedBy(PARTS).multipliedBy(PARTS - 1L);
+    }
+
+    /**
+     * The time limit of the {@code HEAD}. Its client applies it twice, to the connection and again to the headers, so it is half of what is left.
+     *
+     * @param timeout Longest time a read may take
+     * @param spent   Time the document took
+     * @return Milliseconds, positive
+     */
+    static long forHead(final Duration timeout, final Duration spent) {
+
+        return Math.max(1, timeout.minus(spent).toMillis() / 2);
     }
 
     @Override
@@ -71,9 +94,11 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
             return Uni.createFrom().failure(refusal(tenant));
         }
         asked(tenant);
-        return Uni.createFrom().completionStage(() -> reader.read(tenant, request, part.multipliedBy(PARTS - 1L)).toCompletionStage()).invoke(body -> {
+        final long start = System.nanoTime();
+        return Uni.createFrom().completionStage(() -> reader.read(tenant, request, forDocument(timeout)).toCompletionStage()).invoke(body -> {
             check(body);
-            request.method(HttpMethod.HEAD).followRedirects(false).timeout(Math.max(1, part.toMillis())).as(new KnownBody(body));
+            request.method(HttpMethod.HEAD).followRedirects(false).timeout(forHead(timeout, Duration.ofNanos(System.nanoTime() - start)))
+                .as(new KnownBody(body));
         }).onFailure().invoke(e -> gate.leave(tenant, document)).replaceWithVoid();
     }
 
