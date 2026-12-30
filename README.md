@@ -505,14 +505,14 @@ No platform repository calls the removed forms any more (audit of every sibling 
 | `Organization.SUSPENDED` / `Organization.ARCHIVED` | `Organization.STATUS_SUSPENDED` / `Organization.STATUS_ARCHIVED` |
 | `ReleaseManifest.SCHEMA` / `ReleaseManifest.VERSION` / `KeyRollover.SCHEMA` | `ReleaseManifest.SCHEMA_VERSION` / `ReleaseManifest.VERSION_PATTERN` / `KeyRollover.SCHEMA_VERSION` (constants renamed, SonarQube S1845: a constant may not differ from a record component only by case) |
 
-**Still deprecated in 0.8.0** (kept while the platform's own tests call them; removed in the version after that):
+**Still deprecated in 0.8.0, removed in 0.9.0** (decision of the user, 2026-12-30: the version after 0.8.0; 0.8.0 is not published yet, the last published version is 0.7.5):
 
-| Deprecated | Use | Remaining callers (2026-12-03) |
+| Deprecated | Use | Remaining callers (every repository's `main`, 2026-12-30) |
 |---|---|---|
-| `new ProcessUsage(proc, cgroupRoot, ticks, nowMs, startMs, heapBytes)` | `new ProcessUsage(new ProcessUsage.Roots(proc, cgroupRoot), ticks, nowMs, startMs, heapBytes)` | sea `RuntimeConfigTest.java:75` only (every `UsageContractTest`, higgs `UsageResourceTest` and strange `NodeUsageUnitTest` moved on 2026-12-03) |
-| `new UsageResource(usage, clock, contributors, component, version, instance, node)` | `new UsageResource(usage, clock, contributors, new UsageReport.Identity(component, version, instance, node))` | sea `RuntimeConfigTest.java:75` only |
-| `UsageMeter.add(at, subject, unit, dims, quantity, internal, onBehalfOf)` | `add(at, subject, new UsageMeter.Measure(unit, dims, quantity), new UsageMeter.Attribution(internal, onBehalfOf))` | none (2026-12-03) |
-| `UsageReport.of(component, version, instance, node, at, process, cgroup, attribution, shares[, storageBytes])` | `UsageReport.of(new Identity(component, version, instance, node), new Snapshot(at, process, cgroup), attribution, shares[, storageBytes])` | none (2026-12-03) |
+| `new ProcessUsage(proc, cgroupRoot, ticks, nowMs, startMs, heapBytes)` | `new ProcessUsage(new ProcessUsage.Roots(proc, cgroupRoot), ticks, nowMs, startMs, heapBytes)` | none |
+| `new UsageResource(usage, clock, contributors, component, version, instance, node)` | `new UsageResource(usage, clock, contributors, new UsageReport.Identity(component, version, instance, node))` | none |
+| `UsageMeter.add(at, subject, unit, dims, quantity, internal, onBehalfOf)` | `add(at, subject, new UsageMeter.Measure(unit, dims, quantity), new UsageMeter.Attribution(internal, onBehalfOf))` | gluonify-calorimeter `UsageLedgerLateReplicasTest.java:322` (test) |
+| `UsageReport.of(component, version, instance, node, at, process, cgroup, attribution, shares[, storageBytes])` | `UsageReport.of(new Identity(component, version, instance, node), new Snapshot(at, process, cgroup), attribution, shares[, storageBytes])` | none |
 
 ## License
 
