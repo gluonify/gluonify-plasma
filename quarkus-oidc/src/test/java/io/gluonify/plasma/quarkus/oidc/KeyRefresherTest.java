@@ -195,6 +195,13 @@ class KeyRefresherTest {
     }
 
     @Test
+    void theKeysAreReadWellBeforeTheyAreTooOld() {
+
+        assertEquals(Duration.ofMinutes(30), KeyRefresher.capped(Duration.ofHours(24)));
+        assertEquals(Duration.ofMinutes(5), KeyRefresher.capped(Duration.ofMinutes(5)));
+    }
+
+    @Test
     void theProbeIsAJwtForQuarkusNotAnOpaqueToken() {
 
         assertEquals(3, KeyRefresher.PROBE.split("\\.").length);

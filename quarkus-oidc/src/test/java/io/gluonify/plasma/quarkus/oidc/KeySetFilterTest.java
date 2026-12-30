@@ -80,8 +80,8 @@ class KeySetFilterTest {
     void aDiscoveryDocumentIsAJsonObject() {
 
         final DiscoveryFilter discovery = new DiscoveryFilter(new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
-        discovery.check(Buffer.buffer("{}"));
+        discovery.check(TENANT, Buffer.buffer("{}"));
         final Buffer page = Buffer.buffer("<html>maintenance</html>");
-        assertFalse(assertThrows(KeyReadException.class, () -> discovery.check(page)).getMessage().contains("<"));
+        assertFalse(assertThrows(KeyReadException.class, () -> discovery.check(TENANT, page)).getMessage().contains("<"));
     }
 }

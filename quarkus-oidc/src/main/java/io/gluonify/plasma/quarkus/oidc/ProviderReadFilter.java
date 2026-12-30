@@ -96,7 +96,7 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
         asked(tenant);
         final long start = System.nanoTime();
         return Uni.createFrom().completionStage(() -> reader.read(tenant, request, forDocument(timeout)).toCompletionStage()).invoke(body -> {
-            check(body);
+            check(tenant, body);
             request.method(HttpMethod.HEAD).followRedirects(false).timeout(forHead(timeout, Duration.ofNanos(System.nanoTime() - start)))
                 .as(new KnownBody(body));
         }).onFailure().invoke(e -> gate.leave(tenant, document)).replaceWithVoid();
@@ -135,9 +135,10 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
     /**
      * Judges a complete answer. Throws a {@link KeyReadException} when Quarkus must not see it.
      *
-     * @param body The answer
+     * @param tenant The tenant's name
+     * @param body   The answer
      */
-    abstract void check(Buffer body);
+    abstract void check(String tenant, Buffer body);
 
     /**
      * Quarkus takes the answer.

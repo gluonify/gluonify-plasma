@@ -2,6 +2,7 @@ package io.gluonify.plasma.quarkus.oidc;
 
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
+import java.security.Key;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
@@ -10,12 +11,15 @@ import java.util.function.LongSupplier;
 
 /**
  * How many times each tenant's key set was asked for, and how many answers were usable: noted by {@link KeySetFilter} for every read, whoever caused it, and
- * compared by {@link KeyRefresher} before and after its own.
+ * compared by {@link KeyRefresher} before and after its own. Also when each key was last read, for {@link KeyAge}.
  *
  * @author David CABILLIC
  */
 @ApplicationScoped
 public class KeyReads {
+
+    /** Longest time a key is trusted after the last good read that held it. No setting: a longer one would keep a withdrawn key accepted for as long. */
+    static final Duration LONGEST = Duration.ofHours(1);
 
     private static final Count NONE = new Count(0, 0);
 
@@ -27,10 +31,19 @@ public class KeyReads {
     /** When each tenant's keys were last read with success, in the clock's time. */
     private final Map<String, Long> read = new ConcurrentHashMap<>();
 
+    /** The keys of each tenant's last answer, trusted once Quarkus takes it. */
+    private final Map<String, Set<Key>> answered = new ConcurrentHashMap<>();
+
+    /** When each tenant last read each key with success, in the clock's time. A withdrawn key stays here: one that is absent would be taken for trusted. */
+    private final Map<Key, Map<String, Long>> keys = new ConcurrentHashMap<>();
+
     private final LongSupplier clock;
 
-    /** The tenants the service started with, when each is read periodically. */
-    private volatile Set<String> awaited = Set.of();
+    /** The tenants read periodically. */
+    private volatile Set<String> periodic = Set.of();
+
+    /** Whether these are all the tenants of the service. */
+    private volatile boolean all;
 
     /** The reads of the application. */
     @Inject
@@ -76,13 +89,26 @@ public class KeyReads {
     }
 
     /**
+     * Notes the keys of an answer Quarkus has not taken yet.
+     *
+     * @param tenant The tenant's name
+     * @param set    Its keys
+     */
+    void answered(final String tenant, final Set<Key> set) {
+
+        answered.put(tenant, set);
+    }
+
+    /**
      * Notes a usable answer.
      *
      * @param tenant The tenant's name
      */
     void usable(final String tenant) {
 
-        read.put(tenant, clock.getAsLong());
+        final long now = clock.getAsLong();
+        answered.getOrDefault(tenant, Set.of()).forEach(key -> keys.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).put(tenant, now));
+        read.put(tenant, now);
         available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
     }
@@ -90,21 +116,36 @@ public class KeyReads {
     /**
      * Notes what the service has started with.
      *
-     * @param tenants Its tenants, none when one of them is not read periodically: only a request would have that one read
+     * @param tenants The tenants read periodically
+     * @param every   Whether the service has no other
      */
-    void await(final Set<String> tenants) {
+    void started(final Set<String> tenants, final boolean every) {
 
-        awaited = Set.copyOf(tenants);
+        periodic = Set.copyOf(tenants);
+        all = every;
     }
 
     /**
      * Whether no bearer token can be judged: the service has started without its provider, and nothing was read since.
      *
-     * @return True until the first good read of any tenant
+     * @return True until the first good read of any tenant; never true when a tenant is read only because of a request
      */
     boolean cold() {
 
-        return !awaited.isEmpty() && awaited.stream().noneMatch(read::containsKey);
+        return all && !periodic.isEmpty() && periodic.stream().noneMatch(read::containsKey);
+    }
+
+    /**
+     * Whether a key is no longer trusted: nobody has read it from its provider for {@link #LONGEST}.
+     *
+     * @param key The key that verified a token
+     * @return False as well for a key that no provider gave, or only one that is not read periodically: its age says nothing of the provider
+     */
+    boolean tooOld(final Key key) {
+
+        final long now = clock.getAsLong();
+        final Map<String, Long> times = keys.getOrDefault(key, Map.of());
+        return times.keySet().stream().anyMatch(periodic::contains) && times.values().stream().allMatch(time -> now - time >= LONGEST.toNanos());
     }
 
     /**

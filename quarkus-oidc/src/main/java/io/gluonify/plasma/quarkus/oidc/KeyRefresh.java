@@ -12,7 +12,6 @@ import jakarta.inject.Inject;
 import java.time.Duration;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.TreeMap;
 import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
@@ -65,17 +64,18 @@ public class KeyRefresh {
     void onStart(@Observes final StartupEvent event) {
 
         gate.start();
+        final Duration time = KeyRefresher.capped(interval);
         final Map<String, TenantIdentityProvider> refreshed = new TreeMap<>();
         final Map<String, String> active = OidcTenants.of(config.getPropertyNames());
         active.values().removeIf(prefix -> !OidcTenants.active(config, prefix));
         active.forEach((name, prefix) -> {
             final Optional<TenantIdentityProvider> provider = provider(name);
             provider.ifPresent(p -> refreshed.put(name, p));
-            OidcTenants.problem(config, prefix, provider.isPresent(), interval).ifPresent(problem -> LOG.warnf("OIDC tenant %s: %s", name, problem));
+            OidcTenants.problem(config, prefix, provider.isPresent(), time).ifPresent(problem -> LOG.warnf("OIDC tenant %s: %s", name, problem));
         });
-        reads.await(refreshed.size() == active.size() ? refreshed.keySet() : Set.of());
+        reads.started(refreshed.keySet(), refreshed.size() == active.size());
         if (!refreshed.isEmpty()) {
-            refresher = new KeyRefresher(refreshed, reads, gate, interval, timeout.multipliedBy(DOCUMENTS));
+            refresher = new KeyRefresher(refreshed, reads, gate, time, timeout.multipliedBy(DOCUMENTS));
             refresher.start();
         }
     }

@@ -7,7 +7,9 @@ import io.vertx.core.buffer.Buffer;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Duration;
+import java.util.List;
 import java.util.Set;
+import java.util.stream.Collectors;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.jose4j.jwk.JsonWebKey;
 import org.jose4j.jwk.JsonWebKeySet;
@@ -72,11 +74,13 @@ public class KeySetFilter extends ProviderReadFilter {
     }
 
     @Override
-    void check(final Buffer body) {
+    void check(final String tenant, final Buffer body) {
 
-        if (!usable(body.toString())) {
+        final String set = body.toString();
+        if (!usable(set)) {
             throw new KeyReadException("the provider's key set holds no usable key");
         }
+        reads.answered(tenant, keys(set).stream().map(JsonWebKey::getKey).collect(Collectors.toUnmodifiableSet()));
     }
 
     @Override
@@ -93,8 +97,13 @@ public class KeySetFilter extends ProviderReadFilter {
      */
     static boolean usable(final String body) {
 
+        return keys(body).stream().anyMatch(KeySetFilter::usable);
+    }
+
+    private static List<JsonWebKey> keys(final String body) {
+
         try {
-            return new JsonWebKeySet(body).getJsonWebKeys().stream().anyMatch(KeySetFilter::usable);
+            return new JsonWebKeySet(body).getJsonWebKeys();
         }
         catch (final JoseException e) {
             throw new KeyReadException("the provider's answer is not a key set", e);

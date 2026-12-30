@@ -75,6 +75,16 @@ class SigningKeysTest {
     }
 
     @Test
+    void aKeyTooOldSaysNothingOfTheTokenUnlessSomethingElseIsWrong() {
+
+        reads.asked(TENANT);
+        reads.usable(TENANT);
+        final ErrorCodeValidator.Error old = new ErrorCodeValidator.Error(ErrorCodes.MISCELLANEOUS, KeyAge.TOO_OLD);
+        assertTrue(keys.unavailable(TENANT, wrapped(new InvalidJwtException("refused", List.of(old), null))));
+        assertFalse(keys.unavailable(TENANT, wrapped(new InvalidJwtException("refused", List.of(ERROR, old), null))), "expired as well");
+    }
+
+    @Test
     void theRefusalSaysWhich() {
 
         final Throwable failure = unknownKey();

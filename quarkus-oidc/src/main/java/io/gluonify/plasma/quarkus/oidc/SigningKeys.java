@@ -59,7 +59,8 @@ public class SigningKeys {
      *
      * @param tenant  The tenant's name
      * @param failure The failure of the authentication
-     * @return True when the key is unknown, or the tenant not ready, while its provider's keys cannot be read or are being read
+     * @return True when the key is unknown, or the tenant not ready, while its provider's keys cannot be read or are being read, and when nothing is wrong with the
+     *         token but the age of its key
      */
     boolean unavailable(final String tenant, final Throwable failure) {
 
@@ -67,7 +68,7 @@ public class SigningKeys {
         boolean unread = false;
         for (Throwable t = failure; t != null; t = t.getCause()) {
             final Throwable failed = t;
-            if (t instanceof KeysUnavailableException) {
+            if (t instanceof KeysUnavailableException || tooOld(t)) {
                 return true;
             }
             if (t instanceof UnresolvableKeyException) {
@@ -77,5 +78,11 @@ public class SigningKeys {
             unread = unread || UNREAD.stream().anyMatch(cause -> cause.isInstance(failed));
         }
         return unread && !judged && !reads.available(tenant);
+    }
+
+    private static boolean tooOld(final Throwable failure) {
+
+        return failure instanceof final InvalidJwtException refused && !refused.getErrorDetails().isEmpty()
+            && refused.getErrorDetails().stream().allMatch(error -> KeyAge.TOO_OLD.equals(error.getErrorMessage()));
     }
 }

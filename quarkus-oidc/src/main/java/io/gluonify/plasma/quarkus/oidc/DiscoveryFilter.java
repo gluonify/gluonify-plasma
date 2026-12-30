@@ -50,7 +50,7 @@ public class DiscoveryFilter extends ProviderReadFilter {
     }
 
     @Override
-    void check(final Buffer body) {
+    void check(final String tenant, final Buffer body) {
 
         try {
             new JsonObject(body);

@@ -84,6 +84,18 @@ final class KeyRefresher implements AutoCloseable {
         this.age = interval.minus(tick).multipliedBy(100L - ThreadLocalRandom.current().nextInt(SPREAD)).dividedBy(100);
     }
 
+    /**
+     * The interval applied: the keys must be read well before they are too old to be trusted, a failed read or two included.
+     *
+     * @param interval The interval asked for
+     * @return At most half of {@link KeyReads#LONGEST}
+     */
+    static Duration capped(final Duration interval) {
+
+        final Duration most = KeyReads.LONGEST.dividedBy(2);
+        return interval.compareTo(most) > 0 ? most : interval;
+    }
+
     /** Starts the timer. */
     void start() {
 
@@ -116,8 +128,8 @@ final class KeyRefresher implements AutoCloseable {
             }
         }
         else if ((after.asked() > before.asked() || after.usable() == 0) && !timer.isShutdown() && down.add(name)) {
-            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). The known keys stay accepted, no other line until a read succeeds",
-                name, reason);
+            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). The known keys stay accepted for %d minutes after the last good read, then every token"
+                + " is answered 503. No other line until a read succeeds", name, reason, KeyReads.LONGEST.toMinutes());
         }
         // Neither: a request had started a read in the meantime.
     }
