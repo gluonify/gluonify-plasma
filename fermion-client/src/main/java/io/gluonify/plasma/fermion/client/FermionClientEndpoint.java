@@ -46,7 +46,7 @@ import tools.jackson.databind.ObjectMapper;
  * moment, not the one its command came on; a result that ends during an outage waits in the client's bounded queue and follows the next
  * {@code Hello}. A command fermion sends again for an entry ({@code taskId}) that still runs here is not run a second time: a heartbeat
  * answers it; one for an entry whose success is known here (waiting, or sent and remembered, {@link ResultOutbox}) is answered with that
- * result. A failed entry is a retry and runs. A {@code Cancel} for a task whose result is known drops that result and is acknowledged as for a
+ * result. One for an entry that failed here runs. A {@code Cancel} for a task whose result is known drops that result and is acknowledged as for a
  * task that does not run here.
  *
  * @author David CABILLIC
@@ -126,7 +126,7 @@ public class FermionClientEndpoint {
     /**
      * Runs a command and sends its result through the client; nothing when the same entry already runs here or its success is known. A
      * successful task stays registered until its result is sent or queued (and so known), so a resend in between finds it; a failed one is
-     * released before its result goes out, so that a retry of the same entry runs.
+     * released before its result goes out, so that the same entry, sent again, runs.
      */
     private void run(final FermionMsg.Command command) {
 
@@ -149,7 +149,7 @@ public class FermionClientEndpoint {
             final FermionMsg.Result result = execute(command, task);
             stop(heartbeat);
             if (!result.success()) {
-                // a failure invites a retry under the same taskId: it must find the entry free, not be taken for a resend
+                // fermion retries under a new taskId, an earlier one under the same: that retry must find the entry free, not be taken for a resend
                 running.remove(key, task);
             }
             deliver(result);
@@ -163,7 +163,7 @@ public class FermionClientEndpoint {
     /**
      * Registers a task about to run. A task known by its entry is refused when that entry already runs here (fermion sent the command again,
      * typically after a reconnection: answered by a heartbeat) or when its success is known here, waiting or sent (answered by that result
-     * again). The last result of an entry being a failure, the command is a retry and runs.
+     * again). The last result of an entry being a failure, the command runs.
      */
     private boolean register(final String key, final Running task, final FermionMsg.Command command) {
 

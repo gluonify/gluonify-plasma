@@ -14,8 +14,8 @@ import java.util.function.Supplier;
  * fails) into a bounded queue ({@code result-queue-size}, {@code result-queue-bytes}) replayed after the next {@code Hello}. The successful
  * results sent are remembered, bounded ({@link #REMEMBERED_COUNT} results, {@link #REMEMBERED_BYTES} bytes, oldest forgotten first), so
  * that a command fermion sends again for an entry whose success it has not received (a resend after a reconnection, a result lost with
- * its connection) is answered with that result instead of running the task again. A failed result is never used as an answer: fermion
- * retries a failure under the same {@code taskId}, and a retry must run.
+ * its connection) is answered with that result instead of running the task again. A failed result is never used as an answer: a fermion
+ * that did not receive it wants the task run again, and an earlier one retries a failure under the same {@code taskId}.
  * <p>
  * Thread-safe: every change happens under the outbox's own lock, every send under it is bounded ({@code send-timeout}); the lookup of a
  * successful result by entry ({@link #successOf(String)}) reads concurrent maps without the lock.

@@ -145,9 +145,9 @@ public sealed interface FermionMsg {
      * Order to run a task: {@code action} is the skill name, {@code stepId} the identifier of the step in the workflow (id of the
      * BPMN node; optional). The same skill may appear several times in a workflow ({@code BUP_DEPLOY} in SBX then in QUA): the node
      * returns {@code stepId} as is in its {@link Result}. {@code taskId} (optional, opaque) names one entry of the engine into a step:
-     * fermion keeps it across every resend of that entry (result deadline, a node that reconnects, a stuck task dispatched again, the
-     * automatic retries of the same entry) and mints a new one when the engine enters a step again (advance, loop iteration, fork branch,
-     * call activity, multi-instance item) and when an operator resumes a failed execution. A node that must not repeat a side effect
+     * fermion keeps it across every resend of that entry (result deadline, a node that reconnects, a stuck task dispatched again)
+     * and mints a new one when the engine enters a step again (advance, loop iteration, fork branch, call activity, multi-instance item),
+     * when it retries a failed task and when an operator resumes a failed execution. A node that must not repeat a side effect
      * keys it on {@code taskId}, never on {@code correlationId} with {@code stepId}: a loop enters the same step of the same instance
      * again under the same pair. {@code taskId} is {@code null} from a fermion that does not send it: the node then behaves as before.
      *
