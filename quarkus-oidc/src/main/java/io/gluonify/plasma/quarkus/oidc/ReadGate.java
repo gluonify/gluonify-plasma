@@ -23,6 +23,9 @@ public class ReadGate {
     /** Start of the property of a tenant's interval, followed by its prefix; written by {@link ForcedIntervalConfigSourceFactory}. */
     static final String INTERVAL_OF = "gluonify.oidc.read-interval.";
 
+    /** Longest interval applied: several reads may fail before the known keys are too old to be trusted ({@link KeyReads#LONGEST}). */
+    static final Duration LONGEST_INTERVAL = KeyReads.LONGEST.dividedBy(4);
+
     private static final Duration FORCED_DEFAULT = Duration.ofSeconds(10);
 
     private final Config config;
@@ -70,6 +73,17 @@ public class ReadGate {
         this.config = config;
         this.longest = timeout.toNanos();
         this.clock = clock;
+    }
+
+    /**
+     * The interval applied to a tenant.
+     *
+     * @param forced The interval asked for
+     * @return At most {@link #LONGEST_INTERVAL}
+     */
+    static Duration capped(final Duration forced) {
+
+        return forced.compareTo(LONGEST_INTERVAL) > 0 ? LONGEST_INTERVAL : forced;
     }
 
     /** From now on one reader at a time. */
@@ -124,6 +138,6 @@ public class ReadGate {
 
     private long interval(final String tenant) {
 
-        return config.getOptionalValue(INTERVAL_OF + OidcTenants.prefix(config, tenant), Duration.class).orElse(FORCED_DEFAULT).toNanos();
+        return config.getOptionalValue(INTERVAL_OF + OidcTenants.prefix(config, tenant), Duration.class).map(ReadGate::capped).orElse(FORCED_DEFAULT).toNanos();
     }
 }

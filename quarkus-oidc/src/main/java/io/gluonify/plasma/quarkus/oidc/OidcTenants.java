@@ -99,7 +99,17 @@ final class OidcTenants {
         if (config.getOptionalValue(prefix + ".proxy.proxy-configuration-name", String.class).isPresent()) {
             return Optional.of("the module reads its keys without the proxy of quarkus.oidc");
         }
-        return config.getOptionalValue(ReadGate.INTERVAL_OF + prefix, Duration.class).filter(forced -> forced.compareTo(interval) >= 0)
-            .map(forced -> "its token.forced-jwk-refresh-interval (" + forced + ") is not below " + REFRESH_INTERVAL + " (" + interval + "): reads are skipped");
+        return config.getOptionalValue(ReadGate.INTERVAL_OF + prefix, Duration.class).flatMap(forced -> tooLong(forced, interval));
+    }
+
+    private static Optional<String> tooLong(final Duration forced, final Duration interval) {
+
+        final Duration applied = ReadGate.capped(forced);
+        final boolean capped = !applied.equals(forced);
+        final String property = "its token.forced-jwk-refresh-interval (" + forced + (capped ? ", too long: " + applied + " applies)" : ")");
+        if (applied.compareTo(interval) >= 0) {
+            return Optional.of(property + " is not below " + REFRESH_INTERVAL + " (" + interval + "): reads are skipped");
+        }
+        return capped ? Optional.of(property + " would leave no time to read the keys before they are too old to be trusted") : Optional.empty();
     }
 }

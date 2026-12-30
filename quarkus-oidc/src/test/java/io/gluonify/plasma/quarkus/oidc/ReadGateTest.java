@@ -97,4 +97,19 @@ class ReadGateTest {
         IntStream.range(0, 1000).parallel().filter(i -> gate.enter(TENANT, KEYS)).forEach(i -> readers.incrementAndGet());
         assertEquals(1, readers.get());
     }
+
+    @Test
+    void anIntervalThatWouldOutliveTheKeysIsCapped() {
+
+        final AtomicLong time = new AtomicLong();
+        final ReadGate slow = new ReadGate(new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(
+            Map.of("quarkus.oidc.auth-server-url", "http://charm", "gluonify.oidc.read-interval.quarkus.oidc", "PT2H"), "service", 250)).build(), Duration.ZERO, time::get);
+        slow.start();
+        assertTrue(slow.enter(OidcTenants.DEFAULT, "keys"));
+        slow.leave(OidcTenants.DEFAULT, "keys");
+        time.addAndGet(Duration.ofMinutes(15).toNanos() - 1);
+        assertFalse(slow.enter(OidcTenants.DEFAULT, "keys"));
+        time.incrementAndGet();
+        assertTrue(slow.enter(OidcTenants.DEFAULT, "keys"), "a quarter of the hour, not two hours");
+    }
 }

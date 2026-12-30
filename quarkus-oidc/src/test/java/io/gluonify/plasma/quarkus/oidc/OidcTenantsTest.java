@@ -117,6 +117,9 @@ class OidcTenantsTest {
         assertEquals(Optional.empty(), problem(Map.of(), true));
         assertEquals(Optional.empty(), problem(Map.of(GATE_PORTAL, "PT4M59S"), true));
         assertTrue(problem(Map.of(GATE_PORTAL, "PT5M"), true).orElseThrow().contains("forced-jwk-refresh-interval (PT5M)"));
+        final String tooLong = OidcTenants.problem(config(Map.of(GATE_PORTAL, "PT2H")), PORTAL, true, Duration.ofMinutes(30)).orElseThrow();
+        assertTrue(tooLong.contains("PT2H, too long: PT15M applies"), tooLong);
+        assertTrue(problem(Map.of(GATE_PORTAL, "PT2H"), true).orElseThrow().contains("PT15M applies) is not below"));
         assertTrue(problem(Map.of("quarkus.oidc.portal.jwks.resolve-early", "false"), true).orElseThrow().contains("resolve-early"));
         assertTrue(problem(Map.of("quarkus.oidc.portal.proxy.proxy-configuration-name", "outside"), true).orElseThrow().contains("proxy"));
         assertTrue(problem(Map.of(), false).orElseThrow().contains("TenantIdentityProvider"));
