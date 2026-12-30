@@ -47,6 +47,18 @@ public class GuardedResource {
     }
 
     /**
+     * A route for everyone, whose requests are authenticated all the same when they carry a token.
+     *
+     * @return Nothing of interest
+     */
+    @GET
+    @Path("open")
+    public String open() {
+
+        return "open";
+    }
+
+    /**
      * A route that verifies the token of a person.
      *
      * @param token The token

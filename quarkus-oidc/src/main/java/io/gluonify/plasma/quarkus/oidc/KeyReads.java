@@ -4,6 +4,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Duration;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.LongSupplier;
 
@@ -27,6 +28,9 @@ public class KeyReads {
     private final Map<String, Long> read = new ConcurrentHashMap<>();
 
     private final LongSupplier clock;
+
+    /** The tenants the service started with, when each is read periodically. */
+    private volatile Set<String> awaited = Set.of();
 
     /** The reads of the application. */
     @Inject
@@ -81,6 +85,26 @@ public class KeyReads {
         read.put(tenant, clock.getAsLong());
         available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
+    }
+
+    /**
+     * Notes what the service has started with.
+     *
+     * @param tenants Its tenants, none when one of them is not read periodically: only a request would have that one read
+     */
+    void await(final Set<String> tenants) {
+
+        awaited = Set.copyOf(tenants);
+    }
+
+    /**
+     * Whether no bearer token can be judged: the service has started without its provider, and nothing was read since.
+     *
+     * @return True until the first good read of any tenant
+     */
+    boolean cold() {
+
+        return !awaited.isEmpty() && awaited.stream().noneMatch(read::containsKey);
     }
 
     /**
