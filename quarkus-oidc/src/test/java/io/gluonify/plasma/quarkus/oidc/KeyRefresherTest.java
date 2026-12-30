@@ -62,6 +62,7 @@ class KeyRefresherTest {
     @Test
     void oneLinePerOutageAndOneAtItsEnd() {
 
+        final Duration step = Duration.ofMinutes(10);
         final List<Boolean> usable = new CopyOnWriteArrayList<>(List.of(true, false, false, true, true, false));
         final TenantIdentityProvider tenant = provider(() -> {
             reads.asked(TENANT);
@@ -69,14 +70,41 @@ class KeyRefresherTest {
                 reads.usable(TENANT);
             }
         });
-        try (CapturedLog log = new CapturedLog(TENANT); KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, tenant), reads, gate, LONG, LONG)) {
+        try (CapturedLog log = new CapturedLog(TENANT); KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, tenant), reads, gate, step, LONG)) {
             final int[][] expected = {{0, 0}, {1, 0}, {1, 0}, {1, 1}, {1, 1}, {2, 1}};
             for (final int[] lines : expected) {
-                now.addAndGet(LONG.toNanos());
+                now.addAndGet(step.toNanos());
                 refresher.refreshAll();
                 assertEquals(lines[0], log.count(Level.WARNING));
                 assertEquals(lines[1], log.count(Level.INFO));
             }
+        }
+    }
+
+    @Test
+    void oneMoreLineWhenTheKnownKeysBecomeTooOld() {
+
+        final AtomicBoolean healthy = new AtomicBoolean(true);
+        final TenantIdentityProvider tenant = provider(() -> {
+            reads.asked(TENANT);
+            if (healthy.get()) {
+                reads.usable(TENANT);
+            }
+        });
+        final Duration minute = Duration.ofMinutes(1);
+        try (CapturedLog log = new CapturedLog(TENANT);
+            KeyRefresher refresher = new KeyRefresher(Map.of(TENANT, tenant), reads, gate, minute.multipliedBy(10), LONG)) {
+            for (int outage = 1; outage <= 2; outage++) {
+                healthy.set(true);
+                later(refresher, minute.multipliedBy(10));
+                healthy.set(false);
+                later(refresher, minute.multipliedBy(59));
+                assertEquals(2 * outage - 1, log.count(Level.WARNING));
+                later(refresher, minute);
+                later(refresher, minute);
+                assertEquals(2 * outage, log.count(Level.WARNING), "once, and again at the next outage");
+            }
+            assertTrue(log.text().contains("503"), log.text());
         }
     }
 

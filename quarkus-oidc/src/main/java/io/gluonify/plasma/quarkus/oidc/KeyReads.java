@@ -182,6 +182,17 @@ public class KeyReads {
     }
 
     /**
+     * Whether a tenant's known keys are too old to be trusted, as far as this tenant has read them.
+     *
+     * @param tenant The tenant's name
+     * @return True when its last good read is {@link #LONGEST} old, false when there was none
+     */
+    boolean expired(final String tenant) {
+
+        return read.containsKey(tenant) && older(tenant, LONGEST);
+    }
+
+    /**
      * Whether a key that is not among the known ones does not exist, as far as the provider can say.
      *
      * @param tenant The tenant's name

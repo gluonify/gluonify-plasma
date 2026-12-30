@@ -19,7 +19,8 @@ import org.jboss.logging.Logger;
  * Has the tenants' key sets read again periodically, on its own thread. Quarkus has no call for that, but reads the set again for a token that names an unknown
  * key: this presents one, unsigned, through the public {@link TenantIdentityProvider}. The token is always refused; what counts is the read, observed by
  * {@link KeySetFilter}. It looks every {@link #LONGEST_TICK} and reads the tenants whose last good read is old enough, so that a read that failed is made again as soon as the
- * {@link ReadGate} allows it. One line in the log when a tenant's keys can no longer be read, one when they can again.
+ * {@link ReadGate} allows it. One line in the log when a tenant's keys can no
+ * longer be read, one when the known ones become too old, one when they are read again.
  *
  * @author David CABILLIC
  */
@@ -57,6 +58,9 @@ final class KeyRefresher implements AutoCloseable {
 
     /** Tenants whose keys could not be read the last time; only the timer's thread touches it. */
     private final Set<String> down = new HashSet<>();
+
+    /** Those among them whose known keys are too old, once it is said. */
+    private final Set<String> expired = new HashSet<>();
 
     private final ScheduledExecutorService timer =
         Executors.newSingleThreadScheduledExecutor(Thread.ofPlatform().daemon().name(THREAD).factory());
@@ -123,13 +127,18 @@ final class KeyRefresher implements AutoCloseable {
         final String reason = present(tenant);
         final KeyReads.Count after = reads.of(name);
         if (after.usable() > before.usable()) {
+            expired.remove(name);
             if (down.remove(name)) {
                 LOG.infof("OIDC tenant %s: the signing keys are read again", name);
             }
         }
         else if ((after.asked() > before.asked() || after.usable() == 0) && !timer.isShutdown() && down.add(name)) {
-            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). The known keys stay accepted for %d minutes after the last good read, then every token"
-                + " is answered 503. No other line until a read succeeds", name, reason, KeyReads.LONGEST.toMinutes());
+            LOG.warnf("OIDC tenant %s: the signing keys cannot be read again (%s). Those it knows stay accepted for %d minutes after the last good read",
+                name, reason, KeyReads.LONGEST.toMinutes());
+        }
+        if (down.contains(name) && reads.expired(name) && expired.add(name)) {
+            LOG.warnf("OIDC tenant %s: its signing keys were last read more than %d minutes ago (%s). A token otherwise good is now answered 503, unless another"
+                + " tenant reads its key, until a read succeeds", name, KeyReads.LONGEST.toMinutes(), reason);
         }
         // Neither: a request had started a read in the meantime.
     }
