@@ -42,6 +42,8 @@ public final class WireGuard {
     private static final Logger LOG = Logger.getLogger(WireGuard.class.getName());
     private static final String LINK = "link";
     private static final String ADDR = "addr";
+    private static final String ROUTE = "route";
+    private static final String ADD = "add";
     private static final String SHOW = "show";
     private static final String REPAIRED = ": repaired";
     private static final String PEER = "peer";
@@ -57,6 +59,8 @@ public final class WireGuard {
             + " this machine has no mesh until that can be told. If it is not the mesh's, rename it or remove it. Cause: ";
     private static final String REPLACED = "the interface " + Overlay.INTERFACE + " of this machine was removed or replaced while it was read: nothing is changed on it, and the next call looks"
             + " at it again";
+    private static final String ROUTE_LOST = "another program removes the route of " + Overlay.SUBNET + " through " + Overlay.INTERFACE + " again after each repair: the guard route"
+            + " refuses the traffic of the mesh meanwhile. One repair is tried every " + PAUSE_MINUTES + " min";
     private static final String UNRESOLVED = "the name of its endpoint was not resolved in time";
     private static final String WAITING = "the name of its endpoint waits for its turn, at one of the next calls";
     private static final String NO_FAILURE = "";
@@ -111,6 +115,9 @@ public final class WireGuard {
 
     /** The last command of a creation, and the repair of an interface that is down or has another MTU. */
     private static final List<String> UP_COMMAND = List.of("ip", LINK, SET, Overlay.INTERFACE, "mtu", MTU, "up");
+
+    /** The route of the mesh through the interface, which the kernel adds with the address; empty when it is not there. The guard route has no interface: it is not shown. */
+    private static final List<String> SHOW_ROUTE = List.of("ip", ROUTE, SHOW, Overlay.SUBNET, DEV, Overlay.INTERFACE);
 
     /** A mesh peer: public key, underlying endpoint (host:UDP port) and address in the mesh. */
     public record Peer(String id, String publicKey, String endpoint, String overlay) {}
@@ -293,6 +300,7 @@ public final class WireGuard {
     private final Property tunnel = new Property("private key or port");
     private final Property address = new Property("address");
     private final Property frame = new Property("MTU");
+    private final Property meshRoute = new Property("route");
     /** Whether this process has said that the interface could not be marked. */
     private boolean unmarkedSaid;
     /** Calls in a row that found the interface down. */
@@ -353,8 +361,9 @@ public final class WireGuard {
      * Brings the interface to: address {@code self}, listen port, and exactly these peers. An existing interface that is not the mesh's, or that cannot be read, is left as it
      * is, peers included: only the guard route is installed, and the call fails until the name is free. The guard route comes first, at each call: a machine whose interface was
      * created by an earlier version gets it too, and a route removed by hand comes back. An existing interface that is down, or whose private key, listen port, address or
-     * MTU is not the wanted one, is repaired; each repair is logged. A property that is wrong again after three repairs in a row is set by another
-     * program of the machine: it is then repaired every five minutes only, and the call fails as long as it is the key, the port or the address.
+     * MTU is not the wanted one, is repaired, as is the route of the range through it when it is missing; each repair is logged. A property that is wrong again after
+     * three repairs in a row is set by another program of the machine: it is then repaired every five minutes only, and the call fails as long as it is the key, the port,
+     * the address or the route.
      *
      * <p>A failure does not stop the rest. The peers that must go are removed first and whatever fails, guard route included: a revoked machine must not stay a peer because
      * something else is broken, and a removal opens no way in clear (the packets for that peer then have no destination inside the interface). Without the guard
@@ -635,8 +644,9 @@ public final class WireGuard {
 
         if (!InterfaceOwner.marked(link)) mark();
         failures.attempt(() -> repairTunnel(port));
-        failures.attempt(() -> repairAddress(self));
-        failures.attempt(() -> repairState(link));
+        final boolean addressed = failures.attempt(() -> repairAddress(self)) && !address.lost();
+        final boolean up = failures.attempt(() -> repairState(link));
+        if (addressed && up) failures.attempt(() -> repairRoute(self)); // the kernel refuses it without the address, or on an interface that is down
         if (tunnel.lost() || address.lost()) failures.add(new IOException(CONTEST_FAILURE));
     }
 
@@ -674,6 +684,16 @@ public final class WireGuard {
         }, () -> Overlay.INTERFACE + " had the address " + addresses + " instead of " + self + InterfaceOwner.PREFIX + REPAIRED);
     }
 
+    /**
+     * The route the kernel adds with the address, gone when somebody deleted it or when the address was given without it ({@code noprefixroute}): the guard route then refuses
+     * all the traffic of the mesh. It is added, never put in the place of another: a route of the same range through another interface makes the call fail and say so.
+     */
+    private void repairRoute(final String self) throws IOException, InterruptedException {
+
+        meshRoute.settle(!run(SHOW_ROUTE).isBlank(), () -> run(routeCommand(self)), () -> Overlay.INTERFACE + " had no route for " + Overlay.SUBNET + REPAIRED);
+        if (meshRoute.lost()) throw new IOException(ROUTE_LOST);
+    }
+
     // ---------- pure functions (tested)
 
     /**
@@ -686,12 +706,12 @@ public final class WireGuard {
      */
     static List<String> guardCommand() {
 
-        return List.of("ip", "route", "replace", "unreachable", Overlay.SUBNET, "proto", GUARD_PROTOCOL, "metric", GUARD_METRIC);
+        return List.of("ip", ROUTE, "replace", "unreachable", Overlay.SUBNET, "proto", GUARD_PROTOCOL, "metric", GUARD_METRIC);
     }
 
     static List<List<String>> createCommands(final String self, final String keyFile, final int port) {
         return List.of(
-                List.of("ip", LINK, "add", Overlay.INTERFACE, "type", "wireguard"),
+                List.of("ip", LINK, ADD, Overlay.INTERFACE, "type", "wireguard"),
                 keyCommand(keyFile, port),
                 addressCommand(self),
                 UP_COMMAND);
@@ -704,7 +724,13 @@ public final class WireGuard {
 
     private static List<String> addressCommand(final String self) {
 
-        return List.of("ip", ADDR, "add", self + InterfaceOwner.PREFIX, DEV, Overlay.INTERFACE);
+        return List.of("ip", ADDR, ADD, self + InterfaceOwner.PREFIX, DEV, Overlay.INTERFACE);
+    }
+
+    /** The route as the kernel writes it. */
+    private static List<String> routeCommand(final String self) {
+
+        return List.of("ip", ROUTE, ADD, Overlay.SUBNET, DEV, Overlay.INTERFACE, "proto", "kernel", "scope", LINK, "src", self);
     }
 
     /** A peer: only its mesh address is routed to it ({@code allowed-ips} as /32), keepalive to traverse NATs. */

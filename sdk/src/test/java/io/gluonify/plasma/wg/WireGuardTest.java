@@ -34,6 +34,9 @@ class WireGuardTest {
     private static final String PEERS = "wg show wg0 peers";
     private static final String PORT = "wg show wg0 listen-port";
     private static final String ADDRESS = "ip -4 addr show dev wg0";
+    private static final String ROUTE = "ip route show 10.77.0.0/16 dev wg0";
+    private static final String ADD_ROUTE = "ip route add 10.77.0.0/16 dev wg0 proto kernel scope link src 10.77.0.2";
+    private static final String KERNEL_ROUTE = "10.77.0.0/16 proto kernel scope link src 10.77.0.2 \n";
     private static final String ANY_ADDRESS = "ip addr show dev wg0";
     private static final String CREATE = "ip link add wg0 type wireguard";
     private static final String MARKED = "    alias gluonify-mesh\n";
@@ -74,6 +77,8 @@ class WireGuardTest {
     private String mtu = "1380";
     private String listening = "51820";
     private String inet = RIGHT_ADDRESS;
+    /** The route of the range through the interface, as ip shows it. */
+    private String route = KERNEL_ROUTE;
 
     private String answer(final String line) {
 
@@ -85,6 +90,7 @@ class WireGuardTest {
             case PORT -> listening + "\n";
             case ADDRESS -> "7: wg0: <" + flags + "> mtu " + mtu + " qdisc noqueue state UNKNOWN group default qlen 1000\n" + inet;
             case ANY_ADDRESS -> inet + inet6;
+            case ROUTE -> route;
             default -> "";
         };
     }
@@ -158,18 +164,18 @@ class WireGuardTest {
         final WireGuard wg = machine();
         wg.apply("10.77.0.2", 51820, List.of());
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, GUARD, SHOW, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls, "created by an earlier version, or removed by hand");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, ROUTE, GUARD, SHOW, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, ROUTE), calls, "created by an earlier version, or removed by hand");
     }
 
     @Test void anInterfaceUpAndRightIsOnlyRead() throws Exception {
         assertEquals(List.of(), logged(machine()), "no line at each call");
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, ROUTE), calls);
     }
 
     @Test void anInterfaceDownIsBroughtUp() throws Exception {
         flags = FLAGS_DOWN;
         assertEquals(List.of("wg0 was down: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP, ROUTE), calls);
     }
 
     @Test void aCarrierWithoutTheUpFlagIsDown() throws Exception {
@@ -181,13 +187,13 @@ class WireGuardTest {
     @Test void anotherAddressIsReplaced() throws Exception {
         inet = "    inet 10.77.0.9/16 scope global wg0\n    inet 10.77.0.2/16 scope global secondary wg0\n";
         assertEquals(List.of("wg0 had the address [10.77.0.9/16, 10.77.0.2/16] instead of 10.77.0.2/16: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, FLUSH, ADD), calls, "removed first: the kernel removes the later ones with the first");
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, FLUSH, ADD, ROUTE), calls, "removed first: the kernel removes the later ones with the first");
     }
 
     @Test void anotherListenPortIsReplaced() throws Exception {
         listening = "40000";
         assertEquals(List.of("wg0 listened on port 40000 instead of 51820: repaired"), logged(machine()));
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, ROUTE), calls);
     }
 
     @Test void anotherPrivateKeyIsReplacedAndNeverLogged() throws Exception {
@@ -196,7 +202,7 @@ class WireGuardTest {
             calls.clear();
             final List<String> lines = logged(machine());
             assertEquals(List.of("wg0 had another private key and listened on port 51820: repaired"), lines);
-            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS), calls);
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, ROUTE), calls);
         }
     }
 
@@ -205,7 +211,7 @@ class WireGuardTest {
             mtu = other;
             calls.clear();
             assertEquals(List.of("wg0 had another MTU than 1380: repaired"), logged(machine()));
-            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP), calls);
+            assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, ADDRESS, BRING_UP, ROUTE), calls);
         }
     }
 
@@ -215,6 +221,54 @@ class WireGuardTest {
         assertTrue(assertThrows(IOException.class, failing::publicKey).getMessage().startsWith("wg pubkey: RTNETLINK"));
         final WireGuard silent = new WireGuard(keyFile(), (command, input, limit) -> new WireGuard.Result(0, "nonsense"), () -> 0);
         assertEquals("wg pubkey: no public key in the answer", assertThrows(IOException.class, silent::publicKey).getMessage());
+    }
+
+    @Test void aMissingRouteIsAddedLast() throws Exception {
+        route = "";
+        flags = FLAGS_DOWN;
+        assertEquals(List.of("wg0 was down: repaired", "wg0 had no route for 10.77.0.0/16: repaired"), logged(machine()));
+        assertEquals(List.of(BRING_UP, ROUTE, ADD_ROUTE), calls.subList(calls.size() - 3, calls.size()), "an interface that is down has none");
+    }
+
+    @Test void aRouteThatCannotBeAddedIsTriedAtEachCall() throws Exception {
+        route = "";
+        final WireGuard wg = machine("ip route add");
+        final List<String> first = logged(wg);
+        assertEquals(1, first.size());
+        assertTrue(first.get(0).startsWith("FAILED " + ADD_ROUTE), first.get(0));
+        for (int i = 0; i < 5; i++) assertEquals(first, logged(wg), "never put in the place of the route of another interface");
+        assertEquals(6, count(ADD_ROUTE));
+    }
+
+    @Test void aContestedRouteIsAFailureAndIsAddedEveryFiveMinutesOnly() throws Exception {
+        route = "";
+        final WireGuard wg = machine();
+        for (int i = 0; i < 3; i++) assertEquals(1, logged(wg).size());
+        assertEquals(2, logged(wg).size(), "the contest, then the failure");
+        final List<String> lost = logged(wg);
+        assertEquals(1, lost.size());
+        assertTrue(lost.get(0).startsWith("FAILED another program removes the route of 10.77.0.0/16 through wg0"), lost.get(0));
+        assertEquals(3, count(ADD_ROUTE));
+        now += WireGuard.PAUSE_MS;
+        for (int i = 0; i < 5; i++) assertEquals(lost, logged(wg));
+        assertEquals(4, count(ADD_ROUTE));
+        route = KERNEL_ROUTE;
+        assertEquals(List.of(), logged(wg));
+    }
+
+    @Test void theRouteIsNotLookedAtWithoutTheAddressOrTheInterface() throws Exception {
+        route = "";
+        flags = FLAGS_DOWN;
+        logged(machine(BRING_UP));
+        assertEquals(0, count(ROUTE), "still down");
+        flags = FLAGS_UP;
+        inet = "";
+        final WireGuard wg = machine("ip addr add");
+        logged(wg);
+        assertEquals(0, count(ROUTE), "without the address");
+        final WireGuard contested = machine();
+        for (int i = 0; i < 4; i++) logged(contested);
+        assertEquals(3, count(ROUTE), "nor while another program sets the address");
     }
 
     @Test void aContestedInterfaceIsRepairedEveryFiveMinutesOnly() throws Exception {
@@ -404,7 +458,7 @@ class WireGuardTest {
         emptyInterface();
         final WireGuard wg = machine();
         wg.apply("10.77.0.2", 51820, List.of());
-        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, SHOWN_KEY, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP), calls);
+        assertEquals(List.of(GUARD, SHOW, OWN_KEY, SHOWN_KEY, ADDRESS, PORT, SHOWN_KEY, PEERS, ANY_ADDRESS, PEERS, SHOW, OWN_KEY, SHOWN_KEY, PORT, SET_KEY, ADDRESS, FLUSH, ADD, BRING_UP, ROUTE), calls);
     }
 
     @Test void noTunnelWithoutTheGuardRoute() {

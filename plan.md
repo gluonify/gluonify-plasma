@@ -19,7 +19,7 @@
   - L3 (gluonify-chamber): the installer refuses `--wireguard` when a route other than `wg0`'s lies inside 10.77.0.0/16 or for the same range.
   - Finding 26, what is left: the laboratory replays it on a real machine (boot and `systemctl restart systemd-networkd`, agent running and stopped, upgrade from the earlier route); the same `proto kernel` in the boot unit and the installer (gluonify-chamber, lane round90f), and in the command expected by `MeshClientTest` (gluonify-strange).
   - Guard route removed by another program: it comes back at the next `apply` (5 s), silently. Proposal, not done: watch the kernel's route events (`ip monitor route`), only if the laboratory still sees the route missing with `proto kernel`.
-  - L4: read `ip route show 10.77.0.0/16 dev wg0` too, and restore the kernel's route when it is missing.
+  - L4: read `ip route show 10.77.0.0/16 dev wg0` too, and restore the kernel's route when it is missing. **Done** (2026-12-30, round 91; `WireGuardTest`). **Left**: the laboratory deletes the route on a real machine (`ip route del 10.77.0.0/16 dev wg0`, back within one call).
   - L7 (gluonify-strange): a failed `apply` marks the mesh down, and the next success closes the channel and reconnects.
   - Foreign `wg0` (review `.horizon/lanes/round90j-review-plasma-foreign.md`):
     - M2 (gluonify-higgs): `NodeBackend` (lines 439, 660, 885, 1025) decides "through the tunnel" from the source address alone (`Overlay.contains(remote)`), so a node that arrives through another VPN of the range gets secrets. Count it as inside only while the last `apply` of this control-plane left the interface right.
