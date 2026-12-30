@@ -78,6 +78,18 @@ class KeyReadsTest {
     }
 
     @Test
+    void aKeyOfAnAnswerReplacedBeforeItWasTakenHasAnAgeToo() {
+
+        reads.started(Set.of(TENANT), true);
+        reads.answered(TENANT, Set.of(KEY));
+        reads.answered(TENANT, Set.of());
+        reads.usable(TENANT);
+        assertFalse(reads.tooOld(KEY));
+        now.addAndGet(Duration.ofHours(1).toNanos());
+        assertTrue(reads.tooOld(KEY), "two reads crossed: Quarkus may hold this key");
+    }
+
+    @Test
     void twoTenantsOfOneProviderReadTheKeyForEachOther() {
 
         reads.started(Set.of(TENANT, OTHER), true);

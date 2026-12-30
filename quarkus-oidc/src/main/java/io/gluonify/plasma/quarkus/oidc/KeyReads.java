@@ -7,6 +7,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 /**
@@ -39,11 +40,8 @@ public class KeyReads {
 
     private final LongSupplier clock;
 
-    /** The tenants read periodically. */
-    private volatile Set<String> periodic = Set.of();
-
-    /** Whether these are all the tenants of the service. */
-    private volatile boolean all;
+    /** Replaced as a whole at the start: a reader takes it once. */
+    private final AtomicReference<Start> start = new AtomicReference<>(new Start(Set.of(), false));
 
     /** The reads of the application. */
     @Inject
@@ -60,6 +58,16 @@ public class KeyReads {
     KeyReads(final LongSupplier clock) {
 
         this.clock = clock;
+    }
+
+    /**
+     * What the service has started with.
+     *
+     * @param periodic The tenants read periodically, unchangeable
+     * @param all      Whether the service has no other
+     * @author David CABILLIC
+     */
+    private record Start(Set<String> periodic, boolean all) {
     }
 
     /**
@@ -89,13 +97,16 @@ public class KeyReads {
     }
 
     /**
-     * Notes the keys of an answer Quarkus has not taken yet.
+     * Notes the keys of an answer Quarkus has not taken yet. The age of a key seen for the first time starts here, so that no key Quarkus may hold is without one, even
+     * when two reads cross before the start of the application; only a good read makes a known one younger.
      *
      * @param tenant The tenant's name
      * @param set    Its keys
      */
     void answered(final String tenant, final Set<Key> set) {
 
+        final long now = clock.getAsLong();
+        set.forEach(key -> times(key).putIfAbsent(tenant, now));
         answered.put(tenant, set);
     }
 
@@ -107,10 +118,15 @@ public class KeyReads {
     void usable(final String tenant) {
 
         final long now = clock.getAsLong();
-        answered.getOrDefault(tenant, Set.of()).forEach(key -> keys.computeIfAbsent(key, k -> new ConcurrentHashMap<>()).put(tenant, now));
+        answered.getOrDefault(tenant, Set.of()).forEach(key -> times(key).put(tenant, now));
         read.put(tenant, now);
         available.put(tenant, true);
         counts.merge(tenant, new Count(0, 1), Count::plus);
+    }
+
+    private Map<String, Long> times(final Key key) {
+
+        return keys.computeIfAbsent(key, k -> new ConcurrentHashMap<>());
     }
 
     /**
@@ -121,8 +137,7 @@ public class KeyReads {
      */
     void started(final Set<String> tenants, final boolean every) {
 
-        periodic = Set.copyOf(tenants);
-        all = every;
+        start.set(new Start(Set.copyOf(tenants), every));
     }
 
     /**
@@ -132,7 +147,8 @@ public class KeyReads {
      */
     boolean cold() {
 
-        return all && !periodic.isEmpty() && periodic.stream().noneMatch(read::containsKey);
+        final Start now = start.get();
+        return now.all() && !now.periodic().isEmpty() && now.periodic().stream().noneMatch(read::containsKey);
     }
 
     /**
@@ -145,7 +161,7 @@ public class KeyReads {
 
         final long now = clock.getAsLong();
         final Map<String, Long> times = keys.getOrDefault(key, Map.of());
-        return times.keySet().stream().anyMatch(periodic::contains) && times.values().stream().allMatch(time -> now - time >= LONGEST.toNanos());
+        return times.keySet().stream().anyMatch(start.get().periodic()::contains) && times.values().stream().allMatch(time -> now - time >= LONGEST.toNanos());
     }
 
     /**
