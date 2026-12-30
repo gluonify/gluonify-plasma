@@ -226,7 +226,7 @@ public class FermionClient {
         }
         else {
             outbox.accepted(from.id());
-            starts.take(from.id());
+            starts.heard(from.id());
         }
     }
 
@@ -250,7 +250,11 @@ public class FermionClient {
             sent.starts().reversed().forEach(pending::addFirst);
         }
         else {
-            sent.starts().forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
+            final List<WrittenStart> unknown = new ArrayList<>(sent.starts());
+            if (sent.failed() != null && pending.remove(sent.failed())) {
+                unknown.add(sent.failed());
+            }
+            unknown.forEach(start -> Log.warnv("fermion-client=start-unknown correlationId={0} workflow={1}: its connection ended, fermion may have"
                     + " started it; not sent again, look for its execution first", start.correlationId(), start.workflow()));
         }
         if (sent.beyond() > 0) {
@@ -533,7 +537,13 @@ public class FermionClient {
     /** Sends a {@code Start}, and keeps it until fermion says something on the connection. Under the client's lock. */
     private void submit(final WebSocketClientConnection target, final WrittenStart start) {
 
-        send(target, start.frame());
+        try {
+            send(target, start.frame());
+        }
+        catch (final RuntimeException e) {
+            starts.failed(start);
+            throw e;
+        }
         starts.sent(start, config.queueSize());
     }
 

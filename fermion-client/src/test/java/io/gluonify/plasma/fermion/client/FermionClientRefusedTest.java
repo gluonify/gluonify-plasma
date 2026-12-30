@@ -504,4 +504,67 @@ class FermionClientRefusedTest {
         assertEquals(List.of(), link.events);
         assertTrue(client.isConnected());
     }
+
+    /** A connection whose sends of the starts fail: a time-out, after which fermion may have received them. */
+    private PlainFermionFixtures.Link timingOut(final String id) {
+
+        final PlainFermionFixtures.Link link = connect(id);
+        link.onSend = frame -> {
+            throw new IllegalStateException("timeout");
+        };
+        return link;
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {ENDED, "SOMETHING_NEW"})
+    void aStartWhoseSendFailedIsNotSentAgainOnceFermionMayHaveAppliedIt(final String code) {
+
+        final PlainFermionFixtures.Link link = timingOut("silent");
+        start("s-1");
+        start("s-2");
+        assertEquals(2, client.pendingCount());
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(code));
+            assertEquals(1, warnings.with("start-unknown").size());
+            assertEquals(1, warnings.with("s-1").size());
+        }
+        assertEquals(List.of("s-2"), starts(connect("next")), "this one had not been sent");
+    }
+
+    @Test
+    void aFrameOfFermionDoesNotClearAStartWhoseSendFailed() {
+
+        final PlainFermionFixtures.Link link = timingOut("accepted");
+        start("s-1");
+        hear(link, new FermionMsg.Error("c-other", "workflow missing"));
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown").size());
+        }
+        assertEquals(0, client.pendingCount());
+    }
+
+    @Test
+    void aStartWhoseSendFailedIsSentOnceAfterARefusal() {
+
+        final PlainFermionFixtures.Link link = timingOut("refused");
+        start("s-1");
+        hear(link, ending(REFUSED));
+        assertEquals(List.of("s-1"), starts(connect("next")));
+    }
+
+    @Test
+    void aStartWhoseSendFailedThenPassedIsFollowedAsAnyOther() {
+
+        final PlainFermionFixtures.Link link = timingOut("silent");
+        start("s-1");
+        link.onSend = frame -> { };
+        client.reconnect();
+        assertEquals(0, client.pendingCount());
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown").size(), "named once");
+        }
+    }
 }

@@ -4,7 +4,7 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * The {@code Start}s sent on a connection before fermion said anything on it, for the connection held now and the one before: they are sent
+ * The {@code Start}s sent on a connection since fermion last said something on it, for the connection held now and the one before: they are sent
  * again if that connection turns out never to have been signed in, and only then. Bounded: past the bound they are counted, not kept.
  * Thread-safe; nothing is sent under its lock.
  *
@@ -12,25 +12,46 @@ import java.util.List;
  */
 final class SentStarts {
 
-    private static final Sent NONE = new Sent(null, List.of(), 0);
+    private Sent current = new Sent(null);
 
-    private Sent current = NONE;
-
-    private Sent former = NONE;
+    private Sent former = new Sent(null);
 
     /**
-     * The starts sent on one connection.
+     * The starts sent on one connection. Once taken, it belongs to the taker.
      *
-     * @param connection its identifier
-     * @param starts     the first ones, oldest first
-     * @param beyond     how many more were sent
      * @author David CABILLIC
      */
-    record Sent(String connection, List<WrittenStart> starts, int beyond) {
+    static final class Sent {
 
-        private boolean on(final String id) {
+        private final String connection;
 
-            return id.equals(connection);
+        private final List<WrittenStart> kept = new ArrayList<>();
+
+        private int beyondCount;
+
+        private WrittenStart failedSend;
+
+        private Sent(final String connection) {
+
+            this.connection = connection;
+        }
+
+        /** The first ones, oldest first. */
+        List<WrittenStart> starts() {
+
+            return kept;
+        }
+
+        /** How many more were sent. */
+        int beyond() {
+
+            return beyondCount;
+        }
+
+        /** The one whose send failed, {@code null} for none: fermion may have received it, though it is still queued. */
+        WrittenStart failed() {
+
+            return failedSend;
         }
     }
 
@@ -42,44 +63,69 @@ final class SentStarts {
     synchronized void opened(final String connection) {
 
         former = current;
-        current = new Sent(connection, List.of(), 0);
+        current = new Sent(connection);
     }
 
     /**
-     * A start was sent on the connection held now.
+     * A start was sent on the connection held now: the oldest queued, hence the one whose send had failed, if any.
      *
      * @param start the start
      * @param bound how many are kept
      */
     synchronized void sent(final WrittenStart start, final int bound) {
 
-        if (current.starts().size() >= bound) {
-            current = new Sent(current.connection(), current.starts(), current.beyond() + 1);
-            return;
+        current.failedSend = null;
+        if (current.kept.size() < bound) {
+            current.kept.add(start);
         }
-        final List<WrittenStart> starts = new ArrayList<>(current.starts());
-        starts.add(start);
-        current = new Sent(current.connection(), List.copyOf(starts), current.beyond());
+        else {
+            current.beyondCount++;
+        }
     }
 
     /**
-     * Takes what was sent on a connection: fermion spoke on it, or ended it.
+     * The send of a start failed on the connection held now; it stays queued.
+     *
+     * @param start the start
+     */
+    synchronized void failed(final WrittenStart start) {
+
+        current.failedSend = start;
+    }
+
+    /**
+     * Fermion said something on a connection: it took what was sent there. The start whose send failed is still queued, so it is still followed.
+     *
+     * @param connection its identifier
+     */
+    synchronized void heard(final String connection) {
+
+        final WrittenStart queued = take(connection).failedSend;
+        if (connection.equals(current.connection)) {
+            current.failedSend = queued;
+        }
+    }
+
+    /**
+     * Takes what was sent on a connection that ended.
      *
      * @param connection its identifier
      * @return the starts, none for a connection already taken or older
      */
     synchronized Sent take(final String connection) {
 
-        if (current.on(connection)) {
-            final Sent taken = current;
-            current = new Sent(connection, List.of(), 0);
-            return taken;
+        final Sent taken;
+        if (connection.equals(current.connection)) {
+            taken = current;
+            current = new Sent(connection);
         }
-        if (former.on(connection)) {
-            final Sent taken = former;
-            former = NONE;
-            return taken;
+        else if (connection.equals(former.connection)) {
+            taken = former;
+            former = new Sent(null);
         }
-        return NONE;
+        else {
+            taken = new Sent(null);
+        }
+        return taken;
     }
 }
