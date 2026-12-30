@@ -1130,8 +1130,43 @@ public sealed interface Msg {
         }
     }
 
-    /** Ready storage nodes (addresses of the "store" service instances) and access token (under WireGuard, only through the tunnel). The agent downloads the {@code gluonify-rup:<sha256>} executables from there. */
-    record Store(List<String> urls, String token) {}
+    /**
+     * Storage nodes (addresses of the "store" service instances) and their access token (under WireGuard, only through the tunnel). The agent downloads the
+     * {@code gluonify-rup:<sha256>} executables from the ready ones.
+     *
+     * <p>{@code expected} and {@code copies} are additive and absent from the JSON when null: an older agent ignores them, and a message of an older
+     * control-plane reads with both null. Nothing is checked here: the agent decides what it accepts.
+     *
+     * @param urls     Ready storage nodes
+     * @param token    Access token, or null
+     * @param expected Every storage node of the cluster, ready or not, and those that left while their files are not yet proved to be elsewhere; null: the
+     *                 control-plane does not know, the agent keeps its own memory
+     * @param copies   Number of owners per application that {@link StoreNode#filled()} covers, or null
+     */
+    record Store(List<String> urls, String token, @JsonInclude(JsonInclude.Include.NON_NULL) List<StoreNode> expected,
+                 @JsonInclude(JsonInclude.Include.NON_NULL) Integer copies) {
+
+        /**
+         * The ready nodes alone: {@code expected} and {@code copies} null.
+         *
+         * @param urls  Ready storage nodes
+         * @param token Access token, or null
+         */
+        public Store(final List<String> urls, final String token) {
+
+            this(urls, token, null, null);
+        }
+    }
+
+    /**
+     * A storage node the cluster expects (see {@link Store#expected()}).
+     *
+     * @param url    Current or last known address
+     * @param rank   Name used to rank the owners of the complete cluster (the address of the node when the set was last proved); null: a newcomer, not ranked
+     * @param filled True: what answers at {@code url} holds everything {@code rank} owns, which requires a rank; null reads as false
+     */
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record StoreNode(String url, String rank, Boolean filled) {}
 
     /** WireGuard mesh of the node: its address, the UDP port and its peers (the other nodes and the control-planes). */
     record Wg(String self, int port, List<WgPeer> peers) {}

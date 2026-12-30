@@ -337,6 +337,15 @@
       "type": "io.gluonify.plasma.usage.UsageReport$AppShare[]"
     },
     {
+      "type": "io.gluonify.plasma.ws.Msg$StoreNode",
+      "allDeclaredConstructors": true,
+      "allDeclaredMethods": true,
+      "allDeclaredFields": true
+    },
+    {
+      "type": "io.gluonify.plasma.ws.Msg$StoreNode[]"
+    },
+    {
       "type": "io.gluonify.plasma.ws.Msg$UsageInstance[]"
     },
     {

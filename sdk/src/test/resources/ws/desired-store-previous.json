@@ -1,0 +1,1 @@
+{"t":"desired","desired":[],"controlPlanes":["https://cp-1.example.org:8443"],"envName":"lab","services":{},"secrets":{},"nodeAddress":"10.0.0.2","nodes":["10.0.0.2"],"wireguard":null,"overlayControlPlanes":[],"store":{"urls":["http://10.0.0.2:20001","http://10.0.0.3:20001"],"token":"made-up"},"sleeping":{},"pins":{},"tokenPolicy":null}

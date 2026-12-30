@@ -22,7 +22,7 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Native: each element type of a list in the SDK records (contracts, pricing, analysis findings, unit catalogue) has its ARRAY in
- * the SDK's {@code reachability-metadata.json}. Jackson introspects the list class ({@code ListN} de {@code List.copyOf} et de {@code Stream.toList},
+ * the SDK's {@code reachability-metadata.json}. Jackson introspects the list class ({@code ListN} of {@code List.copyOf} and of {@code Stream.toList},
  * whose constructor takes an {@code E[]}) and instantiates the array type: without the entry, reading fails in native only
  * ({@code MissingReflectionRegistrationError} on {@code ContractVersion[]}, seen by {@code e2e-contracts.sh}). Same reason as
  * {@code ContractNativeMetadataTest} in gluonify-higgs, which also keeps these entries in its own list.
@@ -31,7 +31,8 @@ class ContractNativeMetadataTest {
     static final String METADATA = "/META-INF/native-image/io.gluonify.plasma/gluonify-plasma-sdk/reachability-metadata.json";
 
     static final Class<?>[] ROOTS = {Organization.class, PriceList.class, Plan.class, ContractVersion.class, Violation.class, Pricing.Section.class,
-            Pricing.Statement.class, AnalysisReport.class, UsageUnit.class, io.gluonify.plasma.usage.UsageReport.class, io.gluonify.plasma.ws.Msg.UsageReport.class};
+            Pricing.Statement.class, AnalysisReport.class, UsageUnit.class, io.gluonify.plasma.usage.UsageReport.class, io.gluonify.plasma.ws.Msg.UsageReport.class,
+            io.gluonify.plasma.ws.Msg.Store.class};
 
     @Test
     void listArraysRegistered() throws Exception {
@@ -47,7 +48,7 @@ class ContractNativeMetadataTest {
                 missing.add(name);
             }
         }
-        assertTrue(missing.isEmpty(), "tableaux absents de " + METADATA + " : " + missing);
+        assertTrue(missing.isEmpty(), "arrays missing from " + METADATA + ": " + missing);
     }
 
     @Test
@@ -56,7 +57,7 @@ class ContractNativeMetadataTest {
         for (final Class<?> c : listElements()) {
             names.add(c.getSimpleName());
         }
-        assertTrue(names.containsAll(Set.of("ContractVersion", "PriceListVersion", "PriceLine", "PriceOverride", "Tier", "Finding", "Integer", "String", "UsageInstance", "AppShare")),
+        assertTrue(names.containsAll(Set.of("ContractVersion", "PriceListVersion", "PriceLine", "PriceOverride", "Tier", "Finding", "Integer", "String", "UsageInstance", "AppShare", "StoreNode")),
                 names.toString());
     }
 
