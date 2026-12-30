@@ -4,9 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.fermion.FermionMsg;
+import io.quarkus.websockets.next.WebSocketClientConnection;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
@@ -154,5 +156,64 @@ class ResultOutboxTest {
         outbox.answer(link.connection(), "t-1");
         assertEquals(1, outbox.waiting(), "the answer's replay timed out too: kept");
         assertEquals(2, link.stalled.get());
+    }
+
+    /** A connection on which every send fails, and what the replay does on it, twice: the pings of the client try again on the same one. */
+    private void replayFailingOn(final String id, final boolean accepted) {
+
+        final PlainFermionFixtures.Link failing = new PlainFermionFixtures.Link(id);
+        failing.sendFailures = Integer.MAX_VALUE;
+        outbox.opened(id);
+        if (accepted) {
+            outbox.accepted(id);
+        }
+        final WebSocketClientConnection connection = failing.connection();
+        assertThrows(RuntimeException.class, () -> outbox.replay(connection));
+        assertThrows(RuntimeException.class, () -> outbox.replay(connection));
+    }
+
+    @Test
+    void aResultWhoseSendFailsOnTenAcceptedConnectionsLeavesTheQueueWithAWarning() {
+
+        succeed("t-stuck", false);
+        succeed("t-next", false);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i < 10; i++) {
+                replayFailingOn("accepted-" + i, true);
+                replayFailingOn("silent-" + i, false);
+                assertEquals(2, outbox.waiting(), "a connection fermion may still refuse counts for nothing");
+            }
+            assertEquals(List.of(), warnings.with("t-stuck"));
+            outbox.opened("last");
+            outbox.accepted("last");
+            final PlainFermionFixtures.Link last = new PlainFermionFixtures.Link("last");
+            last.sendFailures = 1;
+            final WebSocketClientConnection connection = last.connection();
+            assertThrows(RuntimeException.class, () -> outbox.replay(connection));
+            assertEquals(1, warnings.with("result-given-up correlationId=c-t-stuck step=S taskId=t-stuck").size());
+            assertEquals(1, outbox.waiting());
+            assertEquals(1, outbox.dropped());
+            assertNull(outbox.successOf("t-stuck"), "a resend runs the task");
+            outbox.replay(connection);
+            assertEquals(0, outbox.waiting(), "the others go out");
+        }
+    }
+
+    @Test
+    void theFailuresOfOneResultDoNotCountForAnother() {
+
+        succeed("t-1", false);
+        for (int i = 1; i < 10; i++) {
+            replayFailingOn("before-" + i, true);
+        }
+        outbox.opened(link.id);
+        outbox.accepted(link.id);
+        outbox.replay(link.connection());
+        assertEquals(1, link.sent.size());
+        succeed("t-2", false);
+        for (int i = 1; i < 10; i++) {
+            replayFailingOn("after-" + i, true);
+        }
+        assertEquals(1, outbox.waiting());
     }
 }

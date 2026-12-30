@@ -24,6 +24,10 @@ import java.util.function.Supplier;
  * connection it had accepted: a result it took may so be sent twice, and it drops the second by its {@code taskId}. What fermion says counts
  * only for the connection it said it on.
  * <p>
+ * A result whose send fails waits again, first in the queue. One that fails on {@link #FAILED_CONNECTIONS} connections in a row, all accepted by
+ * fermion, is given up with a WARN, so that it does not hold the others back for ever. A connection fermion has said nothing on does not
+ * count: a refused token looks the same, and loses nothing.
+ * <p>
  * Thread-safe: every change happens under the outbox's own lock, every send under it is bounded ({@code send-timeout}); the lookup of a
  * successful result by entry ({@link #successOf(String)}) reads concurrent maps without the lock.
  *
@@ -36,6 +40,9 @@ final class ResultOutbox {
 
     /** Bound on the total UTF-8 size of the successful results remembered after they were sent (4 MiB). */
     static final long REMEMBERED_BYTES = 4L << 20;
+
+    /** Accepted connections in a row on which the send of one result may fail before it is given up. */
+    static final int FAILED_CONNECTIONS = 10;
 
     /** What fermion has said on the connection held now. */
     private enum Peer {
@@ -65,6 +72,17 @@ final class ResultOutbox {
         }
     }
 
+    /**
+     * The result whose send failed last.
+     *
+     * @param entry       the result, {@code null} before the first failure
+     * @param connection  the last accepted connection it failed on
+     * @param connections how many it failed on in a row
+     * @author David CABILLIC
+     */
+    private record Stuck(ResultQueue.Queued entry, String connection, int connections) {
+    }
+
     private final Object lock = new Object();
 
     private final Supplier<FermionClientConfig> config;
@@ -81,6 +99,9 @@ final class ResultOutbox {
 
     /** Results sent while fermion was silent on the connection; past the bounds the oldest is taken for delivered. Its successes are in the index of the sent ones. */
     private final ResultQueue early = new ResultQueue(this::remember);
+
+    /** Read and written under the lock. */
+    private Stuck stuck = new Stuck(null, null, 0);
 
     private final AtomicReference<Session> session = new AtomicReference<>(new Session(null, Peer.SILENT));
 
@@ -219,6 +240,35 @@ final class ResultOutbox {
         waiting.add(entry, config.get().resultQueueSize(), config.get().resultQueueBytes().asLongValue());
     }
 
+    /** Sends the oldest result waiting; a failure is noted, then thrown. */
+    private void deliver(final WebSocketClientConnection target, final ResultQueue.Queued entry) {
+
+        try {
+            sendBounded(target, entry.frame(), config.get().sendTimeout());
+        }
+        catch (final RuntimeException e) {
+            failed(entry);
+            throw e;
+        }
+    }
+
+    /** The send of the oldest result waiting failed: counted once for each accepted connection; the last one allowed takes it out of the queue. */
+    private void failed(final ResultQueue.Queued entry) {
+
+        final Session now = session.get();
+        final boolean again = entry.equals(stuck.entry());
+        if (now.peer() != Peer.ACCEPTED || again && Objects.equals(now.id(), stuck.connection())) {
+            return;
+        }
+        stuck = new Stuck(entry, now.id(), again ? stuck.connections() + 1 : 1);
+        if (stuck.connections() >= FAILED_CONNECTIONS) {
+            Log.warnv("fermion-client=result-given-up correlationId={0} step={1} taskId={2} success={3} bytes={4}: its send failed on {5} connections in a row",
+                    entry.correlationId(), entry.stepId(), entry.taskId(), entry.success(), entry.size(), FAILED_CONNECTIONS);
+            stuck = new Stuck(null, null, 0);
+            waiting.giveUp();
+        }
+    }
+
     /** The send of a result succeeded: it is delivered, unless fermion may still refuse the connection. */
     private void passed(final ResultQueue.Queued entry) {
 
@@ -255,7 +305,7 @@ final class ResultOutbox {
             final int count = waiting.size();
             ResultQueue.Queued next;
             while ((next = waiting.peek()) != null) {
-                sendBounded(target, next.frame(), config.get().sendTimeout());
+                deliver(target, next);
                 forget(waitingSuccesses, waiting.poll());
                 passed(next);
             }

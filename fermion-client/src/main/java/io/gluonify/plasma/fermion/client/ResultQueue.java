@@ -134,6 +134,14 @@ final class ResultQueue {
         return sent;
     }
 
+    /** Evicts the oldest entry of a queue that has one, as a bound does. */
+    void giveUp() {
+
+        final Queued oldest = entries.removeFirst();
+        bytes -= oldest.size();
+        evict(oldest);
+    }
+
     /**
      * Removes every entry.
      *
