@@ -38,7 +38,20 @@ class FermionContractTest {
 
     private static String fixture(final String name) throws IOException {
 
-        try (InputStream in = FermionContractTest.class.getResourceAsStream("/fermion/" + name + ".json")) {
+        return resource("/fermion/" + name + ".json");
+    }
+
+    /**
+     * The frame with a {@code code}, apart from the shared fixtures: the Python and Rust kits compare that directory with theirs, and do not know the field yet.
+     */
+    private static String errorCode() throws IOException {
+
+        return resource("/fermion-java/error-code.json");
+    }
+
+    private static String resource(final String path) throws IOException {
+
+        try (InputStream in = FermionContractTest.class.getResourceAsStream(path)) {
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
     }
@@ -46,7 +59,7 @@ class FermionContractTest {
     @ParameterizedTest
     @ValueSource(strings = {"auth", "hello", "hello-plain", "start", "command", "result", "result-interrupted", "progress", "progress-heartbeat",
             "done", "cancel", "error", "command-task-id", "done-execution-id", "error-execution-id", "result-task-id", "progress-task-id",
-            "cancel-task-id", "error-code"})
+            "cancel-task-id"})
     void everyFixtureIsWrittenBackByteForByte(final String name) throws IOException {
 
         final String text = fixture(name);
@@ -189,10 +202,11 @@ class FermionContractTest {
     @Test
     void theErrorThatEndsAConnectionSaysHow() throws IOException {
 
-        final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(fixture("error-code"), FermionMsg.class));
+        final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(errorCode(), FermionMsg.class));
+        assertEquals(errorCode(), json.writeValueAsString(error) + "\n", "written back byte for byte");
         assertEquals("SIGN_IN_REFUSED", error.code());
         assertNull(error.correlationId());
-        final EarlierMsg.Error earlier = assertInstanceOf(EarlierMsg.Error.class, json.readValue(fixture("error-code"), EarlierMsg.class));
+        final EarlierMsg.Error earlier = assertInstanceOf(EarlierMsg.Error.class, json.readValue(errorCode(), EarlierMsg.class));
         assertEquals("token refused", earlier.message(), "a node built before the code ignores it");
     }
 
