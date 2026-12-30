@@ -158,7 +158,12 @@ public class FermionClient {
         return current != null && current.isOpen();
     }
 
-    /** Number of {@code Start} messages waiting for reconnection. */
+    /**
+     * Number of {@code Start} messages waiting for reconnection. Not counted: those sent on a connection fermion has said nothing on since, which wait
+     * again if it turns out to have refused that connection. So 0 does not say that every {@code Start} has reached fermion.
+     *
+     * @return the count
+     */
     public int pendingCount() {
         synchronized (lock) {
             return pending.size();
