@@ -15,7 +15,9 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
+import tools.jackson.databind.ObjectMapper;
 
 /**
  * Where the task {@code Result}s go out: on the connection held now, after any result still waiting; while disconnected (or when the send
@@ -51,6 +53,12 @@ final class ResultOutbox {
 
     /** Accepted connections in a row on which the send of one result may fail before it is given up. */
     static final int FAILED_CONNECTIONS = 10;
+
+    /** The largest message that goes out in one WebSocket frame: a longer one may be refused for its size, which ends the connection. */
+    static final int ONE_FRAME = 65_536;
+
+    /** {@code errorKind} of the failure sent in the place of a result fermion cannot take (the Rust kit's too). */
+    private static final String NOT_DELIVERABLE = "RESULT_NOT_DELIVERABLE";
 
     /** What fermion has said on the connection held now. */
     private enum Peer {
@@ -96,10 +104,10 @@ final class ResultOutbox {
     }
 
     /**
-     * The result whose send failed last.
+     * A result that does not pass.
      *
      * @param entry       the result, {@code null} before the first failure
-     * @param connection  the last accepted connection it failed on
+     * @param connection  the last connection it failed on
      * @param connections how many it failed on in a row
      * @author David CABILLIC
      */
@@ -114,6 +122,8 @@ final class ResultOutbox {
     private final Object lock = new Object();
 
     private final Supplier<FermionClientConfig> config;
+
+    private final Supplier<ObjectMapper> mapper;
 
     /** Successful results waiting for a connection, by entry: read without the lock. */
     private final Map<String, String> waitingSuccesses = new ConcurrentHashMap<>();
@@ -137,16 +147,21 @@ final class ResultOutbox {
     /** Read and written under the lock. */
     private Stuck stuck = NOT_STUCK;
 
+    /** The long result blamed for the ends of the last signed-in connections. Read and written under the lock. */
+    private Stuck blamed = NOT_STUCK;
+
     private final AtomicReference<Session> session = new AtomicReference<>(new Session(null, Peer.SILENT));
 
     /**
      * An empty outbox.
      *
      * @param config the client's configuration (read at each use: bounds and send timeout)
+     * @param mapper reads and writes the frames
      */
-    ResultOutbox(final Supplier<FermionClientConfig> config) {
+    ResultOutbox(final Supplier<FermionClientConfig> config, final Supplier<ObjectMapper> mapper) {
 
         this.config = config;
+        this.mapper = mapper;
     }
 
     private void onDropped(final ResultQueue.Queued entry) {
@@ -299,12 +314,45 @@ final class ResultOutbox {
                     again.add(entry);
                 }
             }
+            if (ending == Ending.ENDED) {
+                blame(connection, again);
+            }
             again.addAll(waiting.drain());
             again.forEach(this::await);
             passedOver.forEach(task -> lost(task, ending));
             passedOver.clear();
             return true;
         }
+    }
+
+    /**
+     * Fermion ended a connection it had signed in, without another word: a result over its limit does that each time. The oldest long one sent there is
+     * blamed, one at a time: fermion reads in order, so those before the cause were taken, and it becomes the oldest. The last connection allowed puts a
+     * short failure in its place. Neither a refusal nor an end without a known code counts: a wrong token would so lose results.
+     */
+    private void blame(final String connection, final List<ResultQueue.Queued> sentThere) {
+
+        final int oldest = IntStream.range(0, sentThere.size()).filter(i -> sentThere.get(i).size() > ONE_FRAME).findFirst().orElse(-1);
+        if (oldest < 0) {
+            return;
+        }
+        final ResultQueue.Queued entry = sentThere.get(oldest);
+        blamed = new Stuck(entry, connection, entry.equals(blamed.entry()) ? blamed.connections() + 1 : 1);
+        if (blamed.connections() >= FAILED_CONNECTIONS) {
+            Log.warnv("fermion-client=result-given-up {0} success={1} bytes={2}: fermion ended {3} connections in a row after it, a failure {4} goes in its place",
+                    task(entry), entry.success(), entry.size(), FAILED_CONNECTIONS, NOT_DELIVERABLE);
+            blamed = NOT_STUCK;
+            sentThere.set(oldest, notDeliverable(entry));
+        }
+    }
+
+    /** The short failure sent in the place of a result. */
+    private ResultQueue.Queued notDeliverable(final ResultQueue.Queued entry) {
+
+        final FermionMsg.Result result = (FermionMsg.Result) mapper.get().readValue(entry.frame(), FermionMsg.class);
+        final FermionMsg.Result failure = new FermionMsg.Result(result.correlationId(), result.globalTransactionId(), result.action(), false,
+                "the result could not be delivered: " + entry.size() + " bytes", NOT_DELIVERABLE, null, result.stepId(), result.taskId());
+        return ResultQueue.Queued.of(failure, mapper.get().writeValueAsString(failure));
     }
 
     /** The end of a connection read after the next one opened: too late to send its results again, those no memory answers for are named. */

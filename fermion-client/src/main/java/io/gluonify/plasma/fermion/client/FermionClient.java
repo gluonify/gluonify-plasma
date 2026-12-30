@@ -85,7 +85,7 @@ public class FermionClient {
     private final Object urlLock = new Object();
     private final Deque<WrittenStart> pending = new ArrayDeque<>();
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
-    private final ResultOutbox outbox = new ResultOutbox(() -> config);
+    private final ResultOutbox outbox = new ResultOutbox(() -> config, () -> mapper);
     /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
     private final SentStarts starts = new SentStarts();
     /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */

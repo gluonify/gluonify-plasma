@@ -28,7 +28,7 @@ class ResultOutboxTest {
 
     final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link("c-1");
 
-    final ResultOutbox outbox = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("sendTimeout", Duration.ofMillis(200))));
+    final ResultOutbox outbox = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("sendTimeout", Duration.ofMillis(200))), () -> mapper);
 
     static FermionMsg.Command command(final String taskId) {
 
@@ -113,7 +113,7 @@ class ResultOutboxTest {
     @Test
     void aWaitingSuccessDroppedByTheBoundIsNoLongerAnAnswer() {
 
-        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 1)));
+        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 1)), () -> mapper);
         for (final String id : List.of("t-1", "t-2")) {
             final FermionMsg.Result result = FermionMsg.Result.ok(command(id), Map.of());
             small.send(null, false, result, mapper.writeValueAsString(result));
@@ -327,5 +327,57 @@ class ResultOutboxTest {
         final WebSocketClientConnection connection = next.connection();
         assertThrows(IllegalStateException.class, () -> outbox.replay(connection));
         assertEquals(1, outbox.waiting(), "nor by a replay");
+    }
+
+    private void succeedLong(final String taskId) {
+
+        final FermionMsg.Result result = FermionMsg.Result.ok(command(taskId), Map.of("text", "x".repeat(ResultOutbox.ONE_FRAME)));
+        outbox.send(null, false, result, mapper.writeValueAsString(result));
+    }
+
+    /** A connection fermion ends without having said anything else on it. */
+    private List<FermionMsg.Result> replayEndedBy(final String id, final Ending ending) {
+
+        final PlainFermionFixtures.Link ended = new PlainFermionFixtures.Link(id);
+        outbox.opened(id);
+        outbox.replay(ended.connection());
+        assertTrue(outbox.ended(id, ending));
+        return ended.sent.stream().map(frame -> (FermionMsg.Result) mapper.readValue(frame, FermionMsg.class)).toList();
+    }
+
+    @Test
+    void aLongResultThatEndsTenSignedInConnectionsBecomesAFailure() {
+
+        fail("t-short");
+        succeedLong("t-long");
+        succeedLong("t-after");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i <= ResultOutbox.FAILED_CONNECTIONS; i++) {
+                assertEquals(List.of(), warnings.with("result-given-up"));
+                replayEndedBy("refused-" + i, Ending.REFUSED);
+                replayEndedBy("unknown-" + i, Ending.UNKNOWN);
+                replayEndedBy("ended-" + i, Ending.ENDED);
+            }
+            assertEquals(1, warnings.with("result-given-up correlationId=c-t-long step=S taskId=t-long").size());
+            assertEquals(1, warnings.with("result-given-up").size(), "one at a time: the first may be the only cause");
+        }
+        final List<FermionMsg.Result> sent = replayEndedBy("then", Ending.ENDED);
+        assertEquals(List.of("t-long", "t-after"), sent.stream().map(FermionMsg.Result::taskId).filter(id -> !"t-short".equals(id)).toList(), "in its place");
+        final FermionMsg.Result instead = sent.stream().filter(result -> "t-long".equals(result.taskId())).findFirst().orElseThrow();
+        assertFalse(instead.success());
+        assertEquals("RESULT_NOT_DELIVERABLE", instead.errorKind());
+        assertEquals("c-t-long/A/S", instead.correlationId() + "/" + instead.action() + "/" + instead.stepId());
+        assertNull(outbox.successOf("t-long"), "a resend would end the connection again");
+        assertNotNull(outbox.successOf("t-after"));
+    }
+
+    @Test
+    void aShortResultIsSentUntilItPasses() {
+
+        succeed("t-short", false);
+        for (int i = 1; i <= 2 * ResultOutbox.FAILED_CONNECTIONS; i++) {
+            replayEndedBy("ended-" + i, Ending.ENDED);
+        }
+        assertNotNull(outbox.successOf("t-short"), "it cannot be over a limit of size");
     }
 }
