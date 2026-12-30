@@ -46,7 +46,7 @@ class FermionContractTest {
     @ParameterizedTest
     @ValueSource(strings = {"auth", "hello", "hello-plain", "start", "command", "result", "result-interrupted", "progress", "progress-heartbeat",
             "done", "cancel", "error", "command-task-id", "done-execution-id", "error-execution-id", "result-task-id", "progress-task-id",
-            "cancel-task-id"})
+            "cancel-task-id", "error-code"})
     void everyFixtureIsWrittenBackByteForByte(final String name) throws IOException {
 
         final String text = fixture(name);
@@ -187,6 +187,27 @@ class FermionContractTest {
     }
 
     @Test
+    void theErrorThatEndsAConnectionSaysHow() throws IOException {
+
+        final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(fixture("error-code"), FermionMsg.class));
+        assertEquals("SIGN_IN_REFUSED", error.code());
+        assertNull(error.correlationId());
+        final EarlierMsg.Error earlier = assertInstanceOf(EarlierMsg.Error.class, json.readValue(fixture("error-code"), EarlierMsg.class));
+        assertEquals("token refused", earlier.message(), "a node built before the code ignores it");
+    }
+
+    @Test
+    void theErrorOfAnEarlierFermionHasNoCodeAndIsWrittenBackWithoutOne() throws IOException {
+
+        for (final String former : List.of("{\"t\":\"error\",\"message\":\"token refused\"}", fixture("error").strip(), fixture("error-execution-id").strip())) {
+            final FermionMsg.Error error = assertInstanceOf(FermionMsg.Error.class, json.readValue(former, FermionMsg.class));
+            assertNull(error.code());
+            assertEquals(former, json.writeValueAsString(error));
+            assertEquals(error, new FermionMsg.Error(error.correlationId(), error.message(), error.executionId()), "the three-argument constructor");
+        }
+    }
+
+    @Test
     void cancelSaysWhetherTheWorkIsResumable() throws IOException {
 
         final FermionMsg.Cancel cancel = assertInstanceOf(FermionMsg.Cancel.class, json.readValue(fixture("cancel"), FermionMsg.class));
@@ -276,7 +297,8 @@ class FermionContractTest {
     @JsonTypeInfo(use = JsonTypeInfo.Id.NAME, property = "t")
     @JsonSubTypes({@JsonSubTypes.Type(value = EarlierMsg.Hello.class, name = "hello"), @JsonSubTypes.Type(value = EarlierMsg.Progress.class, name = "progress"),
             @JsonSubTypes.Type(value = EarlierMsg.Command.class, name = "command"), @JsonSubTypes.Type(value = EarlierMsg.Result.class, name = "result"),
-            @JsonSubTypes.Type(value = EarlierMsg.Cancel.class, name = "cancel")})
+            @JsonSubTypes.Type(value = EarlierMsg.Cancel.class, name = "cancel"),
+            @JsonSubTypes.Type(value = EarlierMsg.Error.class, name = "error")})
     sealed interface EarlierMsg {
 
         /**
@@ -297,6 +319,17 @@ class FermionContractTest {
          */
         @JsonIgnoreProperties(ignoreUnknown = true)
         record Progress(String correlationId, String message) implements EarlierMsg {
+        }
+
+        /**
+         * The refusal as a node built before {@code code} reads it.
+         *
+         * @param correlationId instance
+         * @param message       why
+         * @param executionId   run of the execution
+         */
+        @JsonIgnoreProperties(ignoreUnknown = true)
+        record Error(String correlationId, String message, String executionId) implements EarlierMsg {
         }
 
         /**

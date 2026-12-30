@@ -20,7 +20,7 @@ import java.util.Map;
  * {@code correlationId}): set at {@link Start} (by default the first {@code correlationId}) and inherited as is by all the branches.
  * <p>
  * {@link Done}, {@link Cancel}, {@link Progress#data()}, {@link Hello#capacity()}, {@link Hello#matrix()}, {@link SkillDescriptor#requires()}, {@link Command#taskId()},
- * {@link Done#executionId()}, {@link Error#executionId()} and the {@code taskId} echoed by {@link Result}, {@link Progress} and {@link Cancel} were added without
+ * {@link Done#executionId()}, {@link Error#executionId()}, {@link Error#code()} and the {@code taskId} echoed by {@link Result}, {@link Progress} and {@link Cancel} were added without
  * changing {@link #PROTOCOL}: every record ignores unknown fields, and a node that does not know a frame type logs a read error and goes on.
  *
  * @author David CABILLIC
@@ -536,16 +536,31 @@ public sealed interface FermionMsg {
     /**
      * Refusal: connection (invalid token, unknown protocol) or workflow (missing, inactive, abandoned). {@code correlationId} is empty for a
      * connection refusal. {@code executionId} (optional) names the run of the execution the report belongs to, as in {@link Done}; {@code null}
-     * for a connection refusal and from a fermion that does not send it.
+     * for a connection refusal and from a fermion that does not send it. {@code code} (optional) is only on the frame that ends a connection:
+     * {@code SIGN_IN_REFUSED} when it was never signed in, so that nothing sent on it was applied, {@code CONNECTION_ENDED} when it had been, so that
+     * what was sent may have been. {@code null} (an earlier fermion) or another value says neither: never read it as a refusal.
      *
      * @param correlationId the instance, or {@code null} for a connection refusal
      * @param message       why (readable)
      * @param executionId   run of the execution, or {@code null}
+     * @param code          how the connection ends, or {@code null}
      * @author David CABILLIC
      */
     @JsonInclude(JsonInclude.Include.NON_NULL)
     @JsonIgnoreProperties(ignoreUnknown = true)
-    record Error(String correlationId, String message, String executionId) implements FermionMsg {
+    record Error(String correlationId, String message, String executionId, String code) implements FermionMsg {
+
+        /**
+         * Refusal without a code (the form of the fermions before {@code code}, and of every error about an execution).
+         *
+         * @param correlationId the instance, or {@code null} for a connection refusal
+         * @param message       why (readable)
+         * @param executionId   run of the execution, or {@code null}
+         */
+        public Error(final String correlationId, final String message, final String executionId) {
+
+            this(correlationId, message, executionId, null);
+        }
 
         /**
          * Refusal without a run identifier (the form of the fermions before {@code executionId}).
@@ -555,7 +570,7 @@ public sealed interface FermionMsg {
          */
         public Error(final String correlationId, final String message) {
 
-            this(correlationId, message, null);
+            this(correlationId, message, null, null);
         }
     }
 }

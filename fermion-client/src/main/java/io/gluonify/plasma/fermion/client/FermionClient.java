@@ -216,7 +216,7 @@ public class FermionClient {
      */
     void heard(final WebSocketClientConnection from, final FermionMsg msg) {
 
-        if (msg instanceof FermionMsg.Error(final String correlationId, _, _) && correlationId == null) {
+        if (msg instanceof FermionMsg.Error(final String correlationId, _, _, _) && correlationId == null) {
             if (outbox.refused(from.id())) {
                 Log.warnv("fermion-client=connection-refused node={0}: closed, tried again at the reconnect interval", identity.id());
                 end(from);
