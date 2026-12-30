@@ -477,4 +477,31 @@ class FermionClientRefusedTest {
         reader.join(TimeUnit.SECONDS.toMillis(20));
         assertEquals(1, client.pendingCount(), "the refusal waits until the start is noted");
     }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{\"value\":\"SIGN_IN_REFUSED\"}", "[\"SIGN_IN_REFUSED\"]", "7", "true"})
+    void aCodeThatIsNotATextIsUnknown(final String code) {
+
+        final PlainFermionFixtures.Link link = connect("silent");
+        start("s-1");
+        end(FAILURE);
+        final List<FermionMsg.Error> told = new CopyOnWriteArrayList<>();
+        client.onWorkflowErrorMessage(told::add);
+        assertNull(endpoint.onMessage("{\"t\":\"error\",\"message\":\"over\",\"code\":" + code + "}", link.connection()));
+        assertEquals(List.of("close"), link.events, "the end of the connection all the same");
+        assertEquals(List.of("over"), told.stream().map(FermionMsg.Error::message).toList());
+        assertEquals(0, client.pendingCount(), "never a refusal");
+        assertEquals(1, client.queuedResultCount(), "sent again, by its taskId");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"nope", "[]", "{\"t\":\"error\",\"message\":{}}", "{\"t\":\"error\",\"message\":{},\"code\":{}}", "{\"t\":\"later\",\"code\":{}}"})
+    void anotherUnreadableFrameIsOnlyLogged(final String frame) {
+
+        final PlainFermionFixtures.Link link = connect("silent");
+        end(FAILURE);
+        assertNull(endpoint.onMessage(frame, link.connection()));
+        assertEquals(List.of(), link.events);
+        assertTrue(client.isConnected());
+    }
 }

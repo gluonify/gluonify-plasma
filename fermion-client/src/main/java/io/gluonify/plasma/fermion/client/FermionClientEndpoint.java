@@ -19,7 +19,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.node.ObjectNode;
 
 /**
  * Client side of the channel: runs the {@code Command}s (off the event thread) and answers with a {@code Result}, relays the {@code Error}s.
@@ -107,7 +109,7 @@ public class FermionClientEndpoint {
     private FermionMsg parsed(final String raw) {
 
         try {
-            return mapper.readValue(raw, FermionMsg.class);
+            return read(raw);
         }
         catch (final RuntimeException e) {
             Log.errorv(e, "fermion-client=parse error={0}", e.getMessage());
@@ -124,6 +126,21 @@ public class FermionClientEndpoint {
             case final FermionMsg.Command command -> run(command);
             case FermionMsg.Auth _, FermionMsg.Hello _, FermionMsg.Start _, FermionMsg.Result _, FermionMsg.Progress _ ->
                     Log.warnv("fermion-client=unexpected frame type={0}", msg.getClass().getSimpleName());
+        }
+    }
+
+    /** A frame of fermion. An error whose {@code code} is an object or an array is read without it: another value is an unknown end, not an unreadable frame. */
+    private FermionMsg read(final String raw) {
+
+        try {
+            return mapper.readValue(raw, FermionMsg.class);
+        }
+        catch (final JacksonException e) {
+            if (mapper.readTree(raw) instanceof final ObjectNode frame && frame.path("code").isContainer()) {
+                frame.remove("code");
+                return mapper.treeToValue(frame, FermionMsg.class);
+            }
+            throw e;
         }
     }
 
