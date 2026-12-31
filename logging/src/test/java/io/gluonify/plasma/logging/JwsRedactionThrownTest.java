@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
@@ -240,6 +241,28 @@ class JwsRedactionThrownTest {
         final String printed = printed(thrown);
         assertTrue(printed.contains("bad " + JwsRedactionFilter.REDACTED), printed);
         assertFalse(printed.contains("\tat "), printed);
+    }
+
+    @Test
+    void anErrorOfTheExceptionDoesNotReachTheCaller() {
+
+        final Hostile cause = new Hostile(() -> {
+            throw new LinkageError("no message");
+        }, () -> {
+            throw new AssertionError("no cause");
+        });
+        final String printed = printed(new IllegalStateException("401", cause));
+        assertTrue(printed.contains("java.lang.IllegalStateException: 401"), printed);
+        assertTrue(printed.contains("Caused by: <unreadable exception>"), printed);
+    }
+
+    @Test
+    void anErrorOfTheVirtualMachineIsNotHidden() {
+
+        final ExtLogRecord logRecord = ext(new Hostile(() -> {
+            throw new OutOfMemoryError("sample");
+        }, () -> null));
+        assertThrows(OutOfMemoryError.class, () -> filter.isLoggable(logRecord));
     }
 
     // what the console and file handlers write: the filter, then the formatter

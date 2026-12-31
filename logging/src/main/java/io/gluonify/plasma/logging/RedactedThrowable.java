@@ -100,13 +100,17 @@ final class RedactedThrowable extends Throwable {
         }
     }
 
-    // a part of an exception, or what stands for it when the exception's own method fails: the call that logs must go on
+    // a part of an exception, or what stands for it when the exception's own method fails: the call that logs must go on,
+    // unless the virtual machine itself fails
     private static <T> T read(final Supplier<T> part, final T otherwise) {
 
         try {
             return part.get();
         }
-        catch (final RuntimeException _) {
+        catch (final VirtualMachineError e) {
+            throw e;
+        }
+        catch (final Throwable _) {
             return otherwise;
         }
     }
