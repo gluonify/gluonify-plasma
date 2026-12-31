@@ -453,7 +453,7 @@ class ResultOutboxTest {
             }
             for (int i = 1; i <= 5; i++) {
                 final FermionMsg.Result told = FermionMsg.Result.interrupted(new FermionMsg.Cancel("c-x", "S", "A", "deleted", false, "x-" + i));
-                small.send(null, false, told, mapper.writeValueAsString(told));
+                small.send(null, false, ResultQueue.Queued.acknowledgement(told, mapper.writeValueAsString(told)));
             }
             assertEquals(0, small.dropped(), "no task runs again for them");
             assertEquals(List.of(), warnings.with("result-dropped"));
@@ -463,6 +463,20 @@ class ResultOutboxTest {
         small.replay(link.connection());
         assertEquals(List.of("t-1", "t-2", "x-4", "x-5"),
                 link.sent.stream().map(frame -> ((FermionMsg.Result) mapper.readValue(frame, FermionMsg.class)).taskId()).toList(), "the last ones, within a bound of their own");
+    }
+
+    @Test
+    void anInterruptedResultOfATaskThatRanIsAResultLikeAnyOther() {
+
+        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 1)), () -> mapper, now::get);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i <= 2; i++) {
+                final FermionMsg.Result result = FermionMsg.Result.failure(command("t-" + i), "stopped", FermionMsg.Cancel.INTERRUPTED);
+                small.send(null, false, result, mapper.writeValueAsString(result));
+            }
+            assertEquals(1, warnings.with("result-dropped correlationId=c-t-1").size());
+        }
+        assertEquals(1, small.dropped(), "dropped, warned and counted");
     }
 
     private static final Duration NEARLY = RecentResults.PROBATION.minusNanos(1);

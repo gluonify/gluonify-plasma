@@ -54,14 +54,15 @@ final class ResultQueue {
     /**
      * A result: what identifies it, the frame to send, and its send on the connection held now.
      *
-     * @param about  the result without its payload nor its error text, which only the frame holds
-     * @param frame  the serialized {@code Result}
-     * @param size   UTF-8 size of the frame
-     * @param sentAt when it was handed over, 0 while it waits
-     * @param named  whether the log already says that it may be lost
+     * @param about        the result without its payload nor its error text, which only the frame holds
+     * @param frame        the serialized {@code Result}
+     * @param size         UTF-8 size of the frame
+     * @param sentAt       when it was handed over, 0 while it waits
+     * @param named        whether the log already says that it may be lost
+     * @param acknowledges whether it only answers a {@code Cancel} for a task that did not run here: no task runs again when it is lost
      * @author David CABILLIC
      */
-    record Queued(FermionMsg.Result about, String frame, long size, long sentAt, boolean named) {
+    record Queued(FermionMsg.Result about, String frame, long size, long sentAt, boolean named, boolean acknowledges) {
 
         /**
          * The entry of a result.
@@ -72,9 +73,26 @@ final class ResultQueue {
          */
         static Queued of(final FermionMsg.Result result, final String frame) {
 
+            return of(result, frame, false);
+        }
+
+        /**
+         * The entry of the answer to a {@code Cancel} for a task that does not run here.
+         *
+         * @param result the answer
+         * @param frame  its serialized form
+         * @return the entry
+         */
+        static Queued acknowledgement(final FermionMsg.Result result, final String frame) {
+
+            return of(result, frame, true);
+        }
+
+        private static Queued of(final FermionMsg.Result result, final String frame, final boolean acknowledges) {
+
             final FermionMsg.Result about = new FermionMsg.Result(result.correlationId(), result.globalTransactionId(), result.action(), result.success(), null,
                     result.errorKind(), null, result.stepId(), result.taskId());
-            return new Queued(about, frame, frame.getBytes(StandardCharsets.UTF_8).length, 0, false);
+            return new Queued(about, frame, frame.getBytes(StandardCharsets.UTF_8).length, 0, false, acknowledges);
         }
 
         /** Entry of the task, {@code null} from a fermion before {@code taskId}. */
@@ -101,16 +119,10 @@ final class ResultQueue {
             return size > ResultOutbox.ONE_FRAME;
         }
 
-        /** Whether it is an {@code interrupted}, the answer to a {@code Cancel}: fermion does not run its task again when it is lost. */
-        boolean acknowledges() {
-
-            return FermionMsg.Cancel.INTERRUPTED.equals(about.errorKind());
-        }
-
         /** Whether it is a {@code busy} or an {@code interrupted}: fermion may keep the {@code taskId} after it, so a second one could answer a new command. */
         boolean once() {
 
-            return BUSY.equals(about.errorKind()) || acknowledges();
+            return BUSY.equals(about.errorKind()) || FermionMsg.Cancel.INTERRUPTED.equals(about.errorKind());
         }
 
         /** Whether, once sent, it answers a command fermion sends again: a success with a {@code taskId}, not larger than the memory. */
@@ -122,19 +134,19 @@ final class ResultQueue {
         /** Handed over at that time. */
         Queued sent(final long at) {
 
-            return new Queued(about, frame, size, at, named);
+            return new Queued(about, frame, size, at, named, acknowledges);
         }
 
         /** Named in the log as perhaps lost. */
         Queued asNamed() {
 
-            return new Queued(about, frame, size, sentAt, true);
+            return new Queued(about, frame, size, sentAt, true, acknowledges);
         }
 
         /** To be sent again, as if it had never been. */
         Queued unsent() {
 
-            return new Queued(about, frame, size, 0, false);
+            return new Queued(about, frame, size, 0, false, acknowledges);
         }
 
         /**

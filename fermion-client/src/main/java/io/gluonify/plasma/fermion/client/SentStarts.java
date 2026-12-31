@@ -1,16 +1,14 @@
 package io.gluonify.plasma.fermion.client;
 
-import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
-import java.util.function.LongSupplier;
 
 /**
  * The {@code Start}s sent on a connection since fermion last said something on it, for the connection held now and the one before: they are sent
  * again if that connection turns out never to have been signed in, and only then. Bounded in count and in bytes ({@link #KEPT_BYTES}): past a bound only
- * the first {@link #NAMED} names are kept. Thread-safe; nothing is sent under its lock.
+ * the first {@link #NAMED} names are kept. The names of those in doubt are bounded too ({@link #DOUBTFUL}). Thread-safe; nothing is sent under its lock.
  *
  * @author David CABILLIC
  */
@@ -22,27 +20,15 @@ final class SentStarts {
     /** Bound on the total UTF-8 size of the starts kept for one connection (16 MiB, the default of {@code result-queue-bytes}); the first is kept whatever its size. */
     static final long KEPT_BYTES = 16L << 20;
 
-    /**
-     * How long the connection must live after a start for a cut not to put it in doubt: longer than for a result, since nobody sends a lost start again, and
-     * a dead connection is only seen at the next ping (10 s by default, and as much to give up on it).
-     */
-    static final Duration DOUBT = Duration.ofSeconds(30);
+    /** Bound on the ids kept of the starts in doubt: past it the oldest are only counted. */
+    static final int DOUBTFUL = 1_000;
 
-    private final LongSupplier clock;
+    /** How many starts were sent since the client started: the rank of the last one. */
+    private long rank;
 
-    private Sent current = new Sent(null);
+    private Sent current = new Sent(null, 0);
 
-    private Sent former = new Sent(null);
-
-    /**
-     * None yet.
-     *
-     * @param clock nanoseconds, from any origin
-     */
-    SentStarts(final LongSupplier clock) {
-
-        this.clock = clock;
-    }
+    private Sent former = new Sent(null, 0);
 
     /**
      * Some starts, for a log line.
@@ -72,18 +58,22 @@ final class SentStarts {
         private Named named() {
 
             final String names = String.join(", ", first);
-            return new Named(count, count > NAMED ? names + " and " + (count - NAMED) + " more" : names);
+            final int more = count - first.size();
+            if (more == 0) {
+                return new Named(count, names);
+            }
+            return new Named(count, (names.isEmpty() ? "" : names + " and ") + more + " more");
         }
     }
 
     /**
-     * A start the connection has not outlived yet.
+     * A start no ping sent after it was answered for yet.
      *
      * @param correlationId its instance
-     * @param at            when it was sent
+     * @param rank          its rank among those sent
      * @author David CABILLIC
      */
-    private record Doubtful(String correlationId, long at) {
+    private record Doubtful(String correlationId, long rank) {
     }
 
     /**
@@ -105,11 +95,17 @@ final class SentStarts {
 
         private long bytes;
 
-        private Long closedAt;
+        /** The rank of the last start sent. */
+        private long last;
 
-        private Sent(final String connection) {
+        /** The rank up to which a ping was answered. */
+        private long answered;
+
+        private Sent(final String connection, final long rank) {
 
             this.connection = connection;
+            this.last = rank;
+            this.answered = rank;
         }
 
         private void keep(final WrittenStart start, final int bound) {
@@ -123,20 +119,37 @@ final class SentStarts {
             }
         }
 
-        private void age(final long now) {
+        private void doubt(final String correlationId, final long itsRank) {
 
-            while (!doubtful.isEmpty() && now - doubtful.peekFirst().at() >= DOUBT.toNanos()) {
+            last = itsRank;
+            doubtful.addLast(new Doubtful(correlationId, itsRank));
+            if (doubtful.size() > DOUBTFUL) {
+                doubtful.removeFirst();
+            }
+        }
+
+        private void answered(final long upTo) {
+
+            if (upTo <= answered) {
+                return;
+            }
+            final int before = old.count;
+            while (!doubtful.isEmpty() && doubtful.peekFirst().rank() <= upTo) {
                 old.add(doubtful.removeFirst().correlationId());
             }
+            old.count = before + (int) (upTo - answered);
+            answered = upTo;
         }
 
         /** The names to say now, which are not said again. */
         private Sent told() {
 
-            final Sent said = new Sent(connection);
+            final Sent said = new Sent(connection, answered);
+            said.last = last;
             said.doubtful.addAll(doubtful);
             said.old = old;
             doubtful.clear();
+            answered = last;
             old = new Names();
             return said;
         }
@@ -158,10 +171,11 @@ final class SentStarts {
 
             final Names names = new Names();
             doubtful.forEach(start -> names.add(start.correlationId()));
+            names.count = (int) (last - answered);
             return names.named();
         }
 
-        /** Those not named yet whose connection lived on for {@link #DOUBT}: fermion very probably read them. */
+        /** Those not named yet a ping sent after them was answered for: their connection still worked, so they probably arrived. */
         Named outlived() {
 
             return old.named();
@@ -177,8 +191,7 @@ final class SentStarts {
     synchronized Sent opened(final String connection) {
 
         former = current;
-        current = new Sent(connection);
-        ageAtItsEnd(former);
+        current = new Sent(connection, rank);
         return former.told();
     }
 
@@ -190,10 +203,9 @@ final class SentStarts {
      */
     synchronized void sent(final WrittenStart start, final int bound) {
 
-        final long now = clock.getAsLong();
-        current.age(now);
+        rank++;
         current.keep(start, bound);
-        current.doubtful.addLast(new Doubtful(start.correlationId(), now));
+        current.doubt(start.correlationId(), rank);
     }
 
     /**
@@ -208,20 +220,36 @@ final class SentStarts {
     }
 
     /**
-     * A connection closed, or fermion ends it: a start does not outlive it after that, however late this is settled.
+     * What a ping sent now answers for.
      *
-     * @param connection its identifier
+     * @return the rank of the last start sent
      */
-    synchronized void closed(final String connection) {
+    synchronized long mark() {
 
-        if (current.closedAt == null && connection.equals(current.connection)) {
-            current.closedAt = clock.getAsLong();
+        return rank;
+    }
+
+    /**
+     * A ping was answered: the connection still worked after the starts sent before it.
+     *
+     * @param connection the connection it came on
+     * @param mark       the {@link #mark()} when the ping was sent
+     */
+    synchronized void answered(final String connection, final long mark) {
+
+        if (connection.equals(current.connection)) {
+            current.answered(Math.min(mark, current.last));
         }
     }
 
-    private void ageAtItsEnd(final Sent ended) {
+    /**
+     * How many ids are kept of the starts in doubt on the connection held now.
+     *
+     * @return the count, {@link #DOUBTFUL} at most
+     */
+    synchronized int idsInDoubt() {
 
-        ended.age(ended.closedAt == null ? clock.getAsLong() : ended.closedAt);
+        return current.doubtful.size();
     }
 
     /**
@@ -245,15 +273,14 @@ final class SentStarts {
         final Sent taken;
         if (connection.equals(current.connection)) {
             taken = current;
-            current = new Sent(connection);
-            ageAtItsEnd(taken);
+            current = new Sent(connection, rank);
         }
         else if (connection.equals(former.connection)) {
             taken = former;
-            former = new Sent(null);
+            former = new Sent(null, rank);
         }
         else {
-            taken = new Sent(null);
+            taken = new Sent(null, rank);
         }
         return taken;
     }

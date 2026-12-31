@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.fermion.FermionMsg;
+import io.vertx.core.buffer.Buffer;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -740,43 +741,84 @@ class FermionClientRefusedTest {
         assertEquals(List.of("s-1"), starts(after));
     }
 
+    /** What fermion answers to the pings sent so far. */
+    private void answerPings(final PlainFermionFixtures.Link link) {
+
+        link.pings.forEach(ping -> endpoint.onPong(ping, link.connection()));
+    }
+
     @Test
-    void anOldStartIsNoLongerCalledUnknown() {
+    void aStartIsProbablyDeliveredOnceAPingSentAfterItWasAnswered() {
 
         final PlainFermionFixtures.Link link = connect("quiet");
         start("s-old");
-        now.addAndGet(SentStarts.DOUBT.toNanos());
+        client.reconnect();
         start("s-new");
+        answerPings(link);
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(link, ending(ENDED));
-            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-new:").size());
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-new:").size(), "sent after the ping, though before its answer");
             assertEquals(1, warnings.notes("start-unconfirmed count=1 correlationIds=s-old:").size(), "said all the same, not as a warning");
         }
     }
 
     @Test
-    void theTimeAConnectionTakesToCloseDoesNotMakeAStartOld() {
+    void anotherPongSaysNothing() {
 
-        final PlainFermionFixtures.Link link = connect("slow to close");
+        final PlainFermionFixtures.Link link = connect("quiet");
         start("s-1");
-        link.closed.whenComplete((done, error) -> now.addAndGet(SentStarts.DOUBT.toNanos()));
+        endpoint.onPong(Buffer.buffer("ping"), link.connection());
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(link, ending(ENDED));
-            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
+            assertEquals(1, warnings.with("start-unknown").size());
         }
     }
 
     @Test
-    void theTimeSpentWithoutAConnectionDoesNotMakeAStartOld() {
+    void aStartLostOnAConnectionThatDiesUnseenIsUnknownHoweverLateThePingThatFails() {
 
-        final PlainFermionFixtures.Link link = connect("cut");
+        final PlainFermionFixtures.Link link = connect("dead");
         start("s-1");
-        lose(link);
-        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        now.addAndGet(TimeUnit.SECONDS.toNanos(60));
+        link.pingFails = true;
+        final PlainFermionFixtures.Link after = new PlainFermionFixtures.Link("next");
+        next[0] = after;
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
-            connect("next");
+            client.reconnect();
             assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
         }
+        assertTrue(client.isConnected());
+        assertEquals(List.of(), starts(after));
+    }
+
+    @Test
+    void anHourWithoutANetworkAfterAPingThatFailsIsNotLifeOfTheConnection() {
+
+        final PlainFermionFixtures.Link link = connect("dead");
+        hear(link, new FermionMsg.Error("c-other", "workflow missing"));
+        start("s-1");
+        end(FAILURE);
+        link.pingFails = true;
+        next[0] = null;
+        client.reconnect();
+        assertFalse(client.isConnected());
+        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class); CapturedWarnings results = new CapturedWarnings(ResultOutbox.class)) {
+            connect("next");
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size(), "no close callback came");
+            assertEquals(1, results.with("result-unknown correlationId=c-" + FAILURE).size(), "nor is it for a result");
+        }
+    }
+
+    @Test
+    void theAcknowledgementsOfCancelsAreNotCountedAsDroppedResults() {
+
+        end(FAILURE);
+        for (int i = 0; i <= client.config.resultQueueSize(); i++) {
+            assertNull(endpoint.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-gone", "S", "A", "deleted", false, "x-" + i)), new PlainFermionFixtures.Link("gone").connection()));
+        }
+        assertEquals(0, client.droppedResultCount());
+        assertEquals(1 + client.config.resultQueueSize(), client.queuedResultCount());
     }
 
     @Test

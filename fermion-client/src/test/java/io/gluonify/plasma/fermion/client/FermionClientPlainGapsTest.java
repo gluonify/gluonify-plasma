@@ -230,7 +230,7 @@ class FermionClientPlainGapsTest {
         c.startWorkflow("w1", "c1", Map.of());
         assertEquals(0, c.pendingCount(), "fermion may have received it: a second one could run the workflow twice");
         c.startWorkflow("w2", "c2", Map.of());
-        assertEquals(1, c.pendingCount(), "until the connection answers a ping");
+        assertEquals(1, c.pendingCount(), "until the connection takes a ping");
         c.startWorkflow("w3", "c3", Map.of());
         assertEquals(2, c.pendingCount(), "while something waits, the order is kept: queued too");
         final FermionQueueFullException full = assertThrows(FermionQueueFullException.class, () -> c.startWorkflow("w4", "c4", Map.of()));

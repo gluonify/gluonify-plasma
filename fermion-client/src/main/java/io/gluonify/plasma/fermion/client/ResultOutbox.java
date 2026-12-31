@@ -166,7 +166,7 @@ final class ResultOutbox {
             Log.infov("fermion-client=acknowledgement-dropped {0}: fermion does without it", entry.task());
             return;
         }
-        Log.warnv("fermion-client=result-dropped {0} dropped={1}: fermion sends the task again, which runs again", entry.task(), waiting.dropped());
+        Log.warnv("fermion-client=result-dropped {0} dropped={1}: fermion sends the task again, which runs again, unless it has cancelled it", entry.task(), waiting.dropped());
     }
 
     private static void forget(final Map<String, ResultQueue.Queued> index, final ResultQueue.Queued entry) {
@@ -212,7 +212,19 @@ final class ResultOutbox {
      */
     void send(final WebSocketClientConnection current, final boolean closing, final FermionMsg.Result result, final String frame) {
 
-        final ResultQueue.Queued entry = ResultQueue.Queued.of(result, frame);
+        send(current, closing, ResultQueue.Queued.of(result, frame));
+    }
+
+    /**
+     * The same for an entry already made.
+     *
+     * @param current the connection held now, or {@code null}
+     * @param closing whether the application stops (nothing is queued then)
+     * @param entry   the result
+     */
+    void send(final WebSocketClientConnection current, final boolean closing, final ResultQueue.Queued entry) {
+
+        final FermionMsg.Result result = entry.about();
         synchronized (lock) {
             if (current != null && current.isOpen() && session.get().peer() != Peer.OVER) {
                 try {

@@ -5,10 +5,13 @@ import io.quarkus.logging.Log;
 import io.quarkus.websockets.next.InboundProcessingMode;
 import io.quarkus.websockets.next.OnClose;
 import io.quarkus.websockets.next.OnError;
+import io.quarkus.websockets.next.OnPongMessage;
 import io.quarkus.websockets.next.OnTextMessage;
 import io.quarkus.websockets.next.WebSocketClient;
 import io.quarkus.websockets.next.WebSocketClientConnection;
 import io.smallrye.common.annotation.Blocking;
+import io.smallrye.common.annotation.NonBlocking;
+import io.vertx.core.buffer.Buffer;
 import jakarta.inject.Inject;
 import java.time.Duration;
 import java.util.List;
@@ -231,6 +234,14 @@ public class FermionClientEndpoint {
         }
     }
 
+    private void acknowledge(final FermionMsg.Result result) {
+
+        final String frame = write(result);
+        if (frame != null) {
+            client.acknowledge(result, frame);
+        }
+    }
+
     /** Passes the cancellation to the running handler, or acknowledges it when the task does not run here. */
     private void cancel(final FermionMsg.Cancel cancel) {
 
@@ -242,7 +253,7 @@ public class FermionClientEndpoint {
             }
             Log.infov("fermion-client=cancel correlationId={0} step={1} taskId={2} not running, acknowledged", cancel.correlationId(), cancel.stepId(),
                     cancel.taskId());
-            deliver(FermionMsg.Result.interrupted(cancel));
+            acknowledge(FermionMsg.Result.interrupted(cancel));
             return;
         }
         Log.infov("fermion-client=cancel correlationId={0} action={1} taskId={2} resumable={3}", cancel.correlationId(), cancel.action(), cancel.taskId(),
@@ -344,6 +355,14 @@ public class FermionClientEndpoint {
 
     private static FermionMsg.Result failure(final FermionMsg.Command command, final String error, final String errorKind) {
         return FermionMsg.Result.failure(command, error, errorKind);
+    }
+
+    /** The answer to a ping of the client. */
+    @OnPongMessage
+    @NonBlocking
+    void onPong(final Buffer payload, final WebSocketClientConnection connection) {
+
+        client.answered(connection, payload);
     }
 
     @OnClose

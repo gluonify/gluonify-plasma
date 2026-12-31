@@ -89,8 +89,8 @@ public class FermionClient {
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
     private final ResultOutbox outbox;
     /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
-    private final SentStarts starts;
-    /** The connection the send of a {@code Start} failed on: the next ones wait until it answers a ping. Guarded by {@code lock}. */
+    private final SentStarts starts = new SentStarts();
+    /** The connection the send of a {@code Start} failed on: the next ones wait until it takes a ping. Guarded by {@code lock}. */
     private String doubted;
     /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */
     private final AtomicReference<Supplier<List<String>>> runningBeats = new AtomicReference<>();
@@ -122,7 +122,6 @@ public class FermionClient {
     FermionClient(final LongSupplier clock) {
 
         outbox = new ResultOutbox(() -> config, () -> mapper, clock);
-        starts = new SentStarts(clock);
     }
 
     /** Active client: enabled and fermion URL known (configured, or resolved by {@code GluonifyServices}). */
@@ -259,7 +258,6 @@ public class FermionClient {
 
     private void ended(final WebSocketClientConnection from, final Ending ending) {
 
-        starts.closed(from.id());
         if (outbox.ended(from.id(), ending)) {
             Log.warnv("fermion-client=connection-ended node={0} ending={1}: closed, tried again at the reconnect interval", identity.id(), ending);
             closeQuietly(from); // before taking the lock, as in end
@@ -278,8 +276,8 @@ public class FermionClient {
             sent.starts().reversed().forEach(pending::addFirst);
             final SentStarts.Named lost = sent.beyond();
             if (lost.count() > 0) {
-                Log.warnv("fermion-client=starts-lost count={0} correlationIds={1}: their connection was refused, so fermion did not start them, and more than"
-                        + " queue-size had been sent: submit them again", lost.count(), lost.names());
+                Log.warnv("fermion-client=starts-lost count={0} correlationIds={1}: their connection was refused, so fermion did not start them, and they"
+                        + " were past queue-size or the 16 MiB kept: submit them again", lost.count(), lost.names());
             }
             return;
         }
@@ -291,8 +289,8 @@ public class FermionClient {
         unknown(sent.unknown(), how);
         final SentStarts.Named old = sent.outlived();
         if (old.count() > 0) {
-            Log.infov("fermion-client=start-unconfirmed count={0} correlationIds={1}: their connection {2}, {3} s or more after them, and fermion had said nothing"
-                    + " since: it very probably started them", old.count(), old.names(), how, SentStarts.DOUBT.toSeconds());
+            Log.infov("fermion-client=start-unconfirmed count={0} correlationIds={1}: their connection {2}, but it had answered a ping sent after them: fermion"
+                    + " probably started them, not sent again", old.count(), old.names(), how);
         }
     }
 
@@ -453,35 +451,53 @@ public class FermionClient {
             return;
         }
         final WebSocketClientConnection current = connection.get();
-        // isOpen() can stay true on a half-dead TCP connection: probe with a BOUNDED ping and reconnect if it fails.
+        // isOpen() can stay true on a half-dead TCP connection: probe with a BOUNDED ping and reconnect if it cannot be written. Its answer comes to answered().
         if (current != null && current.isOpen()) {
             try {
-                current.sendPing(Buffer.buffer("fermion")).await().atMost(PING_TIMEOUT);
+                current.sendPing(Buffer.buffer().appendLong(starts.mark())).await().atMost(PING_TIMEOUT);
                 flush(current);
                 return;
             }
             catch (final Exception e) {
                 Log.warnv("fermion-client=ping node={0} error={1} stale connection, reconnecting", identity.id(), e.getMessage());
+                connectionLost(current); // now: the callback of its close may come late, or never
                 try {
                     current.close().await().atMost(PING_TIMEOUT);
                 }
                 catch (final Exception _) {
                     // already dead
                 }
-                connection.set(null);
             }
         }
         connect();
     }
 
     /**
-     * Called when the channel closes: forgets the connection (compared by identifier, so as not to overwrite a more recent connection). Nothing
+     * A pong: the answer to one of the pings of {@link #reconnect()}, which carries what had been sent before it. Another one says nothing.
+     *
+     * @param from    the connection it came on
+     * @param payload what the ping carried
+     */
+    void answered(final WebSocketClientConnection from, final Buffer payload) {
+
+        if (payload.length() == Long.BYTES) {
+            starts.answered(from.id(), payload.getLong(0));
+        }
+    }
+
+    /** How many ids are kept of the {@code Start}s that may be lost with the connection held now. */
+    int startsInDoubt() {
+
+        return starts.idsInDoubt();
+    }
+
+    /**
+     * Called when the channel closes, or a ping fails: forgets the connection (compared by identifier, so as not to overwrite a more recent connection). Nothing
      * once the application stops: {@link #onStop} has already forgotten the connection it closes.
      */
     void connectionLost(final WebSocketClientConnection closed) {
         if (closed != null) {
             outbox.closed(closed.id());
-            starts.closed(closed.id());
         }
         if (closing) {
             return;
@@ -690,6 +706,17 @@ public class FermionClient {
     void sendResult(final FermionMsg.Result result, final String frame) {
 
         outbox.send(connection.get(), closing, result, frame);
+    }
+
+    /**
+     * Answers a {@code Cancel} for a task that does not run here, as {@link #sendResult} does: it waits like a result, within a bound of its own.
+     *
+     * @param result the answer
+     * @param frame  its serialized form
+     */
+    void acknowledge(final FermionMsg.Result result, final String frame) {
+
+        outbox.send(connection.get(), closing, ResultQueue.Queued.acknowledgement(result, frame));
     }
 
     /**

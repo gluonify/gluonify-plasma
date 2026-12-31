@@ -5,6 +5,7 @@ import io.quarkus.websockets.next.WebSocketClientConnection;
 import io.quarkus.websockets.next.WebSocketConnector;
 import io.smallrye.mutiny.Uni;
 import jakarta.enterprise.inject.Instance;
+import io.vertx.core.buffer.Buffer;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.List;
@@ -104,6 +105,7 @@ final class PlainFermionFixtures {
         volatile int sendFailures;
         final List<String> sent = new CopyOnWriteArrayList<>();
         final List<String> events = new CopyOnWriteArrayList<>();
+        final List<Buffer> pings = new CopyOnWriteArrayList<>();
         volatile Consumer<String> onSend = s -> { };
         volatile boolean stalls;
         final java.util.concurrent.atomic.AtomicInteger stalled = new java.util.concurrent.atomic.AtomicInteger();
@@ -130,7 +132,10 @@ final class PlainFermionFixtures {
                     onSend.accept((String) a[0]);
                     yield Uni.createFrom().voidItem();
                 }
-                case "sendPing" -> pingFails ? Uni.createFrom().failure(new IllegalStateException("no pong")) : Uni.createFrom().voidItem();
+                case "sendPing" -> {
+                    pings.add((Buffer) a[0]);
+                    yield pingFails ? Uni.createFrom().failure(new IllegalStateException("not written")) : Uni.createFrom().voidItem();
+                }
                 case "close" -> {
                     events.add("close");
                     closed.completeExceptionally(new IllegalStateException("connection closed"));

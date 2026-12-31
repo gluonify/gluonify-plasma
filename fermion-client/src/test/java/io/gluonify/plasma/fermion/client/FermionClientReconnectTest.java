@@ -65,6 +65,14 @@ class FermionClientReconnectTest {
     }
 
     @Test
+    void theAnswerToAPingOfARealConnectionReachesTheClient() {
+
+        client.startWorkflow("w", "c-ping", Map.of());
+        await("a ping sent after the start is answered", () -> client.startsInDoubt() == 0);
+        assertTrue(client.isConnected());
+    }
+
+    @Test
     void aResultProducedDuringAnOutageArrivesAfterTheReconnection() throws Exception {
 
         final CountDownLatch gate = new CountDownLatch(1);
