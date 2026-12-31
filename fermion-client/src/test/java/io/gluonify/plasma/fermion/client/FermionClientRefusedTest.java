@@ -15,9 +15,11 @@ import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import tools.jackson.databind.ObjectMapper;
@@ -43,8 +45,10 @@ class FermionClientRefusedTest {
 
     private final PlainFermionFixtures.Link[] next = new PlainFermionFixtures.Link[1];
 
-    private final FermionClient client =
-            PlainFermionFixtures.client(Map.of("url", Optional.of("ws://localhost:1")), next, new CopyOnWriteArrayList<>(), mapper, () -> "tok");
+    private final AtomicLong now = new AtomicLong();
+
+    private final FermionClient client = PlainFermionFixtures.wired(new FermionClient(now::get), Map.of("url", Optional.of("ws://localhost:1")), next,
+            new CopyOnWriteArrayList<>(), mapper, () -> "tok");
 
     private final FermionClientEndpoint endpoint = new FermionClientEndpoint();
 
@@ -173,8 +177,8 @@ class FermionClientRefusedTest {
         end(SUCCESS);
         end(FAILURE);
         hear(link, new FermionMsg.Error("c-other", "workflow missing"));
-        hear(link, new FermionMsg.Error(null, "closed after an error"));
-        assertEquals(0, client.queuedResultCount(), "delivered: this is not a refusal of the connection");
+        lose(link);
+        assertEquals(0, client.queuedResultCount(), "this is not a refusal of the connection");
         assertNotNull(client.successOf(SUCCESS));
         assertEquals(List.of(), results(connect("next")), "nothing twice");
     }
@@ -374,7 +378,7 @@ class FermionClientRefusedTest {
         assertFalse(client.isConnected());
         final PlainFermionFixtures.Link after = connect("next");
         assertEquals(List.of(), starts(after));
-        assertEquals(List.of(), results(after));
+        assertEquals(List.of(FAILURE), results(after), "sent just before the end: fermion may not have read it, and drops a second one by its taskId");
     }
 
     @Test
@@ -406,9 +410,8 @@ class FermionClientRefusedTest {
     }
 
     @ParameterizedTest
-    @NullSource
-    @ValueSource(strings = {ENDED, "SOMETHING_NEW"})
-    void aResultWithoutAnEntryIsSentAgainOnlyAfterARefusal(final String code) {
+    @ValueSource(strings = {ENDED, "SOMETHING_NEW", ""})
+    void aResultWithoutAnEntryIsNotSentAgainWhenFermionMayHaveTakenIt(final String code) {
 
         final PlainFermionFixtures.Link link = connect("silent");
         endWithoutEntry();
@@ -419,16 +422,117 @@ class FermionClientRefusedTest {
         assertEquals(0, client.queuedResultCount(), "a second copy can count for a later entry of a loop");
     }
 
+    private void answerWith(final String kind, final String taskId) {
+
+        final FermionMsg.Command command = new FermionMsg.Command("c-" + kind, null, "A", Map.of(), "S", taskId);
+        final FermionMsg.Result result = FermionMsg.Result.failure(command, "no room", kind);
+        client.sendResult(result, mapper.writeValueAsString(result));
+    }
+
+    /** The end of a connection on which one result was sent, just before it. */
+    private PlainFermionFixtures.Link ended(final boolean spoken, final String code, final Runnable sent) {
+
+        final PlainFermionFixtures.Link link = connect("ended");
+        sent.run();
+        if (spoken) {
+            hear(link, new FermionMsg.Error("c-other", "workflow missing"));
+        }
+        hear(link, ending(code));
+        return link;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"busy,false,CONNECTION_ENDED", "busy,true,CONNECTION_ENDED", "busy,false,SOMETHING_NEW", "busy,true,SOMETHING_NEW", "busy,true,",
+            "interrupted,false,CONNECTION_ENDED", "interrupted,true,CONNECTION_ENDED", "interrupted,true,"})
+    void aBusyOrAnInterruptedIsNamedAndNeverSentTwice(final String kind, final boolean spoken, final String code) {
+
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            ended(spoken, code, () -> answerWith(kind, "t-1"));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-" + kind + " step=S taskId=t-1").size());
+        }
+        assertEquals(0, client.queuedResultCount());
+        assertEquals(List.of(), results(connect("next")), "its second copy could answer a new command");
+    }
+
+    @ParameterizedTest
+    @CsvSource({"SIGN_IN_REFUSED", "''"})
+    void aBusyIsSentAgainWhenFermionProbablyRefusedTheConnection(final String code) {
+
+        ended(false, code.isEmpty() ? null : code, () -> answerWith("busy", "t-1"));
+        assertEquals(List.of("t-1"), results(connect("next")));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,busy", "true,busy", "false,interrupted"})
+    void aBusyOfAConnectionCutWithoutAWordIsNamedWhenTheNextOneOpens(final boolean spoken, final String kind) {
+
+        final PlainFermionFixtures.Link cut = connect("cut");
+        answerWith(kind, "t-1");
+        if (spoken) {
+            hear(cut, new FermionMsg.Error("c-other", "workflow missing"));
+        }
+        lose(cut);
+        now.addAndGet(TimeUnit.MINUTES.toNanos(1));
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertEquals(List.of(), results(connect("next")));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-" + kind).size());
+        }
+    }
+
+    @Test
+    void aBusyWhoseSendTimedOutIsNamedAndNotSentTwice() {
+
+        final PlainFermionFixtures.Link link = connect("slow");
+        link.onSend = frame -> {
+            throw new IllegalStateException("timeout");
+        };
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            answerWith("busy", "t-1");
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-busy").size(), "named once");
+        }
+        assertEquals(List.of(), results(connect("next")));
+    }
+
+    @Test
+    void aBusyThatWasNeverHandedOverIsSentOnTheNextConnection() {
+
+        answerWith("busy", "t-1");
+        assertEquals(List.of("t-1"), results(connect("next")), "no connection held it");
+    }
+
+    @Test
+    void theAcknowledgementOfACancelIsNamedWhenItsConnectionEnds() {
+
+        final PlainFermionFixtures.Link link = connect("ended");
+        hear(link, new FermionMsg.Cancel("c-gone", "S", "A", "deleted", false, "t-gone"));
+        assertEquals(List.of("t-gone"), results(link));
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("result-unknown correlationId=c-gone step=S taskId=t-gone").size());
+        }
+        assertEquals(List.of(), results(connect("next")));
+    }
+
+    @Test
+    void aResultWithoutAnEntryIsSentAgainAfterAnEndWithoutACodeOnASilentConnection() {
+
+        ended(false, null, this::endWithoutEntry);
+        assertEquals(1, client.queuedResultCount(), "an earlier fermion that refuses a token says so");
+        ended(true, null, () -> { });
+        assertEquals(0, client.queuedResultCount(), "it had spoken: it may have taken it");
+    }
+
     @Test
     void aLateEndWithoutACodeIsNotCalledARefusal() {
 
         final PlainFermionFixtures.Link former = connect("former");
         end(FAILURE);
         lose(former);
-        connect("current");
         try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            connect("current");
             hear(former, ending(null));
-            assertEquals(1, warnings.with("result-unknown").size());
+            assertEquals(1, warnings.with("result-unknown").size(), "named when the next connection opened, once");
             assertEquals(List.of(), warnings.with("refused"));
         }
     }
@@ -485,13 +589,14 @@ class FermionClientRefusedTest {
         final PlainFermionFixtures.Link link = connect("silent");
         start("s-1");
         end(FAILURE);
+        answerWith("busy", "t-busy");
         final List<FermionMsg.Error> told = new CopyOnWriteArrayList<>();
         client.onWorkflowErrorMessage(told::add);
         assertNull(endpoint.onMessage("{\"t\":\"error\",\"message\":\"over\",\"code\":" + code + "}", link.connection()));
         assertEquals(List.of("close"), link.events, "the end of the connection all the same");
         assertEquals(List.of("over"), told.stream().map(FermionMsg.Error::message).toList());
         assertEquals(0, client.pendingCount(), "never a refusal");
-        assertEquals(1, client.queuedResultCount(), "sent again, by its taskId");
+        assertEquals(1, client.queuedResultCount(), "sent again, by its taskId, but not the busy: this is not the silence of an earlier fermion");
     }
 
     @ParameterizedTest

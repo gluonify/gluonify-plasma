@@ -8,6 +8,7 @@ import java.util.Deque;
 import java.util.Iterator;
 import java.util.List;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /**
  * Task {@code Result}s, oldest first, bounded in count and in bytes (UTF-8 size of the frames, about the heap they hold for JSON text): when a
@@ -18,6 +19,9 @@ import java.util.function.Consumer;
  * @author David CABILLIC
  */
 final class ResultQueue {
+
+    /** {@code errorKind} of a node that has no room for the task: fermion gives it to another one. */
+    private static final String BUSY = "busy";
 
     private final Deque<Queued> entries = new ArrayDeque<>();
 
@@ -38,17 +42,16 @@ final class ResultQueue {
     }
 
     /**
-     * A result: the ids that identify its task, whether it succeeded, and the frame to send.
+     * A result: what identifies it, the frame to send, and its send on the connection held now.
      *
-     * @param taskId        entry of the task, {@code null} from a fermion before {@code taskId}
-     * @param correlationId instance of the task
-     * @param stepId        step of the task, or {@code null}
-     * @param success       whether the task succeeded
-     * @param frame         the serialized {@code Result}
-     * @param size          UTF-8 size of the frame
+     * @param about  the result without its payload nor its error text, which only the frame holds
+     * @param frame  the serialized {@code Result}
+     * @param size   UTF-8 size of the frame
+     * @param sentAt when it was handed over, 0 while it waits
+     * @param named  whether the log already says that it may be lost
      * @author David CABILLIC
      */
-    record Queued(String taskId, String correlationId, String stepId, boolean success, String frame, long size) {
+    record Queued(FermionMsg.Result about, String frame, long size, long sentAt, boolean named) {
 
         /**
          * The entry of a result.
@@ -59,8 +62,63 @@ final class ResultQueue {
          */
         static Queued of(final FermionMsg.Result result, final String frame) {
 
-            return new Queued(result.taskId(), result.correlationId(), result.stepId(), result.success(), frame,
-                    frame.getBytes(StandardCharsets.UTF_8).length);
+            final FermionMsg.Result about = new FermionMsg.Result(result.correlationId(), result.globalTransactionId(), result.action(), result.success(), null,
+                    result.errorKind(), null, result.stepId(), result.taskId());
+            return new Queued(about, frame, frame.getBytes(StandardCharsets.UTF_8).length, 0, false);
+        }
+
+        /** Entry of the task, {@code null} from a fermion before {@code taskId}. */
+        String taskId() {
+
+            return about.taskId();
+        }
+
+        /** Whether the task succeeded. */
+        boolean success() {
+
+            return about.success();
+        }
+
+        /** The ids of the task, for the log. */
+        String task() {
+
+            return "correlationId=" + about.correlationId() + " step=" + about.stepId() + " taskId=" + about.taskId();
+        }
+
+        /** Whether it leaves in several frames. */
+        boolean isLong() {
+
+            return size > ResultOutbox.ONE_FRAME;
+        }
+
+        /** Whether it is a {@code busy} or an {@code interrupted}: fermion may keep the {@code taskId} after it, so a second one could answer a new command. */
+        boolean once() {
+
+            return BUSY.equals(about.errorKind()) || FermionMsg.Cancel.INTERRUPTED.equals(about.errorKind());
+        }
+
+        /** Whether, once sent, it answers a command fermion sends again: a success with a {@code taskId}, not larger than the memory. */
+        boolean answers() {
+
+            return success() && taskId() != null && size <= ResultOutbox.REMEMBERED_BYTES;
+        }
+
+        /** Handed over at that time. */
+        Queued sent(final long at) {
+
+            return new Queued(about, frame, size, at, named);
+        }
+
+        /** Named in the log as perhaps lost. */
+        Queued asNamed() {
+
+            return new Queued(about, frame, size, sentAt, true);
+        }
+
+        /** To be sent again, as if it had never been. */
+        Queued unsent() {
+
+            return new Queued(about, frame, size, 0, false);
         }
 
         /**
@@ -72,13 +130,14 @@ final class ResultQueue {
          */
         boolean cancelledBy(final FermionMsg.Cancel cancel) {
 
-            if (cancel.taskId() != null && cancel.taskId().equals(taskId)) {
+            if (cancel.taskId() != null && cancel.taskId().equals(taskId())) {
                 return true;
             }
-            if (cancel.taskId() != null && taskId != null) {
+            if (cancel.taskId() != null && taskId() != null) {
                 return false;
             }
-            return cancel.correlationId() != null && cancel.correlationId().equals(correlationId) && (cancel.stepId() == null || cancel.stepId().equals(stepId));
+            return cancel.correlationId() != null && cancel.correlationId().equals(about.correlationId())
+                    && (cancel.stepId() == null || cancel.stepId().equals(about.stepId()));
         }
     }
 
@@ -163,11 +222,27 @@ final class ResultQueue {
      */
     List<Queued> cancel(final FermionMsg.Cancel cancel) {
 
+        return removeIf(entry -> entry.cancelledBy(cancel));
+    }
+
+    /**
+     * Removes the results of one entry.
+     *
+     * @param taskId the entry
+     * @return the entries removed
+     */
+    List<Queued> remove(final String taskId) {
+
+        return removeIf(entry -> taskId.equals(entry.taskId()));
+    }
+
+    private List<Queued> removeIf(final Predicate<Queued> named) {
+
         final List<Queued> removed = new ArrayList<>();
         final Iterator<Queued> it = entries.iterator();
         while (it.hasNext()) {
             final Queued entry = it.next();
-            if (entry.cancelledBy(cancel)) {
+            if (named.test(entry)) {
                 it.remove();
                 bytes -= entry.size();
                 removed.add(entry);

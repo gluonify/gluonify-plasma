@@ -517,7 +517,8 @@ No platform repository calls the removed forms any more (audit of every sibling 
 **Changed in the version after 0.8.0**:
 
 - `FermionClientEndpoint.onMessage(String)` is now `onMessage(String, WebSocketClientConnection)`: a frame counts for the connection it came on. Only Quarkus calls it; an application that called it, in a test for instance, passes the connection.
-- `FermionMsg.Error` has a fourth component, `code`. The constructors with two and three arguments stay; an application that takes the record apart in a pattern (`Error(var id, var message, var run)`) adds one.
+- `FermionMsg.Error` has a fourth component, `code` (how fermion ends a connection; `null` on every other error). **Breaks at compile time** a pattern that takes the record apart: `case FermionMsg.Error(var id, var message, var run)` becomes `case FermionMsg.Error(var id, var message, var run, _)` (`var code` before Java 22). The constructors with two and three arguments stay, and `new FermionMsg.Error(id, message, run)` still compiles; nothing else to change.
+- `FermionClient.startWorkflow` throws `FermionClientException` when its payload cannot be written as JSON (a getter that throws, for instance). Before, the call returned and the start stayed queued, holding back every later one. **Compiles as before** (the exception is unchecked, and an inactive client already threw it): a caller that must go on catches it, as `try { client.startWorkflow(…); } catch (FermionClientException e) { … }`, or passes a payload of texts, numbers, booleans, lists and maps. The payload is written during the call: a map changed afterwards no longer changes what is sent.
 
 ## License
 

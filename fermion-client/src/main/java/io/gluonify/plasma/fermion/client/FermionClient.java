@@ -28,6 +28,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.LongSupplier;
 import java.util.function.Supplier;
 import org.eclipse.microprofile.config.ConfigProvider;
 import tools.jackson.core.JacksonException;
@@ -85,7 +86,7 @@ public class FermionClient {
     private final Object urlLock = new Object();
     private final Deque<WrittenStart> pending = new ArrayDeque<>();
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
-    private final ResultOutbox outbox = new ResultOutbox(() -> config, () -> mapper);
+    private final ResultOutbox outbox;
     /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
     private final SentStarts starts = new SentStarts();
     /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */
@@ -103,6 +104,22 @@ public class FermionClient {
     private boolean matrixRead;
     /** Set once the application stops: no connection, reconnection nor replay of the queue after it. */
     private volatile boolean closing;
+
+    /** The bean. */
+    public FermionClient() {
+
+        this(System::nanoTime);
+    }
+
+    /**
+     * With another clock, for the tests.
+     *
+     * @param clock nanoseconds, from any origin
+     */
+    FermionClient(final LongSupplier clock) {
+
+        outbox = new ResultOutbox(() -> config, () -> mapper, clock);
+    }
 
     /** Active client: enabled and fermion URL known (configured, or resolved by {@code GluonifyServices}). */
     public boolean isActive() {
@@ -449,6 +466,9 @@ public class FermionClient {
      * once the application stops: {@link #onStop} has already forgotten the connection it closes.
      */
     void connectionLost(final WebSocketClientConnection closed) {
+        if (closed != null) {
+            outbox.closed(closed.id());
+        }
         if (closing) {
             return;
         }
@@ -511,25 +531,6 @@ public class FermionClient {
         while ((next = pending.peekFirst()) != null) {
             submit(target, next);
             pending.pollFirst();
-        }
-    }
-
-    /**
-     * Answers on the connection a frame came on, bounded; a failure is only logged.
-     *
-     * @param target the connection
-     * @param frame  the answer, {@code null} for none
-     */
-    void reply(final WebSocketClientConnection target, final String frame) {
-
-        if (frame == null) {
-            return;
-        }
-        try {
-            ResultOutbox.sendBounded(target, frame, progressTimeout());
-        }
-        catch (final RuntimeException e) {
-            Log.warnv("fermion-client=reply node={0} error={1}", identity.id(), e.getMessage());
         }
     }
 
@@ -678,6 +679,16 @@ public class FermionClient {
     void answerWithSuccess(final String taskId) {
 
         outbox.answer(connection.get(), taskId);
+    }
+
+    /**
+     * An entry whose last result here was a failure runs again: that failure is not sent once more.
+     *
+     * @param taskId the entry
+     */
+    void runsAgain(final String taskId) {
+
+        outbox.runsAgain(taskId);
     }
 
     /**

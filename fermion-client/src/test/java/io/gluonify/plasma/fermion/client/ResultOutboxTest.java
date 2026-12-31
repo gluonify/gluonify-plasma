@@ -9,9 +9,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.fermion.FermionMsg;
 import io.quarkus.websockets.next.WebSocketClientConnection;
+import java.math.BigInteger;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
 import tools.jackson.databind.json.JsonMapper;
@@ -28,7 +30,9 @@ class ResultOutboxTest {
 
     final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link("c-1");
 
-    final ResultOutbox outbox = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("sendTimeout", Duration.ofMillis(200))), () -> mapper);
+    final AtomicLong now = new AtomicLong(Long.MIN_VALUE / 2);
+
+    final ResultOutbox outbox = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("sendTimeout", Duration.ofMillis(200))), () -> mapper, now::get);
 
     static FermionMsg.Command command(final String taskId) {
 
@@ -43,8 +47,13 @@ class ResultOutboxTest {
 
     void fail(final String taskId) {
 
+        fail(taskId, link.connection());
+    }
+
+    void fail(final String taskId, final WebSocketClientConnection connection) {
+
         final FermionMsg.Result result = FermionMsg.Result.failure(command(taskId), "disk is gone", "STORAGE");
-        outbox.send(link.connection(), false, result, mapper.writeValueAsString(result));
+        outbox.send(connection, false, result, mapper.writeValueAsString(result));
     }
 
     @Test
@@ -87,6 +96,9 @@ class ResultOutboxTest {
         for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
             succeed("t-" + i, true);
         }
+        assertNotNull(outbox.successOf("t-0"), "the last seconds are followed beside the memory");
+        now.addAndGet(RecentResults.PROBATION.toNanos());
+        succeed("t-last", true);
         assertNull(outbox.successOf("t-0"), "the oldest is forgotten");
         assertNotNull(outbox.successOf("t-1"));
         final FermionMsg.Result big = FermionMsg.Result.ok(command("t-big"), Map.of("blob", "x".repeat((int) ResultOutbox.REMEMBERED_BYTES)));
@@ -113,7 +125,7 @@ class ResultOutboxTest {
     @Test
     void aWaitingSuccessDroppedByTheBoundIsNoLongerAnAnswer() {
 
-        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 1)), () -> mapper);
+        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 1)), () -> mapper, now::get);
         for (final String id : List.of("t-1", "t-2")) {
             final FermionMsg.Result result = FermionMsg.Result.ok(command(id), Map.of());
             small.send(null, false, result, mapper.writeValueAsString(result));
@@ -372,6 +384,191 @@ class ResultOutboxTest {
     }
 
     @Test
+    void aLongResultThatCannotBeReadBackIsReplacedAndTheOthersAreKept() {
+
+        final FermionMsg.Result unreadable = FermionMsg.Result.ok(command("t-long"), Map.of("n", new BigInteger("9".repeat(ResultOutbox.ONE_FRAME))));
+        outbox.send(null, false, unreadable, mapper.writeValueAsString(unreadable));
+        fail("t-short", null);
+        for (int i = 1; i <= ResultOutbox.FAILED_CONNECTIONS; i++) {
+            final String id = "ended-" + i;
+            outbox.opened(id);
+            outbox.replay(new PlainFermionFixtures.Link(id).connection());
+            assertTrue(outbox.ended(id, Ending.ENDED));
+        }
+        final List<FermionMsg.Result> sent = replayEndedBy("then", Ending.ENDED);
+        assertEquals(List.of("t-long:RESULT_NOT_DELIVERABLE", "t-short:STORAGE"), sent.stream().map(result -> result.taskId() + ":" + result.errorKind()).toList());
+    }
+
+    @Test
+    void theEndsOfOneLongResultDoNotCountForTheNext() {
+
+        succeedLong("t-1");
+        succeedLong("t-2");
+        for (int i = 1; i < ResultOutbox.FAILED_CONNECTIONS; i++) {
+            replayEndedBy("first-" + i, Ending.ENDED);
+        }
+        outbox.cancel(new FermionMsg.Cancel("c-t-1", "S", "A", "deleted", false, "t-1"));
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i < ResultOutbox.FAILED_CONNECTIONS; i++) {
+                replayEndedBy("second-" + i, Ending.ENDED);
+            }
+            assertEquals(List.of(), warnings.with("result-given-up"));
+            replayEndedBy("last", Ending.ENDED);
+            assertEquals(1, warnings.with("result-given-up correlationId=c-t-2").size());
+        }
+    }
+
+    private static final Duration NEARLY = RecentResults.PROBATION.minusNanos(1);
+
+    private void pass(final Duration time) {
+
+        now.addAndGet(time.toNanos());
+    }
+
+    @Test
+    void onceFermionSpokeAResultCountsAsDeliveredAfterTenSeconds() {
+
+        outbox.opened(link.id);
+        fail("t-old");
+        pass(Duration.ofHours(1));
+        outbox.accepted(link.id);
+        pass(NEARLY);
+        fail("t-new");
+        assertTrue(outbox.ended(link.id, Ending.ENDED));
+        assertEquals(2, outbox.waiting(), "the ten seconds of a result sent before fermion spoke begin when it does");
+        final PlainFermionFixtures.Link next = new PlainFermionFixtures.Link("next");
+        outbox.opened(next.id);
+        outbox.accepted(next.id);
+        outbox.replay(next.connection());
+        pass(RecentResults.PROBATION);
+        fail("t-last", next.connection());
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertTrue(outbox.ended(next.id, Ending.ENDED));
+            assertEquals(List.of(), warnings.with("result-"), "the first two are delivered");
+        }
+        assertEquals(1, outbox.waiting());
+    }
+
+    @Test
+    void theTenSecondsStopWhenTheConnectionCloses() {
+
+        outbox.opened(link.id);
+        outbox.accepted(link.id);
+        fail("t-1");
+        pass(NEARLY);
+        outbox.closed("another");
+        outbox.closed(link.id);
+        pass(Duration.ofMinutes(1));
+        outbox.closed(link.id);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            outbox.opened("next");
+            assertEquals(1, warnings.with("result-unknown correlationId=c-t-1").size(), "cut just after it, however late the next connection opens");
+        }
+    }
+
+    @Test
+    void theResultsPastTheBoundJustBeforeTheEndAreNamedOrCounted() {
+
+        failOnePastTheBound();
+        outbox.accepted(link.id);
+        for (int i = 0; i <= ResultOutbox.REMEMBERED_COUNT; i++) {
+            fail("g-" + i + ".");
+        }
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertTrue(outbox.ended(link.id, Ending.ENDED));
+            assertEquals(ResultOutbox.REMEMBERED_COUNT, warnings.with("result-unknown").size());
+            assertEquals(1, warnings.with("results-unknown others=2 ").size());
+        }
+        assertEquals(ResultOutbox.REMEMBERED_COUNT, outbox.waiting());
+    }
+
+    @Test
+    void theResultsPastTheBoundAreForgottenOnceTheConnectionHasOutlivedThem() {
+
+        failOnePastTheBound();
+        outbox.accepted(link.id);
+        pass(RecentResults.PROBATION);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            assertTrue(outbox.ended(link.id, Ending.ENDED));
+            assertEquals(List.of(), warnings.with("unknown"));
+        }
+        assertEquals(0, outbox.waiting());
+    }
+
+    @Test
+    void aLongResultWithoutAnEntryIsSentAgainExceptAfterAnUnknownCodeOnASilentConnection() {
+
+        final FermionMsg.Result result = FermionMsg.Result.ok(command(null), Map.of("text", "x".repeat(ResultOutbox.ONE_FRAME)));
+        outbox.send(null, false, result, mapper.writeValueAsString(result));
+        replayEndedBy("ended", Ending.ENDED);
+        assertEquals(1, outbox.waiting(), "a copy is worth the risk: a long task would run again");
+        outbox.opened(link.id);
+        outbox.replay(link.connection());
+        outbox.accepted(link.id);
+        assertTrue(outbox.ended(link.id, Ending.UNKNOWN));
+        assertEquals(1, outbox.waiting());
+        replayEndedBy("unknown", Ending.UNKNOWN);
+        assertEquals(0, outbox.waiting());
+    }
+
+    @Test
+    void aLongResultThatEndsTenConnectionsFermionSpokeOnBecomesAFailureToo() {
+
+        succeedLong("t-long");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i <= ResultOutbox.FAILED_CONNECTIONS; i++) {
+                assertEquals(List.of(), warnings.with("result-given-up"));
+                outbox.opened("spoken-" + i);
+                outbox.replay(new PlainFermionFixtures.Link("spoken-" + i).connection());
+                outbox.accepted("spoken-" + i);
+                assertTrue(outbox.ended("spoken-" + i, i % 2 == 0 ? Ending.UNSAID : Ending.ENDED));
+            }
+            assertEquals(1, warnings.with("result-given-up").size());
+        }
+    }
+
+    @Test
+    void aFailureIsNotSentOnceMoreWhenItsTaskRunsAgain() {
+
+        outbox.runsAgain("t-unknown");
+        fail("t-sent");
+        outbox.runsAgain("t-sent");
+        assertTrue(outbox.ended(null, Ending.ENDED));
+        assertEquals(0, outbox.waiting(), "it would end the new run");
+        fail("t-waiting", null);
+        outbox.runsAgain("t-waiting");
+        assertEquals(0, outbox.waiting());
+    }
+
+    @Test
+    void aBusyThatFailsStopsTheReplayAndTheOthersWait() {
+
+        final FermionMsg.Result busy = FermionMsg.Result.failure(command("t-busy"), "no room", "busy");
+        outbox.send(null, false, busy, mapper.writeValueAsString(busy));
+        link.sendFailures = 1;
+        outbox.opened(link.id);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            fail("t-1");
+            assertEquals(1, warnings.with("result-unknown correlationId=c-t-busy").size());
+        }
+        assertEquals(1, outbox.waiting(), "the one behind it was not sent");
+        assertEquals(List.of(), link.sent);
+    }
+
+    @Test
+    void aBusyWhoseConnectionWasAlreadyClosedWaits() {
+
+        final FermionMsg.Result busy = FermionMsg.Result.failure(command("t-busy"), "no room", "busy");
+        outbox.send(null, false, busy, mapper.writeValueAsString(busy));
+        link.open = false;
+        link.sendFailures = 1;
+        outbox.opened(link.id);
+        final WebSocketClientConnection connection = link.connection();
+        assertThrows(IllegalStateException.class, () -> outbox.replay(connection));
+        assertEquals(1, outbox.waiting(), "nothing was handed over");
+    }
+
+    @Test
     void aShortResultIsSentUntilItPasses() {
 
         succeed("t-short", false);
@@ -398,7 +595,8 @@ class ResultOutboxTest {
         final PlainFermionFixtures.Link refused = new PlainFermionFixtures.Link("refused");
         refused.onSend = _ -> refused.open = false;
         outbox.opened(refused.id);
-        outbox.replay(refused.connection());
+        final WebSocketClientConnection connection = refused.connection();
+        assertThrows(IllegalStateException.class, () -> outbox.replay(connection), "nothing more goes out on it");
         assertEquals(0, outbox.waiting(), "nor by a replay");
         assertTrue(outbox.ended(refused.id, Ending.REFUSED));
         assertEquals(1, outbox.waiting(), "a refusal says that nothing was applied");

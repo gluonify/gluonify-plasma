@@ -291,14 +291,15 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
-    void anAcknowledgementThatCannotBeSentIsOnlyLogged() throws Exception {
+    void anAcknowledgementWhoseSendFailedIsNamed() throws Exception {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
         link.sendFailures = 1;
-        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
             assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "A", "deleted", false)), link.connection()));
-            assertEquals(1, warnings.with("fermion-client=reply").size());
+            assertEquals(1, warnings.with("result-unknown correlationId=c-1").size());
         }
         assertEquals(List.of(), results());
+        assertEquals(0, client.queuedResultCount(), "fermion may have received it");
     }
 
     @Test
@@ -636,6 +637,24 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
+    void theFailureOfATaskThatRunsAgainIsNotSentOnceMoreWhenItsConnectionEnds() throws Exception {
+        final List<Integer> waiting = new CopyOnWriteArrayList<>();
+        final FermionClientEndpoint e = endpoint(Duration.ZERO, handler("FLAKY", c -> {
+            if (results().isEmpty()) {
+                throw new SkillFailureException("STORAGE", "disk is gone");
+            }
+            client.heard(link.connection(), new FermionMsg.Error(null, "over", null, "CONNECTION_ENDED"));
+            waiting.add(client.queuedResultCount());
+            return Map.of();
+        }));
+        final String withEntry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "FLAKY", Map.of(), "Task_1", "t-again"));
+        assertFalse(ran(e, withEntry).success());
+        assertNull(e.onMessage(withEntry, link.connection()));
+        assertEquals(List.of(0), waiting, "the former failure would end the run in progress");
+        assertEquals(1, client.queuedResultCount(), "the new result waits");
+    }
+
+    @Test
     void aFailedTaskIsReleasedBeforeItsResultGoesOut() throws Exception {
         final List<String> during = new CopyOnWriteArrayList<>();
         final String retry = mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_1", "t-f"));
@@ -663,13 +682,12 @@ class FermionClientEndpointPlainGapsTest {
         assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-1", "tx", "ECHO", Map.of(), "Task_T", "t-cancelled")), link.connection()));
         assertNull(e.onMessage(mapper.writeValueAsString(new FermionMsg.Command("c-2", "tx", "ECHO", Map.of(), "Task_T", "t-kept")), link.connection()));
         assertEquals(2, client.queuedResultCount());
-        final FermionMsg.Result ack = answer(e.onMessage(cancelOf("t-cancelled"), link.connection()));
-        assertEquals(FermionMsg.Cancel.INTERRUPTED, ack.errorKind());
-        assertEquals("t-cancelled", ack.taskId());
-        assertEquals(1, client.queuedResultCount(), "fermion no longer waits for it");
+        assertNull(e.onMessage(cancelOf("t-cancelled"), link.connection()));
+        assertEquals(2, client.queuedResultCount(), "fermion no longer waits for the result, but for the acknowledgement");
         client.connect();
-        final List<String> replayed = frames(second).stream().filter(FermionMsg.Result.class::isInstance).map(m -> ((FermionMsg.Result) m).taskId()).toList();
-        assertEquals(List.of("t-kept"), replayed);
+        final List<String> replayed = frames(second).stream().filter(FermionMsg.Result.class::isInstance).map(FermionMsg.Result.class::cast)
+                .map(result -> result.taskId() + ":" + result.errorKind()).toList();
+        assertEquals(List.of("t-kept:null", "t-cancelled:" + FermionMsg.Cancel.INTERRUPTED), replayed);
     }
 
     // --- the channel's own events ---

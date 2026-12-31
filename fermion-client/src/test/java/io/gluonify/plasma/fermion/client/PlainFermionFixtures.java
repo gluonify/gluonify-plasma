@@ -59,7 +59,12 @@ final class PlainFermionFixtures {
      */
     static FermionClient client(final Map<String, Object> overrides, final Link[] next, final List<String> calls, final ObjectMapper mapper,
                                 final Supplier<String> token) {
-        final FermionClient c = new FermionClient();
+        return wired(new FermionClient(), overrides, next, calls, mapper, token);
+    }
+
+    /** The same around a client made by the test. */
+    static FermionClient wired(final FermionClient c, final Map<String, Object> overrides, final Link[] next, final List<String> calls, final ObjectMapper mapper,
+                               final Supplier<String> token) {
         c.config = config(overrides);
         c.identity = new NodeIdentity();
         c.identity.config = c.config;

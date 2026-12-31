@@ -101,7 +101,7 @@ public class FermionClientEndpoint {
         final FermionMsg msg = parsed(raw);
         if (msg != null) {
             client.heard(connection, msg);
-            handle(msg, connection);
+            handle(msg);
         }
         return null;
     }
@@ -117,19 +117,19 @@ public class FermionClientEndpoint {
         }
     }
 
-    private void handle(final FermionMsg msg, final WebSocketClientConnection connection) {
+    private void handle(final FermionMsg msg) {
 
         switch (msg) {
             case final FermionMsg.Error error -> client.fireWorkflowError(error);
             case final FermionMsg.Done done -> client.fireWorkflowDone(done);
-            case final FermionMsg.Cancel cancel -> client.reply(connection, cancel(cancel));
+            case final FermionMsg.Cancel cancel -> cancel(cancel);
             case final FermionMsg.Command command -> run(command);
             case FermionMsg.Auth _, FermionMsg.Hello _, FermionMsg.Start _, FermionMsg.Result _, FermionMsg.Progress _ ->
                     Log.warnv("fermion-client=unexpected frame type={0}", msg.getClass().getSimpleName());
         }
     }
 
-    /** A frame of fermion. An error whose {@code code} is an object or an array is read without it: another value is an unknown end, not an unreadable frame. */
+    /** A frame of fermion. An error whose {@code code} is an object or an array is read with an empty one: another value is an unknown end, not an unreadable frame. */
     private FermionMsg read(final String raw) {
 
         try {
@@ -137,7 +137,7 @@ public class FermionClientEndpoint {
         }
         catch (final JacksonException e) {
             if (mapper.readTree(raw) instanceof final ObjectNode frame && frame.path("code").isContainer()) {
-                frame.remove("code");
+                frame.put("code", ""); // a value, so that it is not taken for an earlier fermion's silence
                 return mapper.treeToValue(frame, FermionMsg.class);
             }
             throw e;
@@ -205,6 +205,7 @@ public class FermionClientEndpoint {
             client.answerWithSuccess(command.taskId());
             return false;
         }
+        client.runsAgain(command.taskId());
         return true;
     }
 
@@ -231,7 +232,7 @@ public class FermionClientEndpoint {
     }
 
     /** Passes the cancellation to the running handler, or acknowledges it when the task does not run here. */
-    private String cancel(final FermionMsg.Cancel cancel) {
+    private void cancel(final FermionMsg.Cancel cancel) {
 
         final Running task = find(cancel);
         if (task == null) {
@@ -241,7 +242,8 @@ public class FermionClientEndpoint {
             }
             Log.infov("fermion-client=cancel correlationId={0} step={1} taskId={2} not running, acknowledged", cancel.correlationId(), cancel.stepId(),
                     cancel.taskId());
-            return write(FermionMsg.Result.interrupted(cancel));
+            deliver(FermionMsg.Result.interrupted(cancel));
+            return;
         }
         Log.infov("fermion-client=cancel correlationId={0} action={1} taskId={2} resumable={3}", cancel.correlationId(), cancel.action(), cancel.taskId(),
                 cancel.resumable());
@@ -251,7 +253,6 @@ public class FermionClientEndpoint {
         catch (final RuntimeException e) {
             Log.errorv(e, "fermion-client=cancel correlationId={0} handler error={1}", cancel.correlationId(), e.getMessage());
         }
-        return null;
     }
 
     /**
