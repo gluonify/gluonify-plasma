@@ -2,7 +2,9 @@
 
 ## Open
 - [ ] **Fermion client: frames of 65,536 bytes at most** (2026-12-31, round 91). Done: `max-frame-size` no longer recommended and warned about (`FrameLimit`), sends handed over one at a time (a frame of another thread inside a cut message broke the connection), `FermionClientFramesTest`.
-  - [ ] the applications with this client that set `quarkus.websockets-next.client.max-frame-size` remove it: gluonify-bup, gluonify-interfero, gluonify-superposition.
+  - [ ] gluonify-bup, gluonify-interfero and gluonify-superposition take the new SDK and drop `quarkus.websockets-next.client.max-frame-size` **in the same change**. The property dropped with today's kit loses the connection (a heartbeat between two frames; the reviewer's load test, three times out of three); the SDK alone is safe but leaves messages from 65,536 bytes to 4 MiB unrepaired. gluonify-tracker has the client without the property: it only takes the SDK, which it needs for the same reason.
+  - [ ] a result without a `taskId` whose connection is closed by the end of its send waits again, and can arrive twice (review F2): only for a task sent by a fermion older than round 68. To settle with `round91-code`, which names such a result as unknown instead.
+  - [ ] lead, not verified: gluonify-strange sends to Top (`TopChannel`) with frames of up to 4 MiB and Top's server keeps the default limit of 65,536; a longer message would be cut the same way. Does Top ever receive one?
   - [ ] ask Quarkus to apply `customizeOptions` after the properties: the client could then set its own frame size.
   - [ ] a long result cut after its last frame left counts as delivered; a ping after it, and its pong, would tell (the Rust kit does it).
 - [ ] **Replace the services' copies by the shared classes of round 90** (`BoundedExchange`, `OrganizationClaim`, `CheckedHost`; needs an SDK release or snapshot in each service): the call sites per repository are in `.horizon/lanes/round90d-plasma.md`, "Left". Before `CheckedHost` in gluonify-crystallon and gluonify-charm: prove `-Djdk.httpclient.allowRestrictedHeaders=host` in a native executable.

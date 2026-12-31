@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.ObjectMapper;
@@ -184,6 +185,18 @@ class FermionClientPlainGapsTest {
         final FermionClient off = client(Map.of());
         off.onStart(null);
         assertFalse(off.isConnected());
+    }
+
+    @Test
+    void theStartupWarnsOfASettingThatMakesFramesFermionRefuses() {
+        System.setProperty(FrameLimit.PROPERTY, "4194304");
+        try (CapturedWarnings warnings = new CapturedWarnings(FrameLimit.class)) {
+            active().onStart(null);
+            assertEquals(1, warnings.with("frame-limit").size());
+        }
+        finally {
+            System.clearProperty(FrameLimit.PROPERTY);
+        }
     }
 
     // --- submitting workflows ---
@@ -510,6 +523,26 @@ class FermionClientPlainGapsTest {
         first.stalls = false;
         c.reconnect();
         assertEquals(0, c.queuedResultCount());
+    }
+
+    @Test
+    void aStalledSendDoesNotHoldAHeartbeatBack() throws Exception {
+        final FermionClient c = active();
+        c.connect();
+        first.stalls = true;
+        final Thread result = new Thread(() -> send(c, "t-1"));
+        result.start();
+        Waits.until("the result is stalled", () -> first.stalled.get() == 1, java.time.Duration.ofSeconds(10));
+        final AtomicReference<Boolean> beaten = new AtomicReference<>();
+        final Thread beat = new Thread(() -> beaten.set(c.sendProgress("{\"beat\":1}")));
+        beat.start();
+        Waits.until("the heartbeat is handed over beside it", () -> first.stalled.get() == 2, java.time.Duration.ofSeconds(3));
+        beat.join(15_000);
+        assertEquals(false, beaten.get(), "it fails at its own bound, 5 s");
+        assertTrue(result.isAlive(), "while the result still waits for its own, 30 s");
+        c.onStop(null);
+        result.join(10_000);
+        assertFalse(result.isAlive());
     }
 
     @Test

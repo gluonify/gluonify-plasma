@@ -466,7 +466,6 @@ public class FermionClient {
         }
     }
 
-    /** A send bounded by {@code send-timeout}: a stalled connection fails it instead of holding the lock. */
     /**
      * Answers on the connection a frame came on, bounded; a failure is only logged.
      *
@@ -486,6 +485,7 @@ public class FermionClient {
         }
     }
 
+    /** A send bounded by {@code send-timeout}: a stalled connection fails it instead of holding the lock. */
     private void send(final WebSocketClientConnection target, final String frame) {
 
         ResultOutbox.sendBounded(target, frame, config.sendTimeout());

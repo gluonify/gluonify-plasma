@@ -253,6 +253,44 @@ class FermionClientEndpointPlainGapsTest {
     }
 
     @Test
+    void anAcknowledgementWaitsUntilTheMessageBeingHandedOverIsWhole() throws Exception {
+        final FermionClientEndpoint e = endpoint(Duration.ZERO);
+        final String cancel = mapper.writeValueAsString(new FermionMsg.Cancel("c-1", null, "A", "deleted", false));
+        final CountDownLatch cutting = new CountDownLatch(1);
+        final CountDownLatch whole = new CountDownLatch(1);
+        link.onSend = frame -> {
+            if (frame.contains("beat")) {
+                cutting.countDown();
+                hold(whole);
+            }
+        };
+        final Thread beat = new Thread(() -> client.sendProgress("{\"beat\":1}"));
+        beat.start();
+        assertTrue(cutting.await(10, TimeUnit.SECONDS));
+        final Thread reader = new Thread(() -> e.onMessage(cancel, link.connection()));
+        reader.start();
+        Waits.until("the acknowledgement waits, or left", () -> reader.getState() == Thread.State.BLOCKED && handingOver(reader) || !reader.isAlive(), Duration.ofSeconds(10));
+        assertEquals(1, link.sent.size(), "nothing between two frames of a message");
+        whole.countDown();
+        reader.join(10_000);
+        beat.join(10_000);
+        assertEquals(2, link.sent.size());
+    }
+
+    private static boolean handingOver(final Thread thread) {
+        return List.of(thread.getStackTrace()).stream().anyMatch(call -> "sendBounded".equals(call.getMethodName()));
+    }
+
+    private static void hold(final CountDownLatch latch) {
+        try {
+            latch.await(20, TimeUnit.SECONDS);
+        }
+        catch (final InterruptedException _) {
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Test
     void anAcknowledgementThatCannotBeSentIsOnlyLogged() throws Exception {
         final FermionClientEndpoint e = endpoint(Duration.ZERO);
         link.sendFailures = 1;
