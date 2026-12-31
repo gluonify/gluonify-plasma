@@ -328,6 +328,17 @@ class JwsRedactionThrownTest {
         assertTrue(printed.contains("Suppressed: <more exceptions, left out>"), "and it is said");
     }
 
+    @Test
+    void whatIsLeftOutIsSaidOncePerRecord() {
+
+        final IllegalStateException thrown = new IllegalStateException("401", new IOException("cause", new IOException("deeper")));
+        for (int i = 0; i < 3 * RedactedThrowable.COPIED_MAX; i++) {
+            thrown.addSuppressed(new IOException("number " + i, new IOException("its cause")));
+        }
+        final String printed = printed(thrown);
+        assertEquals(1, printed.split(RedactedThrowable.LEFT_OUT, -1).length - 1, "times it is said");
+    }
+
     // so many exceptions, each the cause of the one before; the last one has the token
     private static Throwable chain(final int length, final String token) {
 

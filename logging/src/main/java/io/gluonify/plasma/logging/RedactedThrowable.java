@@ -27,6 +27,9 @@ final class RedactedThrowable extends Throwable {
 
     private static final long serialVersionUID = 1L;
 
+    /** Stands, among the exceptions copied, for all those past the bound; never printed itself. */
+    private static final Throwable MORE = new RedactedThrowable(LEFT_OUT, LEFT_OUT, true);
+
     /** Says that a cause could not be read; never printed itself. */
     private static final Throwable UNREADABLE_CAUSE = new RedactedThrowable(UNREADABLE, UNREADABLE, true);
 
@@ -67,8 +70,10 @@ final class RedactedThrowable extends Throwable {
             needed |= copy.needed;
             for (final Throwable suppressed : original.getSuppressed()) {
                 final RedactedThrowable suppressedCopy = copy(suppressed, copies, pending);
-                copy.addSuppressed(suppressedCopy);
-                needed |= suppressedCopy.needed;
+                if (suppressedCopy != null) {
+                    copy.addSuppressed(suppressedCopy);
+                    needed |= suppressedCopy.needed;
+                }
             }
         }
         if (!needed) {
@@ -81,11 +86,13 @@ final class RedactedThrowable extends Throwable {
         return root;
     }
 
-    // the copy of an exception, the same one each time it is met; past the bound, what says that there are more
+    // the copy of an exception, the same one each time it is met; past the bound, what says that there are more the first time,
+    // then null: it is said once per record
     private static RedactedThrowable copy(final Throwable original, final Map<Throwable, RedactedThrowable> copies, final Deque<Throwable> pending) {
 
         if (copies.size() >= COPIED_MAX && !copies.containsKey(original)) {
-            return new RedactedThrowable(LEFT_OUT, LEFT_OUT, true);
+            final RedactedThrowable leftOut = new RedactedThrowable(LEFT_OUT, LEFT_OUT, true);
+            return copies.putIfAbsent(MORE, leftOut) == null ? leftOut : null;
         }
         return copies.computeIfAbsent(original, o -> {
             pending.add(o);
@@ -108,7 +115,7 @@ final class RedactedThrowable extends Throwable {
             cause = new RedactedThrowable(UNREADABLE, UNREADABLE, true);
         } else if (read != null) {
             cause = copy(read, copies, pending);
-            needed |= cause.needed;
+            needed |= cause != null && cause.needed;
         }
     }
 
