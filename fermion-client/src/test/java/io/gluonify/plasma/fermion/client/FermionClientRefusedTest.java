@@ -623,53 +623,159 @@ class FermionClientRefusedTest {
     @ParameterizedTest
     @NullSource
     @ValueSource(strings = {ENDED, "SOMETHING_NEW"})
-    void aStartWhoseSendFailedIsNotSentAgainOnceFermionMayHaveAppliedIt(final String code) {
+    void aStartWhoseSendFailedIsNamedAtOnceAndNotSentAgain(final String code) {
 
         final PlainFermionFixtures.Link link = timingOut("silent");
-        start("s-1");
-        start("s-2");
-        assertEquals(2, client.pendingCount());
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            start("s-1");
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
+            start("s-2");
+            assertEquals(1, client.pendingCount(), "the later ones wait: this connection may take nothing more");
             hear(link, ending(code));
-            assertEquals(1, warnings.with("start-unknown").size());
-            assertEquals(1, warnings.with("s-1").size());
+            assertEquals(1, warnings.with("start-unknown").size(), "named once");
         }
         assertEquals(List.of("s-2"), starts(connect("next")), "this one had not been sent");
     }
 
     @Test
-    void aFrameOfFermionDoesNotClearAStartWhoseSendFailed() {
+    void aStartWhoseSendFailedIsNotSentAgainAtTheNextPing() {
 
-        final PlainFermionFixtures.Link link = timingOut("accepted");
+        final PlainFermionFixtures.Link link = timingOut("slow");
         start("s-1");
-        hear(link, new FermionMsg.Error("c-other", "workflow missing"));
-        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
-            hear(link, ending(ENDED));
-            assertEquals(1, warnings.with("start-unknown").size());
-        }
-        assertEquals(0, client.pendingCount());
-    }
-
-    @Test
-    void aStartWhoseSendFailedIsSentOnceAfterARefusal() {
-
-        final PlainFermionFixtures.Link link = timingOut("refused");
-        start("s-1");
-        hear(link, ending(REFUSED));
-        assertEquals(List.of("s-1"), starts(connect("next")));
-    }
-
-    @Test
-    void aStartWhoseSendFailedThenPassedIsFollowedAsAnyOther() {
-
-        final PlainFermionFixtures.Link link = timingOut("silent");
-        start("s-1");
+        start("s-2");
         link.onSend = frame -> { };
         client.reconnect();
+        start("s-3");
+        assertEquals(List.of("s-1", "s-2", "s-3"), starts(link), "each handed over once");
         assertEquals(0, client.pendingCount());
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             hear(link, ending(ENDED));
-            assertEquals(1, warnings.with("start-unknown").size(), "named once");
+            assertEquals(1, warnings.with("start-unknown count=2 correlationIds=s-2, s-3:").size(), "the first is named already");
+        }
+    }
+
+    @Test
+    void aStartWhoseSendFailedIsNotSentAgainAfterAPlainCut() {
+
+        final PlainFermionFixtures.Link link = timingOut("cut");
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            start("s-1");
+            lose(link);
+            assertEquals(List.of(), starts(connect("next")));
+            assertEquals(1, warnings.with("s-1").size(), "named once");
+        }
+    }
+
+    @Test
+    void aReplayedStartWhoseSendFailedLeavesTheQueueAndTheOthersWait() {
+
+        start("s-1");
+        start("s-2");
+        final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link("slow");
+        link.onSend = frame -> {
+            if (frame.contains("s-1")) {
+                throw new IllegalStateException("timeout");
+            }
+        };
+        next[0] = link;
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            client.connect();
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
+        }
+        assertEquals(List.of("s-1"), starts(link));
+        assertEquals(1, client.pendingCount());
+        client.reconnect();
+        assertEquals(List.of("s-1", "s-2"), starts(link));
+    }
+
+    @Test
+    void theStartsOfARefusedConnectionGoOutAgainInOrderTheFailedOneTooBeforeThoseThatWaited() {
+
+        final PlainFermionFixtures.Link link = connect("refused");
+        start("s-1");
+        link.onSend = frame -> {
+            throw new IllegalStateException("timeout");
+        };
+        start("s-2");
+        start("s-3");
+        hear(link, ending(REFUSED));
+        assertEquals(List.of("s-1", "s-2", "s-3"), starts(connect("next")));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {REFUSED, ENDED, "SOMETHING_NEW"})
+    void aStartThatNeverLeftBecauseItsConnectionHadClosedWaitsForTheNextOne(final String code) {
+
+        start("s-1");
+        start("s-2");
+        final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link("closing");
+        link.onSend = frame -> {
+            if (!link.open) {
+                throw new IllegalStateException("closed");
+            }
+            link.open = !frame.contains("s-1");
+        };
+        next[0] = link;
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            client.connect();
+            hear(link, ending(code));
+            assertEquals(List.of(), warnings.with("s-2"));
+        }
+        assertEquals(REFUSED.equals(code) ? List.of("s-1", "s-2") : List.of("s-2"), starts(connect("next")));
+    }
+
+    @Test
+    void aConnectionSilentForLongThenRefusedLosesNothing() {
+
+        final PlainFermionFixtures.Link link = connect("slow sign-in");
+        start("s-1");
+        end(SUCCESS);
+        end(FAILURE);
+        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        end("t-later");
+        hear(link, ending(REFUSED));
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(List.of(SUCCESS, FAILURE, "t-later"), results(after), "whatever the time: fermion had not signed the node in");
+        assertEquals(List.of("s-1"), starts(after));
+    }
+
+    @Test
+    void anOldStartIsNoLongerCalledUnknown() {
+
+        final PlainFermionFixtures.Link link = connect("quiet");
+        start("s-old");
+        now.addAndGet(SentStarts.DOUBT.toNanos());
+        start("s-new");
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-new:").size());
+            assertEquals(1, warnings.notes("start-unconfirmed count=1 correlationIds=s-old:").size(), "said all the same, not as a warning");
+        }
+    }
+
+    @Test
+    void theTimeAConnectionTakesToCloseDoesNotMakeAStartOld() {
+
+        final PlainFermionFixtures.Link link = connect("slow to close");
+        start("s-1");
+        link.closed.whenComplete((done, error) -> now.addAndGet(SentStarts.DOUBT.toNanos()));
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            hear(link, ending(ENDED));
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
+        }
+    }
+
+    @Test
+    void theTimeSpentWithoutAConnectionDoesNotMakeAStartOld() {
+
+        final PlainFermionFixtures.Link link = connect("cut");
+        start("s-1");
+        lose(link);
+        now.addAndGet(TimeUnit.HOURS.toNanos(1));
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            connect("next");
+            assertEquals(1, warnings.with("start-unknown count=1 correlationIds=s-1:").size());
         }
     }
 

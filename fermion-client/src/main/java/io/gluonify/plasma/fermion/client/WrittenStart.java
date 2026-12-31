@@ -6,7 +6,8 @@ package io.gluonify.plasma.fermion.client;
  * @param correlationId the instance
  * @param workflow      the workflow
  * @param frame         the serialized {@code Start}
+ * @param size          UTF-8 size of the frame
  * @author David CABILLIC
  */
-record WrittenStart(String correlationId, String workflow, String frame) {
+record WrittenStart(String correlationId, String workflow, String frame, long size) {
 }

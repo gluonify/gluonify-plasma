@@ -223,15 +223,17 @@ class FermionClientPlainGapsTest {
     }
 
     @Test
-    void aSendThatFailsIsQueuedAndTheQueueIsBounded() {
+    void afterASendThatFailsTheNextStartsWaitAndTheQueueIsBounded() {
         final FermionClient c = active();
         c.connect();
         first.sendFailures = 1;
         c.startWorkflow("w1", "c1", Map.of());
-        assertEquals(1, c.pendingCount(), "the failed send is kept for the next connection");
+        assertEquals(0, c.pendingCount(), "fermion may have received it: a second one could run the workflow twice");
         c.startWorkflow("w2", "c2", Map.of());
+        assertEquals(1, c.pendingCount(), "until the connection answers a ping");
+        c.startWorkflow("w3", "c3", Map.of());
         assertEquals(2, c.pendingCount(), "while something waits, the order is kept: queued too");
-        final FermionQueueFullException full = assertThrows(FermionQueueFullException.class, () -> c.startWorkflow("w3", "c3", Map.of()));
+        final FermionQueueFullException full = assertThrows(FermionQueueFullException.class, () -> c.startWorkflow("w4", "c4", Map.of()));
         assertNotNull(full.getMessage());
     }
 
@@ -499,7 +501,7 @@ class FermionClientPlainGapsTest {
             assertFalse(c.sendProgress("{\"beat\":2}"));
         });
         assertEquals(1, c.queuedResultCount(), "the result waits for the next connection");
-        assertEquals(1, c.pendingCount(), "the start too");
+        assertEquals(0, c.pendingCount(), "not the start: fermion may have received it");
         assertEquals(4, first.stalled.get());
     }
 

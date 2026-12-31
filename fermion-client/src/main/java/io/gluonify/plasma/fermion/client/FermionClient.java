@@ -17,6 +17,7 @@ import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.enterprise.event.Observes;
 import jakarta.enterprise.inject.Instance;
 import jakarta.inject.Inject;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -88,7 +89,9 @@ public class FermionClient {
     /** Task results: sent on the connection held now, waiting for the next one, and the successes remembered (its own lock). */
     private final ResultOutbox outbox;
     /** The {@code Start}s sent before fermion said anything on their connection (its own lock). */
-    private final SentStarts starts = new SentStarts();
+    private final SentStarts starts;
+    /** The connection the send of a {@code Start} failed on: the next ones wait until it answers a ping. Guarded by {@code lock}. */
+    private String doubted;
     /** The heartbeat frames of the tasks running now, one per task (set by the endpoint), sent right after each {@code Hello}. */
     private final AtomicReference<Supplier<List<String>>> runningBeats = new AtomicReference<>();
     private final AtomicReference<WebSocketClientConnection> connection = new AtomicReference<>();
@@ -119,6 +122,7 @@ public class FermionClient {
     FermionClient(final LongSupplier clock) {
 
         outbox = new ResultOutbox(() -> config, () -> mapper, clock);
+        starts = new SentStarts(clock);
     }
 
     /** Active client: enabled and fermion URL known (configured, or resolved by {@code GluonifyServices}). */
@@ -177,7 +181,8 @@ public class FermionClient {
 
     /**
      * Number of {@code Start} messages waiting for reconnection. Not counted: those sent on a connection fermion has said nothing on since, which wait
-     * again if it turns out to have refused that connection. So 0 does not say that every {@code Start} has reached fermion.
+     * again if it turns out to have refused that connection, nor those whose send failed or timed out, which are not sent again otherwise. So 0 does not say
+     * that every {@code Start} has reached fermion.
      *
      * @return the count
      */
@@ -254,6 +259,7 @@ public class FermionClient {
 
     private void ended(final WebSocketClientConnection from, final Ending ending) {
 
+        starts.closed(from.id());
         if (outbox.ended(from.id(), ending)) {
             Log.warnv("fermion-client=connection-ended node={0} ending={1}: closed, tried again at the reconnect interval", identity.id(), ending);
             closeQuietly(from); // before taking the lock, as in end
@@ -277,10 +283,17 @@ public class FermionClient {
             }
             return;
         }
-        if (sent.failed() != null && pending.remove(sent.failed())) {
-            unknown(new SentStarts.Named(1, sent.failed().correlationId()), "ended");
+        name(sent, "ended");
+    }
+
+    private static void name(final SentStarts.Sent sent, final String how) {
+
+        unknown(sent.unknown(), how);
+        final SentStarts.Named old = sent.outlived();
+        if (old.count() > 0) {
+            Log.infov("fermion-client=start-unconfirmed count={0} correlationIds={1}: their connection {2}, {3} s or more after them, and fermion had said nothing"
+                    + " since: it very probably started them", old.count(), old.names(), how, SentStarts.DOUBT.toSeconds());
         }
-        unknown(sent.untold(), "ended");
     }
 
     private static void unknown(final SentStarts.Named starts, final String how) {
@@ -468,6 +481,7 @@ public class FermionClient {
     void connectionLost(final WebSocketClientConnection closed) {
         if (closed != null) {
             outbox.closed(closed.id());
+            starts.closed(closed.id());
         }
         if (closing) {
             return;
@@ -508,7 +522,7 @@ public class FermionClient {
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
                 outbox.opened(opened.id());
-                unknown(starts.opened(opened.id()), "was cut");
+                name(starts.opened(opened.id()), "was cut");
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
                 connection.set(opened);
@@ -526,18 +540,25 @@ public class FermionClient {
         }
     }
 
+    /** Sends the starts waiting, oldest first; a send that fails stops there, and leaves the rest waiting. Under the client's lock. */
     private void replay(final WebSocketClientConnection target) {
+
+        doubted = null;
         WrittenStart next;
         while ((next = pending.peekFirst()) != null) {
             submit(target, next);
             pending.pollFirst();
+            if (doubted != null) {
+                throw new IllegalStateException("the connection no longer takes the starts");
+            }
         }
     }
 
     private WrittenStart write(final FermionMsg.Start start) {
 
         try {
-            return new WrittenStart(start.correlationId(), start.workflow(), mapper.writeValueAsString(start));
+            final String frame = mapper.writeValueAsString(start);
+            return new WrittenStart(start.correlationId(), start.workflow(), frame, frame.getBytes(StandardCharsets.UTF_8).length);
         }
         catch (final JacksonException e) {
             final FermionClientException refused = new FermionClientException("the start of workflow " + start.workflow() + " cannot be written as JSON");
@@ -546,15 +567,27 @@ public class FermionClient {
         }
     }
 
-    /** Sends a {@code Start}, and keeps it until fermion says something on the connection. Under the client's lock. */
+    /**
+     * Sends a {@code Start}, and keeps it until fermion says something on the connection. A send that fails or times out does not say whether fermion received
+     * it, and a second one runs the workflow twice once the first is over: it counts as sent, a WARN names it, and only a refusal of the connection sends it
+     * again. Under the client's lock.
+     *
+     * @throws RuntimeException when the connection had closed before: it never left
+     */
     private void submit(final WebSocketClientConnection target, final WrittenStart start) {
 
+        final boolean open = target.isOpen();
         try {
             send(target, start.frame());
         }
         catch (final RuntimeException e) {
-            starts.failed(start);
-            throw e;
+            if (!open) {
+                throw e;
+            }
+            doubted = target.id();
+            starts.doubted(start, config.queueSize());
+            unknown(new SentStarts.Named(1, start.correlationId()), "failed its send (" + e + ")");
+            return;
         }
         starts.sent(start, config.queueSize());
     }
@@ -709,7 +742,8 @@ public class FermionClient {
 
     /**
      * Submits a workflow attached to an existing business transaction. During a disconnection, the {@code Start} is kept in the bounded queue and replayed on
-     * reconnection.
+     * reconnection. A return does not say that fermion received it: one whose send failed or timed out, or whose connection ended just after, is named by a
+     * WARN ({@code start-unknown}) and not sent again, since a second one could run the workflow twice.
      *
      * @throws FermionClientException if the client is inactive
      * @throws FermionQueueFullException if the disconnection lasts and the queue is full
@@ -729,9 +763,10 @@ public class FermionClient {
         }
         final WrittenStart start = write(new FermionMsg.Start(workflow, correlationId, globalTransactionId, payload, organization));
         synchronized (lock) {
-            if (pending.isEmpty() && isConnected()) {
+            final WebSocketClientConnection current = connection.get();
+            if (pending.isEmpty() && current != null && current.isOpen() && !current.id().equals(doubted)) {
                 try {
-                    submit(connection.get(), start);
+                    submit(current, start);
                     return;
                 }
                 catch (final Exception e) {
