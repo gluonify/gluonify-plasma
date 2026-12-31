@@ -62,6 +62,23 @@ class JwsScannerTest {
         assertFalse(tokens == EDGES.length * EDGES.length * EDGES.length, "and texts that are not");
     }
 
+    @Test
+    void aTokenGluedToTheLongestSignatureIsFound() {
+
+        final String text = "eyJab.cd." + "c".repeat(4096) + "eyJab.cd.ef";
+        assertEquals(JwsRedactionFilter.REDACTED + JwsRedactionFilter.REDACTED, DEFINITION.matcher(text).replaceAll(JwsRedactionFilter.REDACTED));
+        assertEquals(JwsRedactionFilter.REDACTED + JwsRedactionFilter.REDACTED, JwsScanner.redact(text, JwsRedactionFilter.REDACTED));
+    }
+
+    @Test
+    void everyCharacterOfTheAlphabetBelongsToAToken() {
+
+        final String alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        assertEquals(64, alphabet.length());
+        assertEquals("x " + JwsRedactionFilter.REDACTED + " y",
+                JwsScanner.redact("x eyJ" + alphabet + "." + alphabet + "." + alphabet + " y", JwsRedactionFilter.REDACTED));
+    }
+
     /** A short text made of pieces of tokens and of what separates them. */
     private static String sample(final Random random) {
 
