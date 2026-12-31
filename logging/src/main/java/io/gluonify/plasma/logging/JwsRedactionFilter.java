@@ -1,6 +1,7 @@
 package io.gluonify.plasma.logging;
 
 import io.quarkus.logging.LoggingFilter;
+import java.util.Objects;
 import java.util.logging.Filter;
 import java.util.logging.LogRecord;
 import java.util.logging.SimpleFormatter;
@@ -9,9 +10,10 @@ import org.jboss.logmanager.ExtLogRecord;
 
 /**
  * Log filter that rewrites anything shaped like a JWT/JWS ({@code eyJ<header>.<payload>.<signature>}, base64url) in the formatted message
- * of a record, so that a bearer token never reaches a log line: Quarkus OIDC's WARN "Token verification has failed" prints the whole
- * refused token. It never drops a record. Enabled on the console, file and syslog handlers by this module's
- * {@code META-INF/microprofile-config.properties}.
+ * of a record and in what is printed of its exception (message, causes, suppressed exceptions), so that a bearer token never reaches a log
+ * line: Quarkus OIDC's WARN "Token verification has failed" prints the whole refused token, and Vert.x Web logs at DEBUG an exception that
+ * carries it. The record is rewritten, never the exception of the application: the record gets a redacted copy. It never drops a record.
+ * Enabled on the console, file and syslog handlers by this module's {@code META-INF/microprofile-config.properties}.
  *
  * @author David CABILLIC
  */
@@ -34,7 +36,7 @@ public final class JwsRedactionFilter implements Filter {
     private static final SimpleFormatter PLAIN = new SimpleFormatter();
 
     /**
-     * Rewrites the tokens of the record's formatted message; the record is always logged.
+     * Rewrites the tokens of the record's formatted message and of its exception; the record is always logged.
      *
      * @param logRecord The record about to be written
      * @return {@code true}: the filter redacts, it never drops
@@ -43,10 +45,15 @@ public final class JwsRedactionFilter implements Filter {
     public boolean isLoggable(final LogRecord logRecord) {
 
         final String formatted = formatted(logRecord);
-        if (formatted != null && formatted.contains("eyJ")) {
-            final String redacted = redact(formatted);
-            if (!redacted.equals(formatted)) {
-                replaceMessage(logRecord, redacted);
+        final String redacted = redact(formatted);
+        if (!Objects.equals(redacted, formatted)) {
+            replaceMessage(logRecord, redacted);
+        }
+        final Throwable thrown = logRecord.getThrown();
+        if (thrown != null) {
+            final Throwable printable = RedactedThrowable.of(thrown);
+            if (printable != thrown) {
+                logRecord.setThrown(printable);
             }
         }
         return true;
@@ -60,7 +67,7 @@ public final class JwsRedactionFilter implements Filter {
      */
     public static String redact(final String text) {
 
-        return text == null ? null : JWS.matcher(text).replaceAll(REDACTED);
+        return text == null || !text.contains("eyJ") ? text : JWS.matcher(text).replaceAll(REDACTED);
     }
 
     // the message as the formatter would write it: parameters applied (printf or MessageFormat style)

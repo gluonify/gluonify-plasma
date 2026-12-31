@@ -1,0 +1,212 @@
+package io.gluonify.plasma.logging;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.io.StringWriter;
+import java.util.logging.Level;
+import java.util.logging.LogRecord;
+import org.jboss.logmanager.ExtLogRecord;
+import org.jboss.logmanager.formatters.PatternFormatter;
+import org.junit.jupiter.api.Test;
+
+/**
+ * {@link JwsRedactionFilter} on the exception of a record: what the handlers' own formatter prints of it (message, causes, suppressed
+ * exceptions) carries no token and keeps its stack traces, and the exception of the application is not touched.
+ *
+ * @author David CABILLIC
+ */
+class JwsRedactionThrownTest {
+
+    private static final String CLEAN = "Unhandled exception in router";
+
+    private final JwsRedactionFilter filter = new JwsRedactionFilter();
+
+    @Test
+    void aTokenInTheMessageOfTheExceptionIsRedacted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final String printed = printed(new IllegalStateException("Invalid signature for " + token));
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("java.lang.IllegalStateException: Invalid signature for " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
+    void anUnsignedTokenInTheMessageOfTheExceptionIsRedacted() {
+
+        final String signed = JwsRedactionFilterTest.sampleJws();
+        final String unsigned = signed.substring(0, signed.lastIndexOf('.') + 1);
+        final String printed = printed(new IllegalStateException("refused " + unsigned));
+        assertFalse(printed.contains(unsigned), printed);
+        assertTrue(printed.contains("refused " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
+    void aTokenInACauseTwoLevelsDownIsRedacted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final String printed = printed(new IllegalStateException("401", new IOException("wrapper", new IllegalArgumentException("bad " + token))));
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("Caused by: java.io.IOException: wrapper"), printed);
+        assertTrue(printed.contains("Caused by: java.lang.IllegalArgumentException: bad " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
+    void aTokenInASuppressedExceptionIsRedacted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final IllegalStateException thrown = new IllegalStateException("401");
+        thrown.addSuppressed(new IOException("close", new IOException("while reading " + token)));
+        final String printed = printed(thrown);
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("Suppressed: java.io.IOException: close"), printed);
+        assertTrue(printed.contains("while reading " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
+    void onlyTheTokensChangeInWhatIsPrinted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final IllegalStateException thrown = new IllegalStateException("a " + token, new IOException("b " + token));
+        thrown.addSuppressed(new IOException("c"));
+        final String expected = format(ext(thrown)).replace(token, JwsRedactionFilter.REDACTED);
+        assertEquals(expected, printed(thrown), "every frame, cause and suppressed exception is still there");
+        final ExtLogRecord logRecord = ext(thrown);
+        filter.isLoggable(logRecord);
+        assertEquals(jdk(thrown).replace(token, JwsRedactionFilter.REDACTED), jdk(logRecord.getThrown()), "printStackTrace says the same");
+    }
+
+    @Test
+    void theExceptionOfTheApplicationIsNotTouched() {
+
+        final String message = "bad " + JwsRedactionFilterTest.sampleJws();
+        final IOException cause = new IOException(message);
+        final IllegalStateException thrown = new IllegalStateException(message, cause);
+        final StackTraceElement[] frames = thrown.getStackTrace();
+        final ExtLogRecord logRecord = ext(thrown);
+        assertTrue(filter.isLoggable(logRecord));
+        assertNotSame(thrown, logRecord.getThrown(), "the record carries a redacted copy");
+        assertEquals("bad " + JwsRedactionFilter.REDACTED, logRecord.getThrown().getMessage());
+        assertEquals(message, thrown.getMessage());
+        assertSame(cause, thrown.getCause());
+        assertEquals(message, cause.getMessage());
+        assertArrayEquals(frames, thrown.getStackTrace());
+    }
+
+    @Test
+    void anExceptionWithoutTokenStaysTheSameObject() {
+
+        final IllegalStateException thrown = new IllegalStateException("eyJ alone", new IOException());
+        thrown.addSuppressed(new IOException("c"));
+        final ExtLogRecord logRecord = ext(thrown);
+        assertTrue(filter.isLoggable(logRecord));
+        assertSame(thrown, logRecord.getThrown());
+    }
+
+    @Test
+    void aPlainRecordIsRedactedToo() {
+
+        final LogRecord logRecord = new LogRecord(Level.FINE, CLEAN);
+        logRecord.setThrown(new IllegalStateException("bad " + JwsRedactionFilterTest.sampleJws()));
+        assertTrue(filter.isLoggable(logRecord));
+        assertEquals("java.lang.IllegalStateException: bad " + JwsRedactionFilter.REDACTED, logRecord.getThrown().toString());
+    }
+
+    @Test
+    void aCycleOfCausesEnds() {
+
+        final IOException cause = new IOException("b " + JwsRedactionFilterTest.sampleJws());
+        final IllegalStateException thrown = new IllegalStateException("a", cause);
+        cause.initCause(thrown);
+        final String printed = printed(thrown);
+        assertTrue(printed.contains("b " + JwsRedactionFilter.REDACTED), printed);
+        assertTrue(printed.contains("CIRCULAR REFERENCE"), printed);
+    }
+
+    @Test
+    void aTokenOnlyInWhatTheExceptionSaysOfItselfIsRedacted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final String printed = printed(new Talkative("clean", "refused " + token));
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("refused " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
+    void aTokenOnlyInTheMessageIsRedactedForAFormatterThatReadsIt() {
+
+        final ExtLogRecord logRecord = ext(new Talkative("bad " + JwsRedactionFilterTest.sampleJws(), "clean"));
+        filter.isLoggable(logRecord);
+        assertEquals("bad " + JwsRedactionFilter.REDACTED, logRecord.getThrown().getMessage());
+        assertEquals("clean", logRecord.getThrown().toString());
+    }
+
+    @Test
+    void anExceptionThatCannotBeReadDoesNotBreakTheCaller() {
+
+        final Talkative thrown = new Talkative("clean", null);
+        final ExtLogRecord logRecord = ext(thrown);
+        assertTrue(filter.isLoggable(logRecord), "the call that logs goes on");
+        final String printed = format(logRecord);
+        assertTrue(printed.contains(Talkative.class.getName() + ": <unreadable exception>"), printed);
+        assertTrue(printed.contains("at " + JwsRedactionThrownTest.class.getName()), printed);
+    }
+
+    // what the console and file handlers write: the filter, then the formatter
+    private String printed(final Throwable thrown) {
+
+        final ExtLogRecord logRecord = ext(thrown);
+        assertTrue(filter.isLoggable(logRecord));
+        assertEquals(CLEAN, logRecord.getMessage());
+        return format(logRecord);
+    }
+
+    private static String format(final ExtLogRecord logRecord) {
+
+        return new PatternFormatter("%s%e%n").format(logRecord);
+    }
+
+    private static String jdk(final Throwable thrown) {
+
+        final StringWriter text = new StringWriter();
+        thrown.printStackTrace(new PrintWriter(text));
+        return text.toString();
+    }
+
+    private static ExtLogRecord ext(final Throwable thrown) {
+
+        final ExtLogRecord logRecord = new ExtLogRecord(org.jboss.logmanager.Level.DEBUG, CLEAN, ExtLogRecord.FormatStyle.NO_FORMAT,
+                JwsRedactionThrownTest.class.getName());
+        logRecord.setThrown(thrown);
+        return logRecord;
+    }
+
+    /** An exception whose own text is not made of its message; without a text, reading it fails. */
+    private static final class Talkative extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final String text;
+
+        Talkative(final String message, final String text) {
+
+            super(message);
+            this.text = text;
+        }
+
+        @Override
+        public String toString() {
+
+            if (text == null) {
+                throw new IllegalStateException("no text");
+            }
+            return text;
+        }
+    }
+}
