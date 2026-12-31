@@ -51,6 +51,18 @@ class JwsRedactionThrownTest {
     }
 
     @Test
+    void aTokenInBothTheMessageAndTheExceptionIsRedactedTwice() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final ExtLogRecord logRecord = ext(new IllegalStateException("bad " + token));
+        logRecord.setMessage("refused " + token, ExtLogRecord.FormatStyle.NO_FORMAT);
+        assertTrue(filter.isLoggable(logRecord));
+        final String printed = format(logRecord);
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("refused " + JwsRedactionFilter.REDACTED + ": java.lang.IllegalStateException: bad " + JwsRedactionFilter.REDACTED), printed);
+    }
+
+    @Test
     void aTokenInACauseTwoLevelsDownIsRedacted() {
 
         final String token = JwsRedactionFilterTest.sampleJws();
