@@ -19,6 +19,12 @@ final class RedactedThrowable extends Throwable {
     /** What stands for the text of an exception that fails when it is read. */
     static final String UNREADABLE = "<unreadable exception>";
 
+    /** What stands for the exceptions past the bound. */
+    static final String LEFT_OUT = "<more exceptions, left out>";
+
+    /** Most exceptions of a record that are read and printed; a class whose cause is a new exception each time would never end. */
+    static final int COPIED_MAX = 1000;
+
     private static final long serialVersionUID = 1L;
 
     /** Says that a cause could not be read; never printed itself. */
@@ -27,7 +33,7 @@ final class RedactedThrowable extends Throwable {
     /** The redacted text of the original, as its {@code toString()} gave it. */
     private final String text;
 
-    /** Whether this must be printed in place of the original: a token was in it, or a part that is printed could not be read. */
+    /** Whether this must be printed in place of the original: a token was in it or in its cause, or a part that is printed was not read. */
     private boolean needed;
 
     /** The copy of the original's cause; not the one of {@link Throwable}, which refuses an exception that is its own cause. */
@@ -45,7 +51,7 @@ final class RedactedThrowable extends Throwable {
      *
      * @param thrown The exception of a record, which is only read
      * @return {@code thrown} itself when nothing in it, its causes and its suppressed exceptions is shaped like a token or fails when it is
-     *         read; otherwise a redacted copy of the whole, where only what could not be read is missing
+     *         read, and all of them were read; otherwise a redacted copy of the whole, where only what was not read is missing
      */
     static Throwable of(final Throwable thrown) {
 
@@ -58,10 +64,12 @@ final class RedactedThrowable extends Throwable {
             final Throwable original = pending.remove();
             final RedactedThrowable copy = copies.get(original);
             copy.copyCause(original, copies, pending);
-            for (final Throwable suppressed : original.getSuppressed()) {
-                copy.addSuppressed(copy(suppressed, copies, pending));
-            }
             needed |= copy.needed;
+            for (final Throwable suppressed : original.getSuppressed()) {
+                final RedactedThrowable suppressedCopy = copy(suppressed, copies, pending);
+                copy.addSuppressed(suppressedCopy);
+                needed |= suppressedCopy.needed;
+            }
         }
         if (!needed) {
             return thrown;
@@ -73,9 +81,12 @@ final class RedactedThrowable extends Throwable {
         return root;
     }
 
-    // the copy of an exception, the same one each time it is met
+    // the copy of an exception, the same one each time it is met; past the bound, what says that there are more
     private static RedactedThrowable copy(final Throwable original, final Map<Throwable, RedactedThrowable> copies, final Deque<Throwable> pending) {
 
+        if (copies.size() >= COPIED_MAX && !copies.containsKey(original)) {
+            return new RedactedThrowable(LEFT_OUT, LEFT_OUT, true);
+        }
         return copies.computeIfAbsent(original, o -> {
             pending.add(o);
             final String message = read(o::getMessage, UNREADABLE);
@@ -97,6 +108,7 @@ final class RedactedThrowable extends Throwable {
             cause = new RedactedThrowable(UNREADABLE, UNREADABLE, true);
         } else if (read != null) {
             cause = copy(read, copies, pending);
+            needed |= cause.needed;
         }
     }
 

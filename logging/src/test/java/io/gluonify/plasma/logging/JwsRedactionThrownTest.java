@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
@@ -263,6 +264,77 @@ class JwsRedactionThrownTest {
             throw new OutOfMemoryError("sample");
         }, () -> null));
         assertThrows(OutOfMemoryError.class, () -> filter.isLoggable(logRecord));
+    }
+
+    @Test
+    void anEndlessChainOfCausesEnds() {
+
+        final AtomicInteger read = new AtomicInteger();
+        final ExtLogRecord logRecord = ext(endless(read));
+        assertTrue(filter.isLoggable(logRecord));
+        assertEquals(RedactedThrowable.COPIED_MAX, read.get(), "each exception copied is asked once for its cause");
+        final String printed = format(logRecord);
+        assertTrue(printed.contains("Caused by: <more exceptions, left out>"), printed.substring(printed.length() - 200));
+    }
+
+    @Test
+    void aTokenPastTheLastExceptionReadIsNotPrinted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final String within = printed(chain(RedactedThrowable.COPIED_MAX, token));
+        assertTrue(within.contains("deepest " + JwsRedactionFilter.REDACTED), "the last one that is read");
+        assertFalse(within.contains("left out"), "nothing is missing");
+        final String past = printed(chain(RedactedThrowable.COPIED_MAX + 1, token));
+        assertFalse(past.contains(token) || past.contains("deepest"), "left out, never printed unread");
+        assertTrue(past.contains("<more exceptions, left out>"), "and it is said");
+    }
+
+    @Test
+    void anExceptionAlreadyReadIsNotPastTheBound() {
+
+        final IOException deepest = new IOException("bad " + JwsRedactionFilterTest.sampleJws());
+        Throwable thrown = deepest;
+        for (int i = 1; i < RedactedThrowable.COPIED_MAX; i++) {
+            thrown = new IOException("level", thrown);
+        }
+        deepest.initCause(thrown);
+        final String printed = printed(thrown);
+        assertTrue(printed.contains("CIRCULAR REFERENCE"), "the cycle is printed as such");
+        assertFalse(printed.contains("left out"), "nothing is missing");
+    }
+
+    @Test
+    void theSuppressedExceptionsPastTheBoundAreSaidEvenWithoutToken() {
+
+        final IllegalStateException thrown = new IllegalStateException("401");
+        for (int i = 0; i < RedactedThrowable.COPIED_MAX; i++) {
+            thrown.addSuppressed(new IOException("number " + i));
+        }
+        final String printed = printed(thrown);
+        assertTrue(printed.contains("number " + (RedactedThrowable.COPIED_MAX - 2)), "the last one that is read");
+        assertFalse(printed.contains("number " + (RedactedThrowable.COPIED_MAX - 1)), "left out");
+        assertTrue(printed.contains("Suppressed: <more exceptions, left out>"), "and it is said");
+    }
+
+    // so many exceptions, each the cause of the one before; the last one has the token
+    private static Throwable chain(final int length, final String token) {
+
+        Throwable thrown = new IOException("deepest " + token);
+        for (int i = 1; i < length; i++) {
+            thrown = new IOException("level", thrown);
+        }
+        return thrown;
+    }
+
+    // the cause is a new exception each time it is asked for; the test gives up long after the bound
+    private static Hostile endless(final AtomicInteger read) {
+
+        return new Hostile(() -> "clean", () -> {
+            if (read.incrementAndGet() > 100_000) {
+                throw new InternalError("endless");
+            }
+            return endless(read);
+        });
     }
 
     // what the console and file handlers write: the filter, then the formatter
