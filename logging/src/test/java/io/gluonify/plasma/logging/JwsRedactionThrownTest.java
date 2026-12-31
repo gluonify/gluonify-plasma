@@ -10,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.io.StringWriter;
+import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.LogRecord;
 import org.jboss.logmanager.ExtLogRecord;
@@ -176,6 +177,71 @@ class JwsRedactionThrownTest {
         assertTrue(printed.contains("at " + JwsRedactionThrownTest.class.getName()), printed);
     }
 
+    @Test
+    void oneUnreadableCauseLeavesTheRestReadable() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final IllegalStateException thrown = new IllegalStateException("401 for " + token, new Talkative("clean", null, new IOException("root cause")));
+        thrown.addSuppressed(new IOException("close"));
+        final String printed = printed(thrown);
+        assertFalse(printed.contains(token), printed);
+        assertTrue(printed.contains("java.lang.IllegalStateException: 401 for " + JwsRedactionFilter.REDACTED), printed);
+        assertTrue(printed.contains("Caused by: " + Talkative.class.getName() + ": <unreadable exception>"), printed);
+        assertTrue(printed.contains("Caused by: java.io.IOException: root cause"), printed);
+        assertTrue(printed.contains("Suppressed: java.io.IOException: close"), printed);
+    }
+
+    @Test
+    void anUnreadableMessageLeavesTheTextThatIsPrinted() {
+
+        final Hostile thrown = new Hostile(() -> {
+            throw new IllegalStateException("no message");
+        }, () -> null);
+        final ExtLogRecord logRecord = ext(thrown);
+        assertTrue(filter.isLoggable(logRecord));
+        assertSame(thrown, logRecord.getThrown(), "nothing that is printed fails or has a token");
+    }
+
+    @Test
+    void anUnreadableCauseIsSaid() {
+
+        final String printed = printed(new Hostile(() -> "clean", () -> {
+            throw new IllegalStateException("no cause");
+        }));
+        assertTrue(printed.contains(": hostile"), printed);
+        assertTrue(printed.contains("Caused by: <unreadable exception>"), printed);
+    }
+
+    @Test
+    void anExceptionThatIsItsOwnCauseIsPrintedAsBefore() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final Hostile[] self = new Hostile[1];
+        self[0] = new Hostile(() -> "clean", () -> self[0]);
+        self[0].addSuppressed(new IOException("bad " + token));
+        final String expected = format(ext(self[0])).replace(token, JwsRedactionFilter.REDACTED);
+        assertEquals(expected, printed(self[0]));
+    }
+
+    @Test
+    void unreadableFramesAreLeftOut() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final IOException thrown = new IOException("bad " + token) {
+
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public StackTraceElement[] getStackTrace() {
+
+                throw new IllegalStateException("no frames");
+            }
+        };
+        final String printed = printed(thrown);
+        assertTrue(printed.contains("bad " + JwsRedactionFilter.REDACTED), printed);
+        assertFalse(printed.contains("\tat "), printed);
+    }
+
     // what the console and file handlers write: the filter, then the formatter
     private String printed(final Throwable thrown) {
 
@@ -214,7 +280,12 @@ class JwsRedactionThrownTest {
 
         Talkative(final String message, final String text) {
 
-            super(message);
+            this(message, text, null);
+        }
+
+        Talkative(final String message, final String text, final Throwable cause) {
+
+            super(message, cause);
             this.text = text;
         }
 
@@ -225,6 +296,41 @@ class JwsRedactionThrownTest {
                 throw new IllegalStateException("no text");
             }
             return text;
+        }
+    }
+
+    /** An exception whose message and cause are what the test decides, failures included. */
+    private static final class Hostile extends RuntimeException {
+
+        private static final long serialVersionUID = 1L;
+
+        private final transient Supplier<String> message;
+
+        private final transient Supplier<Throwable> cause;
+
+        Hostile(final Supplier<String> message, final Supplier<Throwable> cause) {
+
+            super("hostile");
+            this.message = message;
+            this.cause = cause;
+        }
+
+        @Override
+        public String getMessage() {
+
+            return message.get();
+        }
+
+        @Override
+        public synchronized Throwable getCause() {
+
+            return cause.get();
+        }
+
+        @Override
+        public String toString() {
+
+            return getClass().getName() + ": hostile";
         }
     }
 }
