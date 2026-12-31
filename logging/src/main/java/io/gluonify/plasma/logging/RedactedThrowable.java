@@ -87,9 +87,19 @@ final class RedactedThrowable extends Throwable {
             final String message = o.getMessage();
             final String text = o.toString();
             final String redactedMessage = JwsRedactionFilter.redact(message);
-            final String redactedText = JwsRedactionFilter.redact(text);
+            final String redactedText = redactedText(text, message, redactedMessage);
             return new RedactedThrowable(redactedMessage, redactedText, !Objects.equals(message, redactedMessage) || !Objects.equals(text, redactedText));
         });
+    }
+
+    // the text of an exception nearly always ends with its message, which has been scanned: only what precedes it is left to scan
+    private static String redactedText(final String text, final String message, final String redactedMessage) {
+
+        final int prefix = message == null ? 0 : text.length() - message.length();
+        if (prefix > 0 && text.endsWith(message) && !JwsScanner.isTokenChar(text.charAt(prefix - 1))) {
+            return JwsRedactionFilter.redact(text.substring(0, prefix)) + redactedMessage;
+        }
+        return JwsRedactionFilter.redact(text);
     }
 
     /** No stack trace of its own: the original's is set. */

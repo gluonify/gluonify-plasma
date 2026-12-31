@@ -5,7 +5,6 @@ import java.util.Objects;
 import java.util.logging.Filter;
 import java.util.logging.LogRecord;
 import java.util.logging.SimpleFormatter;
-import java.util.regex.Pattern;
 import org.jboss.logmanager.ExtLogRecord;
 
 /**
@@ -26,11 +25,8 @@ public final class JwsRedactionFilter implements Filter {
     /** What replaces a token in the message. */
     public static final String REDACTED = "<redacted JWS>";
 
-    /**
-     * A JOSE compact serialisation: a JSON header in base64url always starts with {@code eyJ} ({@code {"}), then at least two more
-     * dot-separated base64url parts. Every part is bounded and the dot is not in the classes, so the match is linear.
-     */
-    private static final Pattern JWS = Pattern.compile("eyJ[\\w-]{2,4096}\\.[\\w-]{2,65536}\\.[\\w-]{0,4096}");
+    /** Most characters of a text with the beginning of a token that are scanned and written; the rest is left out, never written unscanned. */
+    static final int SCANNED_MAX = 1 << 20;
 
     /** Formats the parameters of a plain {@code java.util.logging} record (MessageFormat style). */
     private static final SimpleFormatter PLAIN = new SimpleFormatter();
@@ -60,14 +56,26 @@ public final class JwsRedactionFilter implements Filter {
     }
 
     /**
-     * Replaces every JWT/JWS of a text.
+     * Replaces every JWT/JWS of a text. Past about a million characters, the rest of a text that has the beginning of a token is not scanned:
+     * its length is written in its place.
      *
      * @param text Any text, {@code null} included
      * @return The text with each token replaced by {@link #REDACTED}, or {@code null} for {@code null}
      */
     public static String redact(final String text) {
 
-        return text == null || !text.contains("eyJ") ? text : JWS.matcher(text).replaceAll(REDACTED);
+        if (text == null || !text.contains("eyJ")) {
+            return text;
+        }
+        if (text.length() <= SCANNED_MAX) {
+            return JwsScanner.redact(text, REDACTED);
+        }
+        // cut where no token can be: the beginning of one, alone, would not be recognised
+        int cut = SCANNED_MAX;
+        while (cut > 0 && JwsScanner.isTokenChar(text.charAt(cut - 1))) {
+            cut--;
+        }
+        return JwsScanner.redact(text.substring(0, cut), REDACTED) + "<" + (text.length() - cut) + " characters left out: text too long>";
     }
 
     // the message as the formatter would write it: parameters applied (printf or MessageFormat style)

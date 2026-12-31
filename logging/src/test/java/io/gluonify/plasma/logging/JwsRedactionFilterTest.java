@@ -102,6 +102,33 @@ class JwsRedactionFilterTest {
         assertEquals("x " + JwsRedactionFilter.REDACTED + " y", JwsRedactionFilter.redact("x " + unsigned + " y"));
     }
 
+    @Test
+    void aVeryLongTextIsCutWithoutCuttingAToken() {
+
+        final String token = sampleJws();
+        final String before = "a ".repeat((JwsRedactionFilter.SCANNED_MAX - token.length()) / 2 - 6);
+        final String redacted = JwsRedactionFilter.redact("x" + token + " " + before + token + " tail " + token);
+        assertFalse(redacted.contains("eyJ"), "neither a token nor the beginning of one");
+        assertTrue(redacted.endsWith("a <" + (2 * token.length() + 6) + " characters left out: text too long>"), redacted.substring(redacted.length() - 80));
+        assertEquals("<" + (JwsRedactionFilter.SCANNED_MAX + 3) + " characters left out: text too long>",
+                JwsRedactionFilter.redact("eyJ" + "a".repeat(JwsRedactionFilter.SCANNED_MAX)), "one run is left out as a whole");
+    }
+
+    @Test
+    void aTextAtTheLimitIsScannedWhole() {
+
+        final String token = sampleJws();
+        final String before = " ".repeat(JwsRedactionFilter.SCANNED_MAX - token.length());
+        assertEquals(before + JwsRedactionFilter.REDACTED, JwsRedactionFilter.redact(before + token));
+    }
+
+    @Test
+    void aVeryLongTextWithoutTheBeginningOfATokenIsKept() {
+
+        final String text = "a ".repeat(JwsRedactionFilter.SCANNED_MAX);
+        assertEquals(text, JwsRedactionFilter.redact(text));
+    }
+
     private static ExtLogRecord ext(final String message, final ExtLogRecord.FormatStyle style, final Object... parameters) {
 
         final ExtLogRecord logRecord = new ExtLogRecord(org.jboss.logmanager.Level.WARN, message, style, JwsRedactionFilterTest.class.getName());

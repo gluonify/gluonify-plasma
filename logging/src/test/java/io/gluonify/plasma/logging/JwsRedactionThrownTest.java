@@ -148,6 +148,24 @@ class JwsRedactionThrownTest {
     }
 
     @Test
+    void aTokenThatBeginsBeforeTheMessageIsRedacted() {
+
+        final String token = JwsRedactionFilterTest.sampleJws();
+        final int signature = token.lastIndexOf('.') + 1;
+        for (final int cut : new int[] {signature, signature + 2}) {
+            final String printed = printed(new Talkative(token.substring(cut), "refused " + token));
+            assertEquals("Unhandled exception in router: refused " + JwsRedactionFilter.REDACTED, printed.lines().findFirst().orElseThrow());
+        }
+    }
+
+    @Test
+    void aTokenBeforeTheMessageIsRedacted() {
+
+        final String printed = printed(new Talkative("clean", JwsRedactionFilterTest.sampleJws() + ": clean"));
+        assertEquals("Unhandled exception in router: " + JwsRedactionFilter.REDACTED + ": clean", printed.lines().findFirst().orElseThrow());
+    }
+
+    @Test
     void anExceptionThatCannotBeReadDoesNotBreakTheCaller() {
 
         final Talkative thrown = new Talkative("clean", null);
