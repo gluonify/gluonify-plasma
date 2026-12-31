@@ -380,4 +380,27 @@ class ResultOutboxTest {
         }
         assertNotNull(outbox.successOf("t-short"), "it cannot be over a limit of size");
     }
+
+    @Test
+    void aResultWithoutAnEntryWhoseConnectionIsClosedWhileItLeavesIsNamedAndNotSentTwice() {
+
+        final FermionMsg.Result result = FermionMsg.Result.failure(command(null), "disk is gone", "STORAGE");
+        final String frame = mapper.writeValueAsString(result);
+        link.onSend = _ -> link.open = false;
+        outbox.opened(link.id);
+        outbox.accepted(link.id);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            outbox.send(link.connection(), false, result, frame);
+            assertEquals(1, warnings.with("result-unknown correlationId=c-null").size());
+        }
+        assertEquals(0, outbox.waiting(), "fermion may have read it, and would not recognise a second one");
+        outbox.send(null, false, result, frame);
+        final PlainFermionFixtures.Link refused = new PlainFermionFixtures.Link("refused");
+        refused.onSend = _ -> refused.open = false;
+        outbox.opened(refused.id);
+        outbox.replay(refused.connection());
+        assertEquals(0, outbox.waiting(), "nor by a replay");
+        assertTrue(outbox.ended(refused.id, Ending.REFUSED));
+        assertEquals(1, outbox.waiting(), "a refusal says that nothing was applied");
+    }
 }

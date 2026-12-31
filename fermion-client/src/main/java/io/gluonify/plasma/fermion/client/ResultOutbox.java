@@ -219,7 +219,7 @@ final class ResultOutbox {
             if (current != null && current.isOpen() && session.get().peer() != Peer.OVER) {
                 try {
                     replay(current);
-                    sendResult(current, frame);
+                    sendResult(current, entry);
                     passed(entry);
                     return;
                 }
@@ -412,21 +412,26 @@ final class ResultOutbox {
 
     /**
      * Sends a result. The last frame of a long one still leaves when the server says, while it reads the first ones, that it closes the connection: that is not
-     * a delivery. Fermion drops the second of two by its {@code taskId}.
+     * a delivery. Fermion drops the second of two by its {@code taskId}; without one it cannot, so the result is named and counts as sent: only a refusal of
+     * the connection sends it again.
      */
-    private void sendResult(final WebSocketClientConnection target, final String frame) {
+    private void sendResult(final WebSocketClientConnection target, final ResultQueue.Queued entry) {
 
-        sendBounded(target, frame, config.get().sendTimeout());
-        if (!target.isOpen()) {
+        sendBounded(target, entry.frame(), config.get().sendTimeout());
+        if (target.isOpen()) {
+            return;
+        }
+        if (entry.taskId() != null) {
             throw new IllegalStateException("closed while the result was being sent");
         }
+        lost(task(entry), Ending.ENDED);
     }
 
     /** Sends the oldest result waiting; a failure is noted, then thrown. */
     private void deliver(final WebSocketClientConnection target, final ResultQueue.Queued entry) {
 
         try {
-            sendResult(target, entry.frame());
+            sendResult(target, entry);
         }
         catch (final RuntimeException e) {
             failed(entry);
