@@ -7,7 +7,9 @@ import io.smallrye.mutiny.Uni;
 import io.vertx.core.buffer.Buffer;
 import io.vertx.core.http.HttpMethod;
 import io.vertx.ext.web.client.HttpRequest;
+import jakarta.inject.Inject;
 import java.time.Duration;
+import org.eclipse.microprofile.config.Config;
 
 /**
  * Every read of one document of the provider, whoever caused it: one reader at a time, the document read and judged by the module, then handed to Quarkus as the
@@ -24,6 +26,10 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
 
     /** The time of a read is cut in three: two parts for the document, and at least one for the {@code HEAD}, which has what the document leaves. */
     private static final int PARTS = 3;
+
+    /** Not a parameter of the constructors, since those of the filters are public. */
+    @Inject
+    Config config;
 
     private final String document;
 
@@ -147,8 +153,10 @@ abstract class ProviderReadFilter implements OidcRequestFilter, OidcResponseFilt
      */
     abstract void accepted(String tenant);
 
-    private static String tenant(final OidcRequestContextProperties properties) {
+    /** The tenant that reads, under the name the rest of the module looks for; null for another client. */
+    private String tenant(final OidcRequestContextProperties properties) {
 
-        return properties.getString(TENANT_ID);
+        final String name = properties.getString(TENANT_ID);
+        return name == null ? null : OidcTenants.known(config, name);
     }
 }

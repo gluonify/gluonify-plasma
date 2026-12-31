@@ -61,6 +61,18 @@ final class OidcTenants {
     }
 
     /**
+     * The name by which this module knows a tenant.
+     *
+     * @param config The configuration
+     * @param tenant The name Quarkus gives it
+     * @return {@link #DEFAULT} for the default tenant whatever the configuration calls it, else the same
+     */
+    static String known(final Config config, final String tenant) {
+
+        return config.getOptionalValue(DEFAULT_NAME, String.class).filter(tenant::equals).isPresent() ? DEFAULT : tenant;
+    }
+
+    /**
      * The property prefix of a tenant.
      *
      * @param config The configuration
@@ -90,13 +102,12 @@ final class OidcTenants {
      * nothing here knows its settings.
      *
      * @param config The configuration
-     * @param tenant The tenant's name, as Quarkus gives it to a filter
+     * @param tenant The tenant's name
      * @return True when the configuration gives the tenant's provider and not its issuer
      */
     static boolean announced(final Config config, final String tenant) {
 
-        final boolean renamed = config.getOptionalValue(DEFAULT_NAME, String.class).filter(tenant::equals).isPresent();
-        final String prefix = renamed ? DEFAULT_PREFIX : of(config.getPropertyNames()).get(tenant);
+        final String prefix = of(config.getPropertyNames()).get(tenant);
         return prefix != null && config.getOptionalValue(prefix + AUTH_SERVER, String.class).isPresent()
             && config.getOptionalValue(prefix + ISSUER, String.class).isEmpty();
     }

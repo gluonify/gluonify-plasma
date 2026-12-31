@@ -116,6 +116,8 @@ class IssuerOidcTest {
         control.publish(discovery, KNOWN);
         KeyControl.await(() -> status(tenant, server + "/realms/" + tenant) == ACCEPTED, "the issuer announced at last");
         assertEquals(BAD_TOKEN, status(tenant, KeyControl.ISSUER), "another issuer");
+        final String unknown = "Bearer " + control.token("never-published", LIFETIME, server + "/realms/" + tenant);
+        KeyControl.await(() -> client.status("guarded/" + tenant, unknown) == BAD_TOKEN, "the keys are read: an unknown one is a bad token");
     }
 
     @ParameterizedTest

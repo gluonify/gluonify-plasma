@@ -9,7 +9,6 @@ import io.vertx.core.json.JsonObject;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import java.time.Duration;
-import org.eclipse.microprofile.config.Config;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 
 /**
@@ -26,10 +25,6 @@ import org.eclipse.microprofile.config.inject.ConfigProperty;
 public class DiscoveryFilter extends ProviderReadFilter {
 
     private static final String ISSUER = "issuer";
-
-    /** Not a parameter of the constructor, which is public. */
-    @Inject
-    Config config;
 
     /**
      * The filter of the application.

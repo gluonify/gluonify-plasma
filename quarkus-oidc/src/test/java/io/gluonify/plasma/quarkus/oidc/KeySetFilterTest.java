@@ -16,6 +16,8 @@ import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import java.time.Duration;
 import java.util.Map;
+import org.eclipse.microprofile.config.Config;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -42,6 +44,17 @@ class KeySetFilterTest {
     private final KeyReads reads = new KeyReads();
 
     private final KeySetFilter filter = new KeySetFilter(reads, new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
+
+    @BeforeEach
+    void configure() {
+
+        filter.config = config(Map.of("quarkus.oidc.tenant-id", "renamed"));
+    }
+
+    private static Config config(final Map<String, String> service) {
+
+        return new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(service, "service", 250)).build();
+    }
 
     private void answer(final int status, final Map<String, Object> properties) {
 
@@ -77,6 +90,11 @@ class KeySetFilterTest {
         assertEquals(new KeyReads.Count(0, 0), reads.of(TENANT));
         answer(200, tenant);
         assertEquals(new KeyReads.Count(0, 1), reads.of(TENANT));
+        answer(200, Map.of("tenant-id", "renamed"));
+        assertEquals(new KeyReads.Count(0, 2), reads.of(TENANT), "the default tenant under the name its configuration gives");
+        answer(200, Map.of("tenant-id", "portal"));
+        assertEquals(new KeyReads.Count(0, 1), reads.of("portal"));
+        assertEquals(new KeyReads.Count(0, 2), reads.of(TENANT));
     }
 
     @Test
@@ -90,7 +108,7 @@ class KeySetFilterTest {
     private static DiscoveryFilter discovery(final Map<String, String> service) {
 
         final DiscoveryFilter discovery = new DiscoveryFilter(new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
-        discovery.config = new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(service, "service", 250)).build();
+        discovery.config = config(service);
         return discovery;
     }
 
@@ -100,23 +118,13 @@ class KeySetFilterTest {
 
         final Buffer body = Buffer.buffer(document);
         final DiscoveryFilter unset = discovery(Map.of(SERVER, CHARM, "quarkus.oidc.portal.auth-server-url", CHARM, "quarkus.oidc.portal.token.issuer", CHARM));
-        assertTrue(assertThrows(KeyReadException.class, () -> unset.check(TENANT, body)).getMessage().contains("token.issuer"));
+        assertTrue(assertThrows(KeyReadException.class, () -> unset.check(TENANT, body)).getMessage().contains("OIDC tenant Default "));
         assertDoesNotThrow(() -> unset.check("portal", body), "each tenant has its own");
         assertDoesNotThrow(() -> unset.check("made-by-code", body), "a tenant the configuration does not name");
         final DiscoveryFilter empty = discovery(Map.of(SERVER, CHARM, ISSUER, ""));
         assertThrows(KeyReadException.class, () -> empty.check(TENANT, body), "an empty property is not set");
         assertDoesNotThrow(() -> discovery(Map.of(SERVER, CHARM, ISSUER, "any")).check(TENANT, body), "the check turned off");
         assertDoesNotThrow(() -> discovery(Map.of(ISSUER, "")).check(TENANT, body), "a default tenant made by code");
-    }
-
-    @Test
-    void theDefaultTenantIsKnownByTheNameItsConfigurationGives() {
-
-        final Buffer body = Buffer.buffer("{}");
-        final DiscoveryFilter renamed = discovery(Map.of(SERVER, CHARM, "quarkus.oidc.tenant-id", "renamed"));
-        assertTrue(assertThrows(KeyReadException.class, () -> renamed.check("renamed", body)).getMessage().contains("renamed"), "the log names the tenant");
-        assertDoesNotThrow(() -> renamed.check("made-by-code", body));
-        assertDoesNotThrow(() -> discovery(Map.of(SERVER, CHARM, ISSUER, CHARM, "quarkus.oidc.tenant-id", "renamed")).check("renamed", body));
     }
 
     @Test
