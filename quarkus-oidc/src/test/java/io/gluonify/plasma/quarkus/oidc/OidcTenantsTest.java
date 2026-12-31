@@ -45,6 +45,7 @@ class OidcTenantsTest {
             OidcTenants.of(List.of("quarkus.oidc.on-behalf-of.auth-server-url", "quarkus.oidc.\"my.tenant\".auth-server-url",
                 "quarkus.oidc.portal.token.issuer", "quarkus.oidc-client.charm.auth-server-url")));
         assertEquals(Map.of("Default", "quarkus.oidc"), OidcTenants.of(List.of()));
+        assertEquals(Map.of("Default", "quarkus.oidc"), OidcTenants.of(List.of("quarkus.oidc.local.public-key")), "a tenant without a provider");
     }
 
     @Test

@@ -17,7 +17,8 @@ import org.jose4j.lang.JoseException;
 
 /**
  * Every read of a key set, whoever caused it (start, unknown {@code kid}, periodic read), refused when its answer holds no usable key. A refused answer is a failed
- * read for Quarkus, which then keeps the keys it knows; without this, an empty set replaced them. Registered for reflection because Quarkus reads the annotation
+ * read for Quarkus, which then keeps the keys it knows; without this, an empty set replaced them. So is every answer for a tenant whose tokens could then name any
+ * issuer. Registered for reflection because Quarkus reads the annotation
  * {@link OidcEndpoint} at run time: without it the filter would apply to every endpoint of the provider.
  *
  * @author David CABILLIC
@@ -76,6 +77,9 @@ public class KeySetFilter extends ProviderReadFilter {
     @Override
     void check(final String tenant, final Buffer body) {
 
+        if (OidcTenants.anyIssuer(config, tenant)) {
+            throw new KeyReadException("the OIDC tenant " + tenant + " reads no discovery document, and token.issuer is not set");
+        }
         final String set = body.toString();
         if (!usable(set)) {
             throw new KeyReadException("the provider's key set holds no usable key");

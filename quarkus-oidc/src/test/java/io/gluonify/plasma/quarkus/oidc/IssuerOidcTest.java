@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.Map;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -37,6 +38,17 @@ class IssuerOidcTest {
 
     /** Tenant whose configuration turns the check off. */
     private static final String UNCHECKED = KeyServer.COLD_REALM + "unchecked";
+
+    /** Tenant that reads no discovery document, without an issuer in its configuration. */
+    private static final String UNDISCOVERED = "undiscovered";
+
+    /** The same whose configuration names the issuer. */
+    private static final String UNDISCOVERED_CONFIGURED = "undiscovered-configured";
+
+    /** The same whose configuration turns the check off. */
+    private static final String UNDISCOVERED_UNCHECKED = "undiscovered-unchecked";
+
+    private static final String STRANGER = "https://stranger";
 
     private static final String KNOWN = "a";
 
@@ -72,9 +84,15 @@ class IssuerOidcTest {
                 "${gluonify.test.key-server}/realms/" + RENAMED, "quarkus.http.auth.permission.guarded.paths", "/guarded/*",
                 "quarkus.http.auth.permission.guarded.policy", "authenticated", "quarkus.oidc." + CONFIGURED + ".token.issuer", KeyControl.ISSUER,
                 "quarkus.oidc." + UNCHECKED + ".token.issuer", "any"));
+            config.put("quarkus.oidc." + UNDISCOVERED_CONFIGURED + ".token.issuer", KeyControl.ISSUER);
+            config.put("quarkus.oidc." + UNDISCOVERED_UNCHECKED + ".token.issuer", "any");
+            for (final String name : List.of(UNDISCOVERED, UNDISCOVERED_CONFIGURED, UNDISCOVERED_UNCHECKED)) {
+                config.put("quarkus.oidc." + name + ".discovery-enabled", "false");
+                config.put("quarkus.oidc." + name + ".jwks-path", "/certs");
+            }
             config.put("quarkus.oidc.tenant-id", "renamed");
             config.put("quarkus.oidc.token.forced-jwk-refresh-interval", "0.05S");
-            for (final String name : List.of(ANNOUNCED, CONFIGURED, UNCHECKED)) {
+            for (final String name : List.of(ANNOUNCED, CONFIGURED, UNCHECKED, UNDISCOVERED, UNDISCOVERED_CONFIGURED, UNDISCOVERED_UNCHECKED)) {
                 config.put("quarkus.oidc." + name + ".auth-server-url", "${gluonify.test.key-server}/realms/" + name);
                 config.put("quarkus.oidc." + name + ".tenant-paths", "/guarded/" + name);
                 config.put("quarkus.oidc." + name + ".token.forced-jwk-refresh-interval", "0.05S");
@@ -108,7 +126,7 @@ class IssuerOidcTest {
         final String discovery = KeyServer.DISCOVERY + tenant;
         final int before = control.publish(discovery, KeyServer.NO_ISSUER);
         KeyControl.await(() -> {
-            assertNotEquals(ACCEPTED, status(tenant, "https://stranger"), "a token of any issuer");
+            assertNotEquals(ACCEPTED, status(tenant, STRANGER), "a token of any issuer");
             return control.reads(discovery) >= before + 2;
         }, "the document read, and read again");
         assertEquals(UNAVAILABLE, status(tenant, KeyControl.ISSUER));
@@ -126,6 +144,25 @@ class IssuerOidcTest {
 
         control.publish(KeyServer.DISCOVERY + tenant, KeyServer.NO_ISSUER);
         KeyControl.await(() -> status(tenant, KeyControl.ISSUER) == ACCEPTED, "the tenant is ready");
-        assertEquals(CONFIGURED.equals(tenant) ? BAD_TOKEN : ACCEPTED, status(tenant, "https://stranger"));
+        assertEquals(CONFIGURED.equals(tenant) ? BAD_TOKEN : ACCEPTED, status(tenant, STRANGER));
+    }
+
+    @Test
+    void withoutADiscoveryDocumentNorAConfiguredIssuerTheKeysAreRefused() {
+
+        final int before = control.reads(UNDISCOVERED);
+        KeyControl.await(() -> {
+            assertEquals(UNAVAILABLE, status(UNDISCOVERED, STRANGER));
+            return control.reads(UNDISCOVERED) >= before + 2;
+        }, "the keys read, and read again");
+        assertEquals(UNAVAILABLE, status(UNDISCOVERED, server + "/realms/" + UNDISCOVERED));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {UNDISCOVERED_CONFIGURED, UNDISCOVERED_UNCHECKED})
+    void withoutADiscoveryDocumentAConfiguredIssuerIsEnough(final String tenant) {
+
+        KeyControl.await(() -> status(tenant, KeyControl.ISSUER) == ACCEPTED, "the tenant is ready");
+        assertEquals(UNDISCOVERED_CONFIGURED.equals(tenant) ? BAD_TOKEN : ACCEPTED, status(tenant, STRANGER));
     }
 }
