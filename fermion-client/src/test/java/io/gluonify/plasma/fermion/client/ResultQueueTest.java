@@ -69,6 +69,17 @@ class ResultQueueTest {
     }
 
     @Test
+    void aDrainedQueueTakesAsMuchAsANewOne() {
+
+        queue.add(entry("t-1", "c", "S", 60), 1, 100);
+        assertEquals(1, queue.drain().size());
+        assertEquals(0, queue.bytes());
+        queue.add(entry("t-2", "c", "S", 60), 1, 100);
+        assertEquals(List.of("t-2"), taskIds());
+        assertTrue(evicted.isEmpty());
+    }
+
+    @Test
     void theSizeIsCountedInUtf8Bytes() {
 
         final FermionMsg.Result result = FermionMsg.Result.ok(new FermionMsg.Command("c", null, "A", Map.of(), null, "t"), Map.of());

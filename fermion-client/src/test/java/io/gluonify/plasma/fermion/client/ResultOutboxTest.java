@@ -418,6 +418,53 @@ class ResultOutboxTest {
         }
     }
 
+    @Test
+    void theEndsOfALongResultAreCountedHoweverFarApart() {
+
+        succeedLong("t-long");
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i <= ResultOutbox.FAILED_CONNECTIONS; i++) {
+                assertEquals(List.of(), warnings.with("result-given-up"));
+                pass(Duration.ofMinutes(i));
+                replayEndedBy("ended-" + i, Ending.ENDED);
+            }
+            assertEquals(1, warnings.with("result-given-up correlationId=c-t-long").size());
+        }
+    }
+
+    @Test
+    void theResultsOfARefusedConnectionGoOutAgainBeforeThoseThatWaited() {
+
+        outbox.opened(link.id);
+        fail("t-1");
+        fail("t-2", null);
+        assertTrue(outbox.ended(link.id, Ending.REFUSED));
+        assertEquals(List.of("t-1", "t-2"), replayEndedBy("next", Ending.ENDED).stream().map(FermionMsg.Result::taskId).toList());
+    }
+
+    @Test
+    void theAcknowledgementsOfCancelsPushOutNoResult() {
+
+        final ResultOutbox small = new ResultOutbox(() -> PlainFermionFixtures.config(Map.of("resultQueueSize", 2)), () -> mapper, now::get);
+        try (CapturedWarnings warnings = new CapturedWarnings(ResultOutbox.class)) {
+            for (int i = 1; i <= 2; i++) {
+                final FermionMsg.Result result = FermionMsg.Result.ok(command("t-" + i), Map.of());
+                small.send(null, false, result, mapper.writeValueAsString(result));
+            }
+            for (int i = 1; i <= 5; i++) {
+                final FermionMsg.Result told = FermionMsg.Result.interrupted(new FermionMsg.Cancel("c-x", "S", "A", "deleted", false, "x-" + i));
+                small.send(null, false, told, mapper.writeValueAsString(told));
+            }
+            assertEquals(0, small.dropped(), "no task runs again for them");
+            assertEquals(List.of(), warnings.with("result-dropped"));
+            assertEquals(3, warnings.notes("acknowledgement-dropped").size());
+        }
+        small.opened(link.id);
+        small.replay(link.connection());
+        assertEquals(List.of("t-1", "t-2", "x-4", "x-5"),
+                link.sent.stream().map(frame -> ((FermionMsg.Result) mapper.readValue(frame, FermionMsg.class)).taskId()).toList(), "the last ones, within a bound of their own");
+    }
+
     private static final Duration NEARLY = RecentResults.PROBATION.minusNanos(1);
 
     private void pass(final Duration time) {

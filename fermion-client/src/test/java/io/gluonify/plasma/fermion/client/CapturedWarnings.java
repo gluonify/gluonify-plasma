@@ -9,13 +9,15 @@ import java.util.logging.Logger;
 import org.jboss.logmanager.ExtLogRecord;
 
 /**
- * The warnings a class logs until this is closed.
+ * The warnings, and the information lines, a class logs until this is closed.
  *
  * @author David CABILLIC
  */
 final class CapturedWarnings extends Handler implements AutoCloseable {
 
     private final List<String> messages = new CopyOnWriteArrayList<>();
+
+    private final List<String> notes = new CopyOnWriteArrayList<>();
 
     private final Logger logger;
 
@@ -31,11 +33,20 @@ final class CapturedWarnings extends Handler implements AutoCloseable {
         return messages.stream().filter(m -> m.contains(text)).toList();
     }
 
+    /** The information lines that contain this text. */
+    List<String> notes(final String text) {
+
+        return notes.stream().filter(m -> m.contains(text)).toList();
+    }
+
     @Override
     public void publish(final LogRecord entry) {
 
         if (entry.getLevel().intValue() == Level.WARNING.intValue()) {
             messages.add(ExtLogRecord.wrap(entry).getFormattedMessage());
+        }
+        if (entry.getLevel().intValue() == Level.INFO.intValue()) {
+            notes.add(ExtLogRecord.wrap(entry).getFormattedMessage());
         }
     }
 

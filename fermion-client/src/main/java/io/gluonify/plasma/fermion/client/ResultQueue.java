@@ -13,7 +13,7 @@ import java.util.function.Predicate;
 /**
  * Task {@code Result}s, oldest first, bounded in count and in bytes (UTF-8 size of the frames, about the heap they hold for JSON text): when a
  * bound is passed the oldest entry is evicted and handed to the eviction callback; an entry larger than the byte bound on its own is evicted at
- * once. Used by {@link ResultOutbox} for the results waiting for a connection and for the memory of the results sent. Not thread-safe: the
+ * once. The acknowledgements of a {@code Cancel} have the same bounds for themselves: they push out no result, and no result pushes them out. Used by {@link ResultOutbox} for the results waiting for a connection and for the memory of the results sent. Not thread-safe: the
  * outbox calls it under its lock.
  *
  * @author David CABILLIC
@@ -27,9 +27,19 @@ final class ResultQueue {
 
     private final Consumer<Queued> evicted;
 
-    private long bytes;
+    private final Share results = new Share();
+
+    private final Share acknowledgements = new Share();
 
     private long dropped;
+
+    /** What the entries of one kind take. */
+    private static final class Share {
+
+        private int count;
+
+        private long bytes;
+    }
 
     /**
      * An empty queue.
@@ -91,10 +101,16 @@ final class ResultQueue {
             return size > ResultOutbox.ONE_FRAME;
         }
 
+        /** Whether it is an {@code interrupted}, the answer to a {@code Cancel}: fermion does not run its task again when it is lost. */
+        boolean acknowledges() {
+
+            return FermionMsg.Cancel.INTERRUPTED.equals(about.errorKind());
+        }
+
         /** Whether it is a {@code busy} or an {@code interrupted}: fermion may keep the {@code taskId} after it, so a second one could answer a new command. */
         boolean once() {
 
-            return BUSY.equals(about.errorKind()) || FermionMsg.Cancel.INTERRUPTED.equals(about.errorKind());
+            return BUSY.equals(about.errorKind()) || acknowledges();
         }
 
         /** Whether, once sent, it answers a command fermion sends again: a success with a {@code taskId}, not larger than the memory. */
@@ -142,7 +158,7 @@ final class ResultQueue {
     }
 
     /**
-     * Adds an entry, then evicts the oldest ones until both bounds hold.
+     * Adds an entry, then evicts the oldest ones of its kind until both bounds hold.
      *
      * @param entry    the entry
      * @param maxCount bound on the number of entries
@@ -155,17 +171,44 @@ final class ResultQueue {
             return;
         }
         entries.addLast(entry);
-        bytes += entry.size();
-        while (entries.size() > maxCount || bytes > maxBytes) {
-            final Queued oldest = entries.pollFirst();
-            bytes -= oldest.size();
-            evict(oldest);
+        final Share share = share(entry);
+        share.count++;
+        share.bytes += entry.size();
+        while (share.count > maxCount || share.bytes > maxBytes) {
+            evict(removeOldest(entry.acknowledges()));
         }
+    }
+
+    private Queued removeOldest(final boolean acknowledgement) {
+
+        final Iterator<Queued> it = entries.iterator();
+        Queued oldest = it.next();
+        while (oldest.acknowledges() != acknowledgement) {
+            oldest = it.next();
+        }
+        it.remove();
+        return left(oldest);
+    }
+
+    private Share share(final Queued entry) {
+
+        return entry.acknowledges() ? acknowledgements : results;
+    }
+
+    /** An entry is no longer in the queue. */
+    private Queued left(final Queued entry) {
+
+        final Share share = share(entry);
+        share.count--;
+        share.bytes -= entry.size();
+        return entry;
     }
 
     private void evict(final Queued entry) {
 
-        dropped++;
+        if (!entry.acknowledges()) {
+            dropped++;
+        }
         evicted.accept(entry);
     }
 
@@ -187,18 +230,13 @@ final class ResultQueue {
     Queued poll() {
 
         final Queued sent = entries.pollFirst();
-        if (sent != null) {
-            bytes -= sent.size();
-        }
-        return sent;
+        return sent == null ? null : left(sent);
     }
 
     /** Evicts the oldest entry of a queue that has one, as a bound does. */
     void giveUp() {
 
-        final Queued oldest = entries.removeFirst();
-        bytes -= oldest.size();
-        evict(oldest);
+        evict(left(entries.removeFirst()));
     }
 
     /**
@@ -210,7 +248,7 @@ final class ResultQueue {
 
         final List<Queued> all = new ArrayList<>(entries);
         entries.clear();
-        bytes = 0;
+        all.forEach(this::left);
         return all;
     }
 
@@ -244,8 +282,7 @@ final class ResultQueue {
             final Queued entry = it.next();
             if (named.test(entry)) {
                 it.remove();
-                bytes -= entry.size();
-                removed.add(entry);
+                removed.add(left(entry));
             }
         }
         return removed;
@@ -278,11 +315,11 @@ final class ResultQueue {
      */
     long bytes() {
 
-        return bytes;
+        return results.bytes + acknowledgements.bytes;
     }
 
     /**
-     * Number of entries evicted by a bound since start-up.
+     * Number of results evicted by a bound since start-up, acknowledgements not counted.
      *
      * @return the count
      */

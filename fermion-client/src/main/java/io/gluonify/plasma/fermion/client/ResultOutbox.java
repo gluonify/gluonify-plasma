@@ -162,6 +162,10 @@ final class ResultOutbox {
     private void onDropped(final ResultQueue.Queued entry) {
 
         forget(waitingResults, entry);
+        if (entry.acknowledges()) {
+            Log.infov("fermion-client=acknowledgement-dropped {0}: fermion does without it", entry.task());
+            return;
+        }
         Log.warnv("fermion-client=result-dropped {0} dropped={1}: fermion sends the task again, which runs again", entry.task(), waiting.dropped());
     }
 
