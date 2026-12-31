@@ -520,6 +520,26 @@ No platform repository calls the removed forms any more (audit of every sibling 
 - `FermionMsg.Error` has a fourth component, `code` (how fermion ends a connection; `null` on every other error). **Breaks at compile time** a pattern that takes the record apart: `case FermionMsg.Error(var id, var message, var run)` becomes `case FermionMsg.Error(var id, var message, var run, _)` (`var code` before Java 22). The constructors with two and three arguments stay, and `new FermionMsg.Error(id, message, run)` still compiles; nothing else to change.
 - `FermionClient.startWorkflow` throws `FermionClientException` when its payload cannot be written as JSON (a getter that throws, for instance). Before, the call returned and the start stayed queued, holding back every later one. **Compiles as before** (the exception is unchecked, and an inactive client already threw it): a caller that must go on catches it, as `try { client.startWorkflow(…); } catch (FermionClientException e) { … }`, or passes a payload of texts, numbers, booleans, lists and maps. The payload is written during the call: a map changed afterwards no longer changes what is sent.
 
+**Behaviour changes of the Fermion client in the same version** (nothing to compile again; details in [`fermion-client/README.md`](fermion-client/README.md), "The end of a connection"):
+
+| Change | What it means for an application |
+|---|---|
+| **A `Start` whose send failed or timed out is no longer sent again.** Before, it stayed queued and went out again at the next ping or connection: fermion could run the workflow twice. | `startWorkflow` returns as before, but the start may be lost. The WARN `start-unknown` names its `correlationId`: look for the execution, then submit it again if there is none. A start that never left (no connection, or one already closed) still waits and goes out by itself. The starts that follow a failed send wait until the connection answers a ping. |
+| **An `Error` without `correlationId` always ends the connection here**: closed, and opened again at the next `reconnect-interval` (10 s). | Always give `startWorkflow` a `correlationId`: the refusal of a start with `null` now costs a reconnection. |
+| The starts of a connection fermion refused (`SIGN_IN_REFUSED`) go out again by themselves, first and in their order. Before, they were lost without a word. | Do not submit them again. The first `queue-size` (100) are kept, 16 MiB at most (the first one whatever its size); the WARN `starts-lost` names the others: submit those again. |
+| After any other end, or a cut, the starts sent since fermion last spoke are named, not sent again: WARN `start-unknown`, or INFO `start-unconfirmed` for those sent 30 s or more before. | Look for the execution of those in the WARN before submitting them again. |
+| The payload of a start is written during `startWorkflow`. | A map completed after the call is sent as it was at the call, also when the start waits. |
+| Once fermion has spoken, the results of the last 10 s before the end of a connection are sent again (those with a `taskId`, or over 65,536 bytes). | Nothing to do: fermion drops the second by its `taskId`. |
+| A `busy`, an `interrupted` or a short result without `taskId` that fermion may have received is named (WARN `result-unknown`), not sent again. | If it was lost, its task runs again after fermion's result deadline: later than before. |
+| A result over 65,536 bytes after which ten signed-in connections in a row ended is replaced by a failure `RESULT_NOT_DELIVERABLE`. | The step fails instead of blocking. No known case. |
+| The acknowledgement of a `Cancel` waits when it cannot be sent; before, it was dropped. | `queuedResultCount()` counts it. It has its own bound and pushes out no result. |
+| A failure that waits is dropped when its task runs again here under the same `taskId`. | Nothing to do: it would have ended the new run. |
+| Up to twice as many sent results are kept in memory: 100 and 4 MiB of recent ones beside the 100 and 4 MiB remembered, and the starts above. | Count 40 MiB at most in all (UTF-8 size): 4 and 4 for the results, 16 for the starts of the connection held now and 16 for those of the one before. |
+| **Log lines.** New WARNs: `connection-ended`, `start-unknown`, `starts-lost`, `result-unknown`, `results-unknown`. `connection-refused` is now `connection-ended`, and `reply` is gone. `result-lost` is said after a refusal only. | Change the alerts on `connection-refused`, `reply` and `result-lost`: they would go quiet. The lines name `correlationId`s (100 at most), steps, `taskId`s and sizes, never a payload. |
+| A `code` that is an object or an array is read as an empty text. | Compare `code` with the values you know; treat any other as unknown. |
+
+Compile-time: only a pattern that takes `FermionMsg.Error` apart in three parts (above). A class compiled earlier runs unchanged.
+
 ## License
 
 Copyright (c) 2026 Gluonify.
