@@ -634,8 +634,8 @@ public class FermionClient {
     }
 
     /**
-     * Sends what a failed replay left queued (results, then {@code Start}s) on a connection that answered its ping; a failure leaves the rest
-     * queued for the next attempt. When a result fails on a connection fermion had accepted, the connection is closed although it answered: a
+     * Sends what a failed replay left queued (results, then {@code Start}s) on a connection that took its ping, answered or not; a failure leaves the
+     * rest queued for the next attempt. When a result fails on a connection fermion had accepted, the connection is closed although it took the ping: a
      * failed result counts once for each connection ({@link ResultOutbox#FAILED_CONNECTIONS}), and would hold the others back on this one.
      */
     private void flush(final WebSocketClientConnection target) {
