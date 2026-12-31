@@ -23,6 +23,9 @@ import java.util.function.BooleanSupplier;
  */
 final class KeyControl {
 
+    /** The issuer of a token that names none in particular. */
+    static final String ISSUER = "charm";
+
     private static final Duration PATIENCE = Duration.ofSeconds(20);
 
     private static final long STEP_NANOS = Duration.ofMillis(10).toNanos();
@@ -64,8 +67,15 @@ final class KeyControl {
     /** A new token that ends in this many seconds, in the past when negative. */
     String token(final String kid, final long seconds) {
 
+        return token(kid, seconds, ISSUER);
+    }
+
+    /** The same from this issuer. */
+    String token(final String kid, final long seconds, final String issuer) {
+
         final long now = System.currentTimeMillis() / 1000;
-        final String claims = "{\"iss\":\"charm\",\"sub\":\"tom\",\"iat\":" + Math.min(now, now + seconds - 1) + ",\"exp\":" + (now + seconds) + ",\"jti\":\"" + UUID.randomUUID() + "\"}";
+        final String claims = "{\"iss\":\"" + issuer + "\",\"sub\":\"tom\",\"iat\":" + Math.min(now, now + seconds - 1) + ",\"exp\":" + (now + seconds)
+            + ",\"jti\":\"" + UUID.randomUUID() + "\"}";
         return send(HttpRequest.newBuilder(URI.create(base + "/sign/" + kid)).POST(HttpRequest.BodyPublishers.ofString(claims)).build());
     }
 

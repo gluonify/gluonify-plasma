@@ -27,6 +27,9 @@ final class OidcTenants {
     /** Property suffix of a tenant's provider. */
     private static final String AUTH_SERVER = ".auth-server-url";
 
+    /** Property suffix of the issuer a tenant's tokens must name, {@code any} for no check. */
+    private static final String ISSUER = ".token.issuer";
+
     private static final String DEFAULT_PREFIX = "quarkus.oidc";
 
     /** {@code quarkus.oidc.<name>.auth-server-url}, the name quoted or not. */
@@ -77,6 +80,21 @@ final class OidcTenants {
 
         return config.getOptionalValue(prefix + AUTH_SERVER, String.class).isPresent()
             && config.getOptionalValue(prefix + ".tenant-enabled", Boolean.class).orElse(true);
+    }
+
+    /**
+     * Whether Quarkus takes the issuer of a tenant's tokens from the discovery document. A tenant made by code is not told apart from one that names its issuer:
+     * nothing here knows its settings.
+     *
+     * @param config The configuration
+     * @param tenant The tenant's name
+     * @return True when the configuration gives the tenant's provider and not its issuer
+     */
+    static boolean announced(final Config config, final String tenant) {
+
+        final String prefix = of(config.getPropertyNames()).get(tenant);
+        return prefix != null && config.getOptionalValue(prefix + AUTH_SERVER, String.class).isPresent()
+            && config.getOptionalValue(prefix + ISSUER, String.class).isEmpty();
     }
 
     /**

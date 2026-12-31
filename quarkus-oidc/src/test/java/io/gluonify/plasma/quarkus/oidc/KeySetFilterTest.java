@@ -1,5 +1,6 @@
 package io.gluonify.plasma.quarkus.oidc;
 
+import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
@@ -9,11 +10,15 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import io.quarkus.oidc.common.OidcRequestContextProperties;
 import io.quarkus.oidc.common.OidcRequestFilter.OidcRequestFilterContext;
 import io.quarkus.oidc.common.OidcResponseFilter.OidcResponseFilterContext;
+import io.smallrye.config.PropertiesConfigSource;
+import io.smallrye.config.SmallRyeConfigBuilder;
 import io.vertx.core.MultiMap;
 import io.vertx.core.buffer.Buffer;
 import java.time.Duration;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * What the filter takes for a usable key set.
@@ -23,6 +28,12 @@ import org.junit.jupiter.api.Test;
 class KeySetFilterTest {
 
     private static final String TENANT = "Default";
+
+    private static final String SERVER = "quarkus.oidc.auth-server-url";
+
+    private static final String ISSUER = "quarkus.oidc.token.issuer";
+
+    private static final String CHARM = "https://charm";
 
     /** The public key of RFC 7515, appendix A.3: an elliptic curve key, without a use. */
     private static final String POINT =
@@ -76,11 +87,39 @@ class KeySetFilterTest {
         assertNull(filter.filter(request).await().indefinitely());
     }
 
+    private static DiscoveryFilter discovery(final Map<String, String> service) {
+
+        final DiscoveryFilter discovery = new DiscoveryFilter(new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
+        discovery.config = new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(service, "service", 250)).build();
+        return discovery;
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"{}", "{\"issuer\":null}", "{\"issuer\":\"\"}", "{\"issuer\":\" \"}", "{\"issuer\":42}", "{\"issuer\":[\"https://charm\"]}"})
+    void aDiscoveryDocumentNamesTheIssuerUnlessTheTenantDoes(final String document) {
+
+        final Buffer body = Buffer.buffer(document);
+        final DiscoveryFilter unset = discovery(Map.of(SERVER, CHARM, "quarkus.oidc.portal.auth-server-url", CHARM, "quarkus.oidc.portal.token.issuer", CHARM));
+        assertTrue(assertThrows(KeyReadException.class, () -> unset.check(TENANT, body)).getMessage().contains("token.issuer"));
+        assertDoesNotThrow(() -> unset.check("portal", body), "each tenant has its own");
+        assertDoesNotThrow(() -> unset.check("made-by-code", body), "a tenant the configuration does not name");
+        final DiscoveryFilter empty = discovery(Map.of(SERVER, CHARM, ISSUER, ""));
+        assertThrows(KeyReadException.class, () -> empty.check(TENANT, body), "an empty property is not set");
+        assertDoesNotThrow(() -> discovery(Map.of(SERVER, CHARM, ISSUER, "any")).check(TENANT, body), "the check turned off");
+        assertDoesNotThrow(() -> discovery(Map.of(ISSUER, "")).check(TENANT, body), "a default tenant made by code");
+    }
+
+    @Test
+    void aDiscoveryDocumentThatNamesItsIssuerIsUsable() {
+
+        final DiscoveryFilter unset = discovery(Map.of(SERVER, CHARM));
+        assertDoesNotThrow(() -> unset.check(TENANT, Buffer.buffer("{\"issuer\":\"https://charm\"}")));
+    }
+
     @Test
     void aDiscoveryDocumentIsAJsonObject() {
 
-        final DiscoveryFilter discovery = new DiscoveryFilter(new ReadGate(null, Duration.ofSeconds(1)), null, Duration.ofSeconds(1));
-        discovery.check(TENANT, Buffer.buffer("{}"));
+        final DiscoveryFilter discovery = discovery(Map.of());
         final Buffer page = Buffer.buffer("<html>maintenance</html>");
         assertFalse(assertThrows(KeyReadException.class, () -> discovery.check(TENANT, page)).getMessage().contains("<"));
     }

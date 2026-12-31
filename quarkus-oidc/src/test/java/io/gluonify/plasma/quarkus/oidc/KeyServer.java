@@ -81,6 +81,9 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
     /** Answer: a correct one behind more white space than a document may have. */
     static final String HUGE = "huge";
 
+    /** Answer, for a discovery document: a correct one that does not say who its issuer is. */
+    static final String NO_ISSUER = "no-issuer";
+
     /** Before a realm's name: its discovery document instead of its key set. */
     static final String DISCOVERY = "discovery-";
 
@@ -166,7 +169,8 @@ public class KeyServer implements QuarkusTestResourceLifecycleManager {
         }
         else {
             final String realm = base + REALMS_PATH + name;
-            document(exchange, DISCOVERY + name, what -> "{\"issuer\":\"" + realm + "\",\"jwks_uri\":\"" + realm + CERTS_PATH + "\"}");
+            document(exchange, DISCOVERY + name,
+                what -> "{" + (NO_ISSUER.equals(what) ? "" : "\"issuer\":\"" + realm + "\",") + "\"jwks_uri\":\"" + realm + CERTS_PATH + "\"}");
         }
     }
 
