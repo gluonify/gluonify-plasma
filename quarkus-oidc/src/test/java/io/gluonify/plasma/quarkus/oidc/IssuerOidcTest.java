@@ -13,7 +13,6 @@ import java.util.List;
 import java.util.Map;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
 import org.junit.jupiter.api.BeforeEach;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -29,6 +28,9 @@ class IssuerOidcTest {
 
     /** Tenant without an issuer in its configuration. */
     private static final String ANNOUNCED = KeyServer.COLD_REALM + "announced";
+
+    /** Realm of the default tenant, to which the configuration gives another name; it has no issuer either. */
+    private static final String RENAMED = ColdStart.MAIN;
 
     /** Tenant whose configuration names the issuer. */
     private static final String CONFIGURED = KeyServer.COLD_REALM + "configured";
@@ -57,7 +59,7 @@ class IssuerOidcTest {
     private ColdStart client;
 
     /**
-     * Three tenants, one for each way to say which issuer is expected.
+     * A tenant for each way to say which issuer is expected, and the default one under a name of its own.
      *
      * @author David CABILLIC
      */
@@ -67,9 +69,11 @@ class IssuerOidcTest {
         public Map<String, String> getConfigOverrides() {
 
             final Map<String, String> config = new HashMap<>(Map.of("gluonify.oidc.key-refresh-interval", "24H", "quarkus.oidc.auth-server-url",
-                "${gluonify.test.key-server}/realms/main", "quarkus.http.auth.permission.guarded.paths", "/guarded/*",
+                "${gluonify.test.key-server}/realms/" + RENAMED, "quarkus.http.auth.permission.guarded.paths", "/guarded/*",
                 "quarkus.http.auth.permission.guarded.policy", "authenticated", "quarkus.oidc." + CONFIGURED + ".token.issuer", KeyControl.ISSUER,
                 "quarkus.oidc." + UNCHECKED + ".token.issuer", "any"));
+            config.put("quarkus.oidc.tenant-id", "renamed");
+            config.put("quarkus.oidc.token.forced-jwk-refresh-interval", "0.05S");
             for (final String name : List.of(ANNOUNCED, CONFIGURED, UNCHECKED)) {
                 config.put("quarkus.oidc." + name + ".auth-server-url", "${gluonify.test.key-server}/realms/" + name);
                 config.put("quarkus.oidc." + name + ".tenant-paths", "/guarded/" + name);
@@ -97,20 +101,21 @@ class IssuerOidcTest {
         return client.status("guarded/" + tenant, "Bearer " + control.token(KNOWN, LIFETIME, issuer));
     }
 
-    @Test
-    void withoutAConfiguredIssuerADocumentThatNamesNoneIsNoAnswer() {
+    @ParameterizedTest
+    @ValueSource(strings = {ANNOUNCED, RENAMED})
+    void withoutAConfiguredIssuerADocumentThatNamesNoneIsNoAnswer(final String tenant) {
 
-        final String discovery = KeyServer.DISCOVERY + ANNOUNCED;
+        final String discovery = KeyServer.DISCOVERY + tenant;
         final int before = control.publish(discovery, KeyServer.NO_ISSUER);
         KeyControl.await(() -> {
-            assertNotEquals(ACCEPTED, status(ANNOUNCED, "https://stranger"), "a token of any issuer");
+            assertNotEquals(ACCEPTED, status(tenant, "https://stranger"), "a token of any issuer");
             return control.reads(discovery) >= before + 2;
         }, "the document read, and read again");
-        assertEquals(UNAVAILABLE, status(ANNOUNCED, KeyControl.ISSUER));
+        assertEquals(UNAVAILABLE, status(tenant, KeyControl.ISSUER));
 
         control.publish(discovery, KNOWN);
-        KeyControl.await(() -> status(ANNOUNCED, server + "/realms/" + ANNOUNCED) == ACCEPTED, "the issuer announced at last");
-        assertEquals(BAD_TOKEN, status(ANNOUNCED, KeyControl.ISSUER), "another issuer");
+        KeyControl.await(() -> status(tenant, server + "/realms/" + tenant) == ACCEPTED, "the issuer announced at last");
+        assertEquals(BAD_TOKEN, status(tenant, KeyControl.ISSUER), "another issuer");
     }
 
     @ParameterizedTest

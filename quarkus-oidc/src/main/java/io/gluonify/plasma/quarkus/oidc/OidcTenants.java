@@ -32,6 +32,9 @@ final class OidcTenants {
 
     private static final String DEFAULT_PREFIX = "quarkus.oidc";
 
+    /** Another name for the default tenant. Quarkus refuses to start when a named tenant is given one. */
+    private static final String DEFAULT_NAME = DEFAULT_PREFIX + ".tenant-id";
+
     /** {@code quarkus.oidc.<name>.auth-server-url}, the name quoted or not. */
     private static final Pattern NAMED = Pattern.compile("(quarkus\\.oidc\\.(?:\"([^\"]++)\"|([A-Za-z0-9_-]++)))\\.auth-server-url");
 
@@ -87,12 +90,13 @@ final class OidcTenants {
      * nothing here knows its settings.
      *
      * @param config The configuration
-     * @param tenant The tenant's name
+     * @param tenant The tenant's name, as Quarkus gives it to a filter
      * @return True when the configuration gives the tenant's provider and not its issuer
      */
     static boolean announced(final Config config, final String tenant) {
 
-        final String prefix = of(config.getPropertyNames()).get(tenant);
+        final boolean renamed = config.getOptionalValue(DEFAULT_NAME, String.class).filter(tenant::equals).isPresent();
+        final String prefix = renamed ? DEFAULT_PREFIX : of(config.getPropertyNames()).get(tenant);
         return prefix != null && config.getOptionalValue(prefix + AUTH_SERVER, String.class).isPresent()
             && config.getOptionalValue(prefix + ISSUER, String.class).isEmpty();
     }

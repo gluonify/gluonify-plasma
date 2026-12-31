@@ -110,6 +110,16 @@ class KeySetFilterTest {
     }
 
     @Test
+    void theDefaultTenantIsKnownByTheNameItsConfigurationGives() {
+
+        final Buffer body = Buffer.buffer("{}");
+        final DiscoveryFilter renamed = discovery(Map.of(SERVER, CHARM, "quarkus.oidc.tenant-id", "renamed"));
+        assertTrue(assertThrows(KeyReadException.class, () -> renamed.check("renamed", body)).getMessage().contains("renamed"), "the log names the tenant");
+        assertDoesNotThrow(() -> renamed.check("made-by-code", body));
+        assertDoesNotThrow(() -> discovery(Map.of(SERVER, CHARM, ISSUER, CHARM, "quarkus.oidc.tenant-id", "renamed")).check("renamed", body));
+    }
+
+    @Test
     void aDiscoveryDocumentThatNamesItsIssuerIsUsable() {
 
         final DiscoveryFilter unset = discovery(Map.of(SERVER, CHARM));

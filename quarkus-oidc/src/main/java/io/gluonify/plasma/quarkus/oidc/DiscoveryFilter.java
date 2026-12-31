@@ -63,7 +63,7 @@ public class DiscoveryFilter extends ProviderReadFilter {
         final Object issuer = document(body).getValue(ISSUER);
         final boolean named = issuer instanceof final String name && !name.isBlank();
         if (!named && OidcTenants.announced(config, tenant)) {
-            throw new KeyReadException("the provider's discovery document does not name its issuer, nor does the tenant's token.issuer");
+            throw new KeyReadException("the discovery document of the OIDC tenant " + tenant + " does not name its issuer, and token.issuer is not set");
         }
     }
 
