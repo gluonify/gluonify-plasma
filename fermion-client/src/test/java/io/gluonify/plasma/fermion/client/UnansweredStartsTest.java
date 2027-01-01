@@ -65,6 +65,16 @@ class UnansweredStartsTest {
     }
 
     @Test
+    void theAnswerToAPingOfAFormerConnectionSaysNothing() {
+
+        send("s-1");
+        starts.heard(CONNECTION, "other");
+        now.addAndGet(Duration.ofHours(1).toNanos());
+        starts.alive("former");
+        assertEquals(List.of("s-1"), left());
+    }
+
+    @Test
     void timeAloneDoesNotShowThatAStartArrived() {
 
         send("s-1");

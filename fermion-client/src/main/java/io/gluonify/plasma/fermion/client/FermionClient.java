@@ -394,6 +394,7 @@ public class FermionClient {
      * then goes out again. Never for a start fermion answered for before; an answer read after the call is still given to the other callbacks.
      * <p>
      * Called on a thread of its own ({@code fermion-start-unknown}), one batch at a time: it may block and may call this client; whatever it throws is logged.
+     * At the stop {@link #startWorkflow} throws {@link FermionStoppedException} there too.
      * The stop of the application waits at most 5 s for it. Only one: the last replaces the previous, and is not told of what came before it.
      *
      * @param sink the callback, or {@code null} to remove it
@@ -864,11 +865,12 @@ public class FermionClient {
     /**
      * Submits a workflow attached to an existing business transaction. During a disconnection, the {@code Start} is kept in the bounded queue and replayed on
      * reconnection. A return does not say that fermion received it: one whose send failed or timed out, or whose connection ended just after, is named by a
-     * WARN ({@code start-unknown}) and not sent again, since a second one could run the workflow twice. Once the application stops nothing leaves: the
-     * callback of {@link #onWorkflowStartUnknown} says so, or a WARN ({@code start-not-sent}), and this method returns.
+     * WARN ({@code start-unknown}) and not sent again, since a second one could run the workflow twice. Once the application stops nothing leaves, and
+     * this method throws: a start accepted before is told to the callback of {@link #onWorkflowStartUnknown}, one refused is not.
      *
-     * @throws FermionClientException if the client is inactive
+     * @throws FermionClientException if the client is inactive, or the payload cannot be written as JSON
      * @throws FermionQueueFullException if the disconnection lasts and the queue is full
+     * @throws FermionStoppedException if the application has stopped, or stops
      */
     public void startWorkflow(final String workflow, final String correlationId, final String globalTransactionId, final Map<String, Object> payload) {
         startWorkflow(workflow, correlationId, globalTransactionId, payload, null);
@@ -885,9 +887,8 @@ public class FermionClient {
         }
         final WrittenStart start = write(new FermionMsg.Start(workflow, correlationId, globalTransactionId, payload, organization));
         synchronized (lock) {
-            if (closing) {
-                notSent(start);
-                return;
+            if (closing) { // read under the lock: a start accepted before is told of at the stop, which takes the lock after it
+                throw new FermionStoppedException(workflow);
             }
             final WebSocketClientConnection current = connection.get();
             if (pending.isEmpty() && current != null && current.isOpen() && !current.id().equals(doubted)) {
@@ -904,14 +905,6 @@ public class FermionClient {
             }
             pending.addLast(start);
             Log.infov("fermion-client=queued correlationId={0} pending={1}", correlationId, pending.size());
-        }
-    }
-
-    /** A start submitted once the application stops: nothing leaves any more. */
-    private void notSent(final WrittenStart start) {
-
-        if (!startReports.tellStopped(start.id())) {
-            Log.warnv("fermion-client=start-not-sent correlationId={0}: submitted after the stop of the client, submit it again after the restart", start.correlationId());
         }
     }
 

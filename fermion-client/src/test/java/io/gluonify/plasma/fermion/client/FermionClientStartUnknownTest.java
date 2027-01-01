@@ -3,8 +3,11 @@ package io.gluonify.plasma.fermion.client;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import io.gluonify.plasma.fermion.FermionMsg;
 import java.time.Duration;
@@ -13,6 +16,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
@@ -434,28 +439,68 @@ class FermionClientStartUnknownTest {
     }
 
     @Test
-    void aStartSubmittedAfterTheStopIsToldOrNamed() {
+    void aStartSubmittedAfterTheStopIsRefusedByAnExceptionAlone() {
 
+        connect("open");
         try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
             client.onStop(null);
-            start("s-1");
-            assertEquals(1, warnings.with("start-not-sent correlationId=s-1:").size(), "nobody is told any more");
+            final FermionStoppedException refused = assertThrows(FermionStoppedException.class, () -> start("s-1"));
+            assertTrue(refused.getMessage().contains("workflow w was not sent"), refused.getMessage());
+            assertEquals(0, warnings.with("s-1").size(), "the caller has the exception");
         }
         assertEquals(0, client.pendingCount());
+        assertEquals(List.of(), toldInAll());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void aCallbackThatSubmitsAgainAtTheStopGetsTheException(final boolean onAnotherThread) {
+
+        final List<Throwable> refused = new CopyOnWriteArrayList<>();
+        client.onWorkflowStartUnknown((ids, mayHaveStarted) -> {
+            told.add(ids + "=" + mayHaveStarted);
+            final FutureTask<Void> again = new FutureTask<>(() -> ids.forEach(this::start), null);
+            if (onAnotherThread) {
+                Thread.ofVirtual().start(again);
+            }
+            else {
+                again.run();
+            }
+            Waits.until("submitted again", again::isDone, LONG);
+            refused.add(again.exceptionNow());
+        });
+        start("s-1");
+        start("s-2");
+        assertEquals(List.of("[s-1, s-2]=false"), toldInAll(), "told once, and nothing for the call that was refused");
+        assertInstanceOf(FermionStoppedException.class, refused.getFirst());
     }
 
     @Test
-    void aCallbackThatSubmitsAgainAtTheStopIsToldOnceMoreAndNotForEver() {
+    void aStartThatMeetsTheStopIsEitherToldOrRefused() throws InterruptedException {
 
-        client.onWorkflowStartUnknown((ids, mayHaveStarted) -> {
-            told.add(ids + "=" + mayHaveStarted);
-            ids.forEach(this::start);
-        });
-        start("s-1");
-        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
-            assertEquals(List.of("[s-1]=false", "[s-1]=false"), toldInAll());
-            assertEquals(1, warnings.with("start-not-sent correlationId=s-1:").size());
+        client.onWorkflowStartUnknown((ids, mayHaveStarted) -> told.addAll(ids));
+        connect("open");
+        final List<String> accepted = new CopyOnWriteArrayList<>();
+        final AtomicInteger refused = new AtomicInteger();
+        final List<Thread> senders = IntStream.range(0, 4).mapToObj(sender -> Thread.ofPlatform().start(() -> {
+            try {
+                for (int i = 0; i < 2_000; i++) {
+                    final String id = sender + "-" + i;
+                    start(id);
+                    accepted.add(id);
+                }
+            }
+            catch (final FermionStoppedException _) {
+                refused.incrementAndGet();
+            }
+        })).toList();
+        Waits.until("the starts go out", () -> accepted.size() > 20, LONG);
+        final List<String> all = toldInAll();
+        for (final Thread sender : senders) {
+            sender.join();
         }
+        assertEquals(senders.size(), refused.get(), "each was still submitting");
+        assertEquals(accepted.stream().sorted().toList(), all.stream().sorted().toList());
     }
 
     @Test

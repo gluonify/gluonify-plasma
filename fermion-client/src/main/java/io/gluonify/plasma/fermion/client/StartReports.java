@@ -35,9 +35,6 @@ final class StartReports {
     /** Calls the application, {@code null} when there is nothing to tell. */
     private Thread caller;
 
-    /** The batch being told is a start submitted after the stop. */
-    private boolean answersStopped;
-
     private boolean closed;
 
     /**
@@ -46,10 +43,9 @@ final class StartReports {
      * @param callback       the application's callback
      * @param ids            the {@code correlationId}s
      * @param mayHaveStarted whether fermion may have received them
-     * @param stopped        whether it was submitted after the stop
      * @author David CABILLIC
      */
-    private record Batch(BiConsumer<List<String>, Boolean> callback, List<String> ids, boolean mayHaveStarted, boolean stopped) {
+    private record Batch(BiConsumer<List<String>, Boolean> callback, List<String> ids, boolean mayHaveStarted) {
     }
 
     /**
@@ -70,41 +66,24 @@ final class StartReports {
      */
     void tell(final List<WrittenStart.Id> starts, final boolean mayHaveStarted) {
 
-        tell(starts, mayHaveStarted, false);
-    }
-
-    /**
-     * Tells that a start submitted after the stop did not start. Not when the callback submits it in answer to such a call: it would go on for ever.
-     *
-     * @param start the start
-     * @return whether the application is told
-     */
-    boolean tellStopped(final WrittenStart.Id start) {
-
-        return tell(List.of(start), false, true);
-    }
-
-    private boolean tell(final List<WrittenStart.Id> starts, final boolean mayHaveStarted, final boolean stopped) {
-
         final BiConsumer<List<String>, Boolean> callback = sink.get();
         if (callback == null) {
-            return false;
+            return;
         }
         lock.lock();
         try {
-            if (closed || stopped && answersStopped && Thread.currentThread().equals(caller)) {
-                return false;
+            if (closed) {
+                return;
             }
             final List<String> ids = starts.stream().filter(WrittenStart.Id::toTell).map(WrittenStart.Id::correlationId).distinct().toList();
             if (ids.isEmpty()) {
-                return false;
+                return;
             }
-            batches.addLast(new Batch(callback, ids, mayHaveStarted, stopped));
+            batches.addLast(new Batch(callback, ids, mayHaveStarted));
             if (caller == null) {
                 caller = Thread.ofVirtual().name(THREAD).unstarted(this::tellAll);
                 caller.start();
             }
-            return true;
         }
         finally {
             lock.unlock();
@@ -135,7 +114,7 @@ final class StartReports {
         lock.lock();
         try {
             final Batch batch = batches.pollFirst();
-            answersStopped = batch != null && batch.stopped();
+            Thread.interrupted(); // left set by the call before; under the lock, so never the one of close, which leaves no batch
             if (batch == null) {
                 caller = null;
                 idle.signalAll();
@@ -148,8 +127,7 @@ final class StartReports {
     }
 
     /**
-     * Waits for the calls, those the callback itself causes included, then tells nothing more. Past the bound the one that runs is interrupted and a WARN names
-     * the starts of the others.
+     * Waits for the calls, then tells nothing more. Past the bound the one that runs is interrupted and a WARN names the starts of the others.
      *
      * @param limit the bound, for all of them
      */

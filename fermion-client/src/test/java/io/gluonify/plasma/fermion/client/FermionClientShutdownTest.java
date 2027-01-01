@@ -2,6 +2,7 @@ package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import io.gluonify.plasma.fermion.FermionMsg;
 import io.quarkus.runtime.ShutdownEvent;
@@ -62,8 +63,9 @@ class FermionClientShutdownTest {
 
         assertFalse(client.isConnected());
         Waits.until("the server sees the channel closed", () -> !nodeOpen(), Duration.ofSeconds(10));
-        client.startWorkflow("order-flow", "late", Map.of());
-        assertEquals(0, client.pendingCount(), "named by a WARN, not kept");
+        final Map<String, Object> payload = Map.of();
+        assertThrows(FermionStoppedException.class, () -> client.startWorkflow("order-flow", "late", payload));
+        assertEquals(0, client.pendingCount(), "not kept");
         Waits.holds("no reconnection over several reconnect intervals (1 s)", () -> sessions == FakeFermionServer.sessions && !nodeOpen(),
                 Duration.ofMillis(2500));
         assertFalse(nodeSentAStart(), "nothing leaves any more");
