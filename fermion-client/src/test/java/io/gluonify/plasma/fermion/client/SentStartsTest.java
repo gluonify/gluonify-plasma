@@ -106,6 +106,8 @@ class SentStartsTest {
         assertEquals(1, starts.idsInDoubt());
         final SentStarts.Sent sent = starts.take("c-1");
         assertEquals(new SentStarts.Named(1, "s-last"), sent.unknown());
+        assertEquals(List.of("s-last"), sent.unknownIds().stream().map(WrittenStart.Id::correlationId).toList());
+        assertEquals(SentStarts.DOUBTFUL, sent.beyondIds().size());
         assertEquals(count, sent.outlived().count(), "those whose id is no longer kept too");
         assertTrue(sent.outlived().names().startsWith("s-52, s-53, "));
         assertTrue(sent.outlived().names().endsWith(", s-151 and " + (count - SentStarts.NAMED) + " more"));
