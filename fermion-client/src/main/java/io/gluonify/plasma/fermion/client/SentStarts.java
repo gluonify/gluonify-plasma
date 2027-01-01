@@ -21,7 +21,7 @@ final class SentStarts {
     static final long KEPT_BYTES = 16L << 20;
 
     /** Bound on the ids kept of the starts in doubt: past it the oldest are only counted. */
-    static final int DOUBTFUL = 10_000;
+    static final int DOUBTFUL = 1_000;
 
     /** How many starts were sent since the client started: the rank of the last one. */
     private long rank;
@@ -38,6 +38,13 @@ final class SentStarts {
      * @author David CABILLIC
      */
     record Named(int count, String names) {
+
+        static Named of(final List<String> ids) {
+
+            final Names names = new Names();
+            ids.forEach(names::add);
+            return names.named();
+        }
     }
 
     /** Names being gathered: the first ones, and how many in all. */
@@ -69,11 +76,11 @@ final class SentStarts {
     /**
      * A start no ping sent after it was answered for yet.
      *
-     * @param id   its instance
-     * @param rank its rank among those sent
+     * @param correlationId its instance
+     * @param rank          its rank among those sent
      * @author David CABILLIC
      */
-    private record Doubtful(WrittenStart.Id id, long rank) {
+    private record Doubtful(String correlationId, long rank) {
     }
 
     /**
@@ -89,7 +96,7 @@ final class SentStarts {
 
         private final Names notKept = new Names();
 
-        /** The first of those not kept, {@link #DOUBTFUL} at most. */
+        /** The first of those not kept, for the application. */
         private final List<WrittenStart.Id> notKeptIds = new ArrayList<>();
 
         private final Deque<Doubtful> doubtful = new ArrayDeque<>();
@@ -119,16 +126,16 @@ final class SentStarts {
             }
             else {
                 notKept.add(start.correlationId());
-                if (notKeptIds.size() < DOUBTFUL) {
+                if (notKeptIds.size() < UnansweredStarts.LIMIT) {
                     notKeptIds.add(start.id());
                 }
             }
         }
 
-        private void doubt(final WrittenStart.Id id, final long itsRank) {
+        private void doubt(final String correlationId, final long itsRank) {
 
             last = itsRank;
-            doubtful.addLast(new Doubtful(id, itsRank));
+            doubtful.addLast(new Doubtful(correlationId, itsRank));
             if (doubtful.size() > DOUBTFUL) {
                 doubtful.removeFirst();
             }
@@ -141,7 +148,7 @@ final class SentStarts {
             }
             final int before = old.count;
             while (!doubtful.isEmpty() && doubtful.peekFirst().rank() <= upTo) {
-                old.add(doubtful.removeFirst().id().correlationId());
+                old.add(doubtful.removeFirst().correlationId());
             }
             old.count = before + (int) (upTo - answered);
             answered = upTo;
@@ -172,7 +179,7 @@ final class SentStarts {
             return notKept.named();
         }
 
-        /** Their ids, {@link #DOUBTFUL} at most. */
+        /** Their ids, the first {@link UnansweredStarts#LIMIT}. */
         List<WrittenStart.Id> beyondIds() {
 
             return notKeptIds;
@@ -182,15 +189,9 @@ final class SentStarts {
         Named unknown() {
 
             final Names names = new Names();
-            doubtful.forEach(start -> names.add(start.id().correlationId()));
+            doubtful.forEach(start -> names.add(start.correlationId()));
             names.count = (int) (last - answered);
             return names.named();
-        }
-
-        /** Their ids, the last {@link #DOUBTFUL}. */
-        List<WrittenStart.Id> unknownIds() {
-
-            return doubtful.stream().map(Doubtful::id).toList();
         }
 
         /** Those not named yet a ping sent after them was answered for: their connection still worked, so they probably arrived. */
@@ -214,16 +215,6 @@ final class SentStarts {
     }
 
     /**
-     * No other connection will open.
-     *
-     * @return the names of the starts of the last one
-     */
-    synchronized Sent stopped() {
-
-        return current.told();
-    }
-
-    /**
      * A start was sent on the connection held now.
      *
      * @param start the start
@@ -233,7 +224,7 @@ final class SentStarts {
 
         rank++;
         current.keep(start, bound);
-        current.doubt(start.id(), rank);
+        current.doubt(start.correlationId(), rank);
     }
 
     /**

@@ -1,6 +1,7 @@
 package io.gluonify.plasma.fermion.client;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTimeout;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -45,7 +46,7 @@ class StartReportsTest {
         reports.tell(ids("s-2", "s-3"), true);
         try (CapturedWarnings warnings = new CapturedWarnings(StartReports.class)) {
             assertTimeout(Duration.ofSeconds(10), () -> reports.close(SHORT));
-            assertEquals(1, warnings.with("start-unknown-sink batches=1 not told").size());
+            assertEquals(1, warnings.with("start-unknown-sink batches=1 not told correlationIds=s-2, s-3:").size());
         }
         Waits.until("the call is interrupted", () -> interrupted.getCount() == 0, Duration.ofSeconds(10));
     }
@@ -56,8 +57,18 @@ class StartReportsTest {
         reports.to((ids, mayHaveStarted) -> told.addAll(ids));
         reports.close(SHORT);
         reports.tell(ids("s-1"), true);
+        assertFalse(reports.tellStopped(new WrittenStart.Id("s-2")));
         reports.close(SHORT);
         assertEquals(List.of(), told);
+    }
+
+    @Test
+    void anInstanceIsInABatchOnce() {
+
+        reports.to((ids, mayHaveStarted) -> told.addAll(ids));
+        reports.tell(ids("s-1", "s-2", "s-1"), true);
+        reports.close(Duration.ofSeconds(10));
+        assertEquals(List.of("s-1", "s-2"), told);
     }
 
     @Test

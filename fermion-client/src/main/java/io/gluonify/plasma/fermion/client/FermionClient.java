@@ -25,12 +25,14 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 import org.eclipse.microprofile.config.ConfigProvider;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.ObjectMapper;
@@ -102,6 +104,10 @@ public class FermionClient {
     private final AtomicReference<Consumer<FermionMsg.Error>> errorMessageSink = new AtomicReference<>();
     private final AtomicReference<Consumer<FermionMsg.Done>> doneMessageSink = new AtomicReference<>();
     private final StartReports startReports = new StartReports();
+    /** The starts to tell the application of when the connection ends (its own lock). */
+    private final UnansweredStarts unanswered;
+    /** How long fermion's last frame, which says how it ends the connection, may be read after the close. */
+    Duration lastWord = Duration.ofSeconds(1);
     private final AtomicInteger connectorsCreated = new AtomicInteger();
     private final AtomicReference<Optional<String>> resolvedUrl = new AtomicReference<>();
     private final Object matrixLock = new Object();
@@ -125,6 +131,7 @@ public class FermionClient {
     FermionClient(final LongSupplier clock) {
 
         outbox = new ResultOutbox(() -> config, () -> mapper, clock);
+        unanswered = new UnansweredStarts(clock);
     }
 
     /** Active client: enabled and fermion URL known (configured, or resolved by {@code GluonifyServices}). */
@@ -256,11 +263,25 @@ public class FermionClient {
         else {
             outbox.accepted(from.id());
             starts.heard(from.id());
+            unanswered.heard(from.id(), instanceOf(msg));
         }
+    }
+
+    /** The execution a frame of fermion is about, {@code null} for none. */
+    private static String instanceOf(final FermionMsg msg) {
+
+        return switch (msg) {
+            case final FermionMsg.Command command -> command.correlationId();
+            case final FermionMsg.Cancel cancel -> cancel.correlationId();
+            case final FermionMsg.Done done -> done.correlationId();
+            case final FermionMsg.Error error -> error.correlationId();
+            default -> null;
+        };
     }
 
     private void ended(final WebSocketClientConnection from, final Ending ending) {
 
+        unanswered.closed(from.id());
         if (outbox.ended(from.id(), ending)) {
             Log.warnv("fermion-client=connection-ended node={0} ending={1}: closed, tried again at the reconnect interval", identity.id(), ending);
             closeQuietly(from); // before taking the lock, as in end
@@ -275,23 +296,32 @@ public class FermionClient {
     private void settle(final WebSocketClientConnection ended, final Ending ending) {
 
         final SentStarts.Sent sent = starts.take(ended.id());
+        final List<WrittenStart.Id> inDoubt = unanswered.take(ended.id());
         if (ending == Ending.REFUSED) {
-            sent.starts().reversed().forEach(pending::addFirst);
+            // one the application was told of belongs to it: it may have submitted it again
+            sent.starts().reversed().stream().filter(start -> !start.id().isTold()).forEach(pending::addFirst);
             final SentStarts.Named lost = sent.beyond();
             if (lost.count() > 0) {
                 Log.warnv("fermion-client=starts-lost count={0} correlationIds={1}: their connection was refused, so fermion did not start them, and they"
                         + " were past queue-size or the 16 MiB kept: submit them again", lost.count(), lost.names());
-                startReports.tell(sent.beyondIds(), false);
+                startReports.tell(without(sent.beyondIds(), pending.stream().map(WrittenStart::id).toList()), false);
             }
             return;
         }
+        startReports.tell(inDoubt, true);
         name(sent, "ended");
     }
 
-    private void name(final SentStarts.Sent sent, final String how) {
+    /** These starts without those of an instance the others name: the application reads one answer for each. */
+    private static List<WrittenStart.Id> without(final List<WrittenStart.Id> starts, final List<WrittenStart.Id> others) {
+
+        final Set<String> named = others.stream().map(WrittenStart.Id::correlationId).collect(Collectors.toSet());
+        return starts.stream().filter(start -> !named.contains(start.correlationId())).toList();
+    }
+
+    private static void name(final SentStarts.Sent sent, final String how) {
 
         unknown(sent.unknown(), how);
-        startReports.tell(sent.unknownIds(), true);
         final SentStarts.Named old = sent.outlived();
         if (old.count() > 0) {
             Log.infov("fermion-client=start-unconfirmed count={0} correlationIds={1}: their connection {2}, but it had answered a ping sent after them: fermion"
@@ -354,14 +384,17 @@ public class FermionClient {
     }
 
     /**
-     * Callback invoked with the {@code correlationId}s of the starts this client gave up without knowing what became of them, and whether fermion may have
-     * started them. {@code true}: their connection ended or their send failed before fermion said anything; look for their executions before submitting them
-     * again. {@code false}: fermion did not start them (it refused their connection and they were too many to be kept, or the application stops while they
-     * wait); they can be submitted again.
+     * Callback invoked with the {@code correlationId}s of the starts this client gave up without an answer, and whether fermion may have started them.
+     * {@code true}: their connection ended, or the application stops, before fermion answered; look for their executions, and submit again those that have
+     * none. {@code false}: fermion did not start them (it refused their connection and they were too many to be kept, or the application stops while they wait);
+     * they can be submitted again, after the restart when it stops.
      * <p>
-     * One call for each batch, and at most one for each {@link #startWorkflow} that returned; never for a start fermion answered, with an error for instance.
-     * Called on a thread of its own ({@code fermion-start-unknown}), one batch at a time: it may block and may call this client; whatever exception it throws
-     * is logged. The stop of the application waits at most 5 s for it. Only one: the last replaces the previous, and is not told of what came before it.
+     * Once told of, a start is never sent again by this client, and at most one call names it for each {@link #startWorkflow}. So none comes while the client may
+     * still deliver it: one whose send failed is told when its connection ends, and not at all when fermion says that it had refused that connection, since it
+     * then goes out again. Never for a start fermion answered for before; an answer read after the call is still given to the other callbacks.
+     * <p>
+     * Called on a thread of its own ({@code fermion-start-unknown}), one batch at a time: it may block and may call this client; whatever it throws is logged.
+     * The stop of the application waits at most 5 s for it. Only one: the last replaces the previous, and is not told of what came before it.
      *
      * @param sink the callback, or {@code null} to remove it
      */
@@ -437,16 +470,12 @@ public class FermionClient {
      */
     void onStop(@Observes final ShutdownEvent event) {
 
-        final boolean cut = !isConnected(); // one that works is closed in order: what was sent on it arrives
         closing = true;
         // Closed before taking the lock: a send stalled under it then fails at once and frees its holder.
         closeQuietly(connection.getAndSet(null));
         synchronized (lock) {
             closeQuietly(connection.getAndSet(null)); // opened by an attempt that held the lock meanwhile
-            if (cut) {
-                startReports.tell(starts.stopped().unknownIds(), true);
-            }
-            startReports.tell(pending.stream().map(WrittenStart::id).toList(), false);
+            tellAtStop();
             if (!pending.isEmpty()) {
                 Log.warnv("fermion-client=shutdown node={0} pending={1} not submitted", identity.id(), pending.size());
             }
@@ -457,6 +486,18 @@ public class FermionClient {
             Log.warnv("fermion-client=shutdown node={0} results={1} not delivered", identity.id(), waiting);
         }
         startReports.close(STOP_REPORTS); // outside the lock: the callback may call this client
+    }
+
+    /** Nothing says that what was sent on the connection the stop closes has arrived; what waits will not leave. Under the client's lock. */
+    private void tellAtStop() {
+
+        final List<WrittenStart.Id> inDoubt = unanswered.stopped();
+        if (!inDoubt.isEmpty()) {
+            final SentStarts.Named named = SentStarts.Named.of(inDoubt.stream().map(WrittenStart.Id::correlationId).toList());
+            Log.infov("fermion-client=shutdown node={0} starts={1} sent, not confirmed correlationIds={2}", identity.id(), named.count(), named.names());
+        }
+        startReports.tell(inDoubt, true);
+        startReports.tell(without(pending.stream().map(WrittenStart::id).toList(), inDoubt), false);
     }
 
     private void closeQuietly(final WebSocketClientConnection current) {
@@ -508,6 +549,7 @@ public class FermionClient {
      */
     void answered(final WebSocketClientConnection from, final Buffer payload) {
 
+        unanswered.alive(from.id());
         if (payload.length() == Long.BYTES) {
             starts.answered(from.id(), payload.getLong(0));
         }
@@ -530,10 +572,30 @@ public class FermionClient {
         if (closing) {
             return;
         }
+        if (closed != null && unanswered.closed(closed.id())) {
+            Thread.ofVirtual().name("fermion-last-word").start(() -> settleCut(closed.id()));
+        }
         final WebSocketClientConnection current = connection.get();
         if (current != null && closed != null && current.id().equals(closed.id())) {
             connection.compareAndSet(current, null);
             Log.infov("fermion-client=connection-lost node={0}", identity.id());
+        }
+    }
+
+    /**
+     * Tells the application of the starts of a connection that closed, once fermion's last frame had the time to be read: when it says that the connection was
+     * refused, they go out again instead. Nothing when that frame, the next connection or the stop came first.
+     */
+    private void settleCut(final String closed) {
+
+        try {
+            Thread.sleep(lastWord);
+        }
+        catch (final InterruptedException _) {
+            Thread.currentThread().interrupt();
+        }
+        synchronized (lock) {
+            startReports.tell(unanswered.take(closed), true);
         }
     }
 
@@ -566,6 +628,7 @@ public class FermionClient {
                 }
                 final WebSocketClientConnection opened = connector.connect().await().atMost(CONNECT_TIMEOUT);
                 outbox.opened(opened.id());
+                startReports.tell(unanswered.opened(opened.id()), true);
                 name(starts.opened(opened.id()), "was cut");
                 send(opened, mapper.writeValueAsString(new FermionMsg.Auth(token)));
                 send(opened, mapper.writeValueAsString(hello()));
@@ -621,19 +684,21 @@ public class FermionClient {
     private void submit(final WebSocketClientConnection target, final WrittenStart start) {
 
         final boolean open = target.isOpen();
+        final UnansweredStarts.Entry entry = unanswered.sending(start.id());
         try {
             send(target, start.frame());
         }
         catch (final RuntimeException e) {
             if (!open) {
+                unanswered.neverLeft(entry);
                 throw e;
             }
             doubted = target.id();
             starts.doubted(start, config.queueSize());
             unknown(new SentStarts.Named(1, start.correlationId()), "failed its send (" + e + ")");
-            startReports.tell(List.of(start.id()), true);
             return;
         }
+        unanswered.sent(entry);
         starts.sent(start, config.queueSize());
     }
 
@@ -799,7 +864,8 @@ public class FermionClient {
     /**
      * Submits a workflow attached to an existing business transaction. During a disconnection, the {@code Start} is kept in the bounded queue and replayed on
      * reconnection. A return does not say that fermion received it: one whose send failed or timed out, or whose connection ended just after, is named by a
-     * WARN ({@code start-unknown}) and not sent again, since a second one could run the workflow twice.
+     * WARN ({@code start-unknown}) and not sent again, since a second one could run the workflow twice. Once the application stops nothing leaves: the
+     * callback of {@link #onWorkflowStartUnknown} says so, or a WARN ({@code start-not-sent}), and this method returns.
      *
      * @throws FermionClientException if the client is inactive
      * @throws FermionQueueFullException if the disconnection lasts and the queue is full
@@ -819,6 +885,10 @@ public class FermionClient {
         }
         final WrittenStart start = write(new FermionMsg.Start(workflow, correlationId, globalTransactionId, payload, organization));
         synchronized (lock) {
+            if (closing) {
+                notSent(start);
+                return;
+            }
             final WebSocketClientConnection current = connection.get();
             if (pending.isEmpty() && current != null && current.isOpen() && !current.id().equals(doubted)) {
                 try {
@@ -834,6 +904,14 @@ public class FermionClient {
             }
             pending.addLast(start);
             Log.infov("fermion-client=queued correlationId={0} pending={1}", correlationId, pending.size());
+        }
+    }
+
+    /** A start submitted once the application stops: nothing leaves any more. */
+    private void notSent(final WrittenStart start) {
+
+        if (!startReports.tellStopped(start.id())) {
+            Log.warnv("fermion-client=start-not-sent correlationId={0}: submitted after the stop of the client, submit it again after the restart", start.correlationId());
         }
     }
 

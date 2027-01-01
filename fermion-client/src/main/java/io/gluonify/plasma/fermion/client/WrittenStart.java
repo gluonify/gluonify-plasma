@@ -54,6 +54,12 @@ record WrittenStart(Id id, String workflow, String frame, long size) {
             return correlationId;
         }
 
+        /** Whether the application was told of it: it then decides, and the client does not send it again. */
+        boolean isTold() {
+
+            return told.get();
+        }
+
         /** Whether the application is to be told of it: true once, never without an instance to name. */
         boolean toTell() {
 

@@ -13,6 +13,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
@@ -40,7 +41,10 @@ class FermionClientStartUnknownTest {
 
     private final PlainFermionFixtures.Link[] next = new PlainFermionFixtures.Link[1];
 
-    private final FermionClient client = PlainFermionFixtures.client(Map.of("url", Optional.of("ws://localhost:1")), next, new CopyOnWriteArrayList<>(), mapper, () -> "tok");
+    private final AtomicLong now = new AtomicLong();
+
+    private final FermionClient client = PlainFermionFixtures.wired(new FermionClient(now::get), Map.of("url", Optional.of("ws://localhost:1")), next,
+            new CopyOnWriteArrayList<>(), mapper, () -> "tok");
 
     private final FermionClientEndpoint endpoint = new FermionClientEndpoint();
 
@@ -51,6 +55,7 @@ class FermionClientStartUnknownTest {
 
         endpoint.client = client;
         endpoint.mapper = mapper;
+        client.lastWord = Duration.ZERO;
         client.onWorkflowStartUnknown((ids, mayHaveStarted) -> told.add(ids + "=" + mayHaveStarted));
     }
 
@@ -83,6 +88,17 @@ class FermionClientStartUnknownTest {
         hear(link, new FermionMsg.Error(null, "the connection ends", null, code));
     }
 
+    private void answered(final PlainFermionFixtures.Link link, final String... ids) {
+
+        List.of(ids).forEach(id -> hear(link, new FermionMsg.Done(id, null, "w", Map.of())));
+    }
+
+    private List<String> starts(final PlainFermionFixtures.Link link) {
+
+        return link.sent.stream().map(frame -> mapper.readValue(frame, FermionMsg.class)).filter(FermionMsg.Start.class::isInstance)
+                .map(frame -> ((FermionMsg.Start) frame).correlationId()).toList();
+    }
+
     private static void failing(final PlainFermionFixtures.Link link) {
 
         link.onSend = frame -> {
@@ -113,39 +129,167 @@ class FermionClientStartUnknownTest {
     }
 
     @Test
-    void theStartsOfAConnectionCutWithoutAWordAreToldOnceWhenTheNextOneOpens() {
+    void theStartsOfAConnectionCutAreToldThoughNoOtherOpens() {
 
         final PlainFermionFixtures.Link link = connect("cut");
         start("s-1");
         lose(link);
+        Waits.until("told at the cut", () -> !told.isEmpty(), LONG);
+        next[0] = null;
+        client.reconnect();
         connect("next");
         end(link, ENDED);
         assertEquals(List.of("[s-1]=true"), toldInAll());
     }
 
     @Test
-    void aStartWhoseSendFailedIsToldOnce() {
+    void theStartsOfAConnectionWhosePingFailsAreToldToo() {
+
+        final PlainFermionFixtures.Link link = connect("dead");
+        start("s-1");
+        link.pingFails = true;
+        next[0] = null;
+        client.reconnect();
+        Waits.until("no close callback came", () -> !told.isEmpty(), LONG);
+        assertEquals(List.of("[s-1]=true"), toldInAll());
+    }
+
+    @Test
+    void theNextConnectionDoesNotWaitForTheLastWordOfTheFormer() {
+
+        client.lastWord = Duration.ofHours(1);
+        final PlainFermionFixtures.Link link = connect("cut");
+        start("s-1");
+        lose(link);
+        connect("next");
+        Waits.until("told", () -> !told.isEmpty(), LONG);
+        assertEquals(List.of("[s-1]=true"), toldInAll());
+    }
+
+    @Test
+    void aRefusalReadJustAfterTheCloseSendsTheStartsAgainAndTellsNothing() {
+
+        client.lastWord = Duration.ofHours(1);
+        final PlainFermionFixtures.Link link = connect("refused");
+        start("s-1");
+        lose(link);
+        end(link, REFUSED);
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(List.of("s-1"), starts(after));
+        hear(after, new FermionMsg.Done("s-1", null, "w", Map.of()));
+        assertEquals(List.of(), toldInAll());
+    }
+
+    @Test
+    void aStartWhoseSendFailedIsToldWhenItsConnectionEndsNotBefore() {
 
         final PlainFermionFixtures.Link link = connect("slow");
         failing(link);
         start("s-1");
+        link.onSend = frame -> { };
+        client.reconnect();
+        hear(link, new FermionMsg.Error("c-other", "unknown workflow"));
+        now.addAndGet(Duration.ofHours(1).toNanos());
+        hear(link, new FermionMsg.Error("c-other", "unknown workflow"));
+        final List<String> before = List.copyOf(told);
         end(link, ENDED);
         connect("next");
         assertEquals(List.of("[s-1]=true"), toldInAll());
+        assertEquals(List.of(), before, "the connection may still deliver it");
     }
 
     @Test
-    void aStartToldThenSentAgainAfterARefusalIsNotToldTwice() {
+    void aStartWhoseSendFailedIsNotToldOnceFermionAnswersForIt() {
 
+        final PlainFermionFixtures.Link link = connect("slow");
+        failing(link);
+        start("s-1");
+        hear(link, new FermionMsg.Error("c-other", "unknown workflow"));
+        hear(link, new FermionMsg.Done("s-1", null, "w", Map.of()));
+        end(link, ENDED);
+        assertEquals(List.of(), toldInAll());
+    }
+
+    @Test
+    void aStartWhoseSendFailedThenRefusedGoesOutAgainOnce() {
+
+        client.onWorkflowStartUnknown((ids, mayHaveStarted) -> ids.forEach(this::start));
         final PlainFermionFixtures.Link refused = connect("refused");
         failing(refused);
         start("s-1");
         end(refused, REFUSED);
-        final PlainFermionFixtures.Link cut = connect("cut");
+        final PlainFermionFixtures.Link after = connect("next");
+        assertEquals(List.of("s-1"), starts(after), "by the client, not by the application as well");
+        hear(after, new FermionMsg.Done("s-1", null, "w", Map.of()));
+        toldInAll();
+        assertEquals(List.of("s-1"), starts(after));
+    }
+
+    @Test
+    void aStartWhoseSendFailedThenRefusedPastTheBoundsDidNotStart() {
+
+        final PlainFermionFixtures.Link refused = connect("refused");
+        start("s-1");
         start("s-2");
-        lose(cut);
+        failing(refused);
+        start("s-3");
+        end(refused, REFUSED);
+        answered(connect("next"), "s-1", "s-2");
+        assertEquals(List.of("[s-3]=false"), toldInAll());
+    }
+
+    @Test
+    void aStartToldIsNotSentAgainByARefusalReadLate() {
+
+        final PlainFermionFixtures.Link link = connect("cut");
+        start("s-1");
+        lose(link);
+        Waits.until("told", () -> !told.isEmpty(), LONG);
+        final PlainFermionFixtures.Link after = connect("next");
+        start("s-1");
+        end(link, REFUSED);
+        client.reconnect();
+        assertEquals(List.of("s-1"), starts(after), "the copy of the application only");
+    }
+
+    @Test
+    void aStartSentJustBeforeAFrameAboutAnotherIsToldWhenTheConnectionEnds() {
+
+        for (final String code : List.of(ENDED, "cut")) {
+            final PlainFermionFixtures.Link link = connect("with-" + code);
+            start("old-" + code);
+            now.addAndGet(Duration.ofSeconds(55).toNanos());
+            start("new-" + code);
+            start("answered-" + code);
+            hear(link, new FermionMsg.Error("c-other", "unknown workflow"));
+            hear(link, new FermionMsg.Error("answered-" + code, "unknown workflow"));
+            now.addAndGet(Duration.ofSeconds(54).toNanos());
+            client.reconnect();
+            link.pings.forEach(ping -> endpoint.onPong(ping, link.connection()));
+            if (ENDED.equals(code)) {
+                end(link, code);
+            }
+            else {
+                now.addAndGet(Duration.ofHours(1).toNanos());
+                client.reconnect();
+                lose(link);
+            }
+        }
         connect("next");
-        assertEquals(List.of("[s-1]=true", "[s-2]=true"), toldInAll());
+        assertEquals(List.of("[new-CONNECTION_ENDED]=true", "[new-cut]=true"), toldInAll(), "a dead network is noticed late");
+    }
+
+    @Test
+    void aStartTheConnectionOutlivedIsNotToldOnceFermionSpoke() {
+
+        final PlainFermionFixtures.Link link = connect("works");
+        start("s-1");
+        hear(link, new FermionMsg.Error("c-other", "unknown workflow"));
+        now.addAndGet(Duration.ofSeconds(55).toNanos());
+        client.reconnect();
+        link.pings.forEach(ping -> endpoint.onPong(ping, link.connection()));
+        end(link, ENDED);
+        assertEquals(List.of(), toldInAll());
     }
 
     @Test
@@ -165,20 +309,21 @@ class FermionClientStartUnknownTest {
         final PlainFermionFixtures.Link link = connect("refused");
         IntStream.rangeClosed(1, 4).forEach(i -> start("s-" + i));
         end(link, REFUSED);
-        connect("next");
+        answered(connect("next"), "s-1", "s-2");
         assertEquals(List.of("[s-3, s-4]=false"), toldInAll(), "queue-size of them are kept");
     }
 
     @Test
-    void theStartsARefusalReadLateLosesWereToldAlready() {
+    void anInstanceThatGoesOutAgainIsNotSaidNotStarted() {
 
         final PlainFermionFixtures.Link link = connect("refused");
-        IntStream.rangeClosed(1, 3).forEach(i -> start("s-" + i));
-        lose(link);
-        connect("next");
+        start("s-1");
+        start("s-2");
+        start("s-1");
+        start("s-3");
         end(link, REFUSED);
-        client.reconnect();
-        assertEquals(List.of("[s-1, s-2, s-3]=true"), toldInAll());
+        answered(connect("next"), "s-1", "s-2");
+        assertEquals(List.of("[s-3]=false"), toldInAll());
     }
 
     @Test
@@ -197,32 +342,120 @@ class FermionClientStartUnknownTest {
     }
 
     @Test
-    void aStartThatProbablyArrivedIsNotTold() {
+    void aFrameReadWhileTheStartIsSentAnswersForIt() {
+
+        final PlainFermionFixtures.Link link = connect("fast");
+        link.onSend = frame -> hear(link, new FermionMsg.Error("s-1", "unknown workflow"));
+        start("s-1");
+        end(link, ENDED);
+        assertEquals(List.of(), toldInAll());
+    }
+
+    @Test
+    void anAnsweredPingIsNotAnAnswerOfFermion() {
 
         final PlainFermionFixtures.Link link = connect("quiet");
         start("s-1");
         client.reconnect();
         link.pings.forEach(ping -> endpoint.onPong(ping, link.connection()));
         end(link, ENDED);
-        assertEquals(List.of(), toldInAll());
+        assertEquals(List.of("[s-1]=true"), toldInAll(), "an ingress answers it itself");
     }
 
     @Test
-    void theStopTellsTheStartsThatWaitAndThoseOfAConnectionAlreadyCut() {
+    void aStartWaitsAfterOneWhoseSendFailed() {
 
+        final PlainFermionFixtures.Link link = connect("closing");
+        link.onSend = frame -> {
+            link.open = false;
+            throw new IllegalStateException("closed");
+        };
+        start("s-1");
+        start("s-2");
+        end(link, ENDED);
+        assertEquals(List.of("[s-1]=true", "[s-2]=false"), toldInAll());
+    }
+
+    @Test
+    void aStartWhoseConnectionHadClosedBeforeItsSendNeverLeft() {
+
+        start("s-1");
+        final PlainFermionFixtures.Link link = new PlainFermionFixtures.Link("closing");
+        link.onSend = frame -> {
+            if (!link.open) {
+                throw new IllegalStateException("closed");
+            }
+            link.open = !frame.contains("Hello") && !frame.contains("hello");
+        };
+        next[0] = link;
+        client.connect();
+        end(link, ENDED);
+        assertEquals(List.of("[s-1]=false"), toldInAll());
+    }
+
+    @Test
+    void theStopTellsTheStartsOfAConnectionAlreadyCutOnceAndThoseThatWait() {
+
+        client.lastWord = Duration.ofHours(1);
         final PlainFermionFixtures.Link link = connect("cut");
         start("s-1");
         lose(link);
+        start("s-2");
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            assertEquals(List.of("[s-1]=true", "[s-2]=false"), toldInAll());
+            assertEquals(1, warnings.notes("starts=1 sent, not confirmed correlationIds=s-1").size());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void theStopTellsTheStartsOfAnOpenConnectionFermionDidNotAnswerFor(final boolean closeFails) {
+
+        final PlainFermionFixtures.Link link = connect("open");
+        link.closeFails = closeFails;
+        start("s-1");
+        hear(link, new FermionMsg.Error("s-1", "unknown workflow"));
+        start("s-2");
+        assertEquals(List.of("[s-2]=true"), toldInAll());
+        end(link, REFUSED);
+        assertEquals(0, client.pendingCount(), "told: it does not wait again");
+    }
+
+    @Test
+    void anInstanceBothSentAndWaitingAtTheStopGetsOneAnswer() {
+
+        final PlainFermionFixtures.Link link = connect("cut");
+        client.lastWord = Duration.ofHours(1);
+        start("s-1");
+        lose(link);
+        start("s-1");
         start("s-2");
         assertEquals(List.of("[s-1]=true", "[s-2]=false"), toldInAll());
     }
 
     @Test
-    void theStopTellsNothingOfAConnectionThatWorks() {
+    void aStartSubmittedAfterTheStopIsToldOrNamed() {
 
-        connect("works");
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            client.onStop(null);
+            start("s-1");
+            assertEquals(1, warnings.with("start-not-sent correlationId=s-1:").size(), "nobody is told any more");
+        }
+        assertEquals(0, client.pendingCount());
+    }
+
+    @Test
+    void aCallbackThatSubmitsAgainAtTheStopIsToldOnceMoreAndNotForEver() {
+
+        client.onWorkflowStartUnknown((ids, mayHaveStarted) -> {
+            told.add(ids + "=" + mayHaveStarted);
+            ids.forEach(this::start);
+        });
         start("s-1");
-        assertEquals(List.of(), toldInAll(), "closed in order: what was sent before arrives");
+        try (CapturedWarnings warnings = new CapturedWarnings(FermionClient.class)) {
+            assertEquals(List.of("[s-1]=false", "[s-1]=false"), toldInAll());
+            assertEquals(1, warnings.with("start-not-sent correlationId=s-1:").size());
+        }
     }
 
     @Test
@@ -264,14 +497,17 @@ class FermionClientStartUnknownTest {
 
         client.onWorkflowStartUnknown((ids, mayHaveStarted) -> {
             told.addAll(ids);
-            throw new IllegalStateException("sink broke");
+            throw new NoClassDefFoundError("sink broke");
         });
-        for (int i = 1; i <= 2; i++) {
-            final PlainFermionFixtures.Link link = connect("ended-" + i);
-            start("s-" + i);
-            assertDoesNotThrow(() -> end(link, ENDED));
+        try (CapturedErrors errors = new CapturedErrors(StartReports.class)) {
+            for (int i = 1; i <= 2; i++) {
+                final PlainFermionFixtures.Link link = connect("ended-" + i);
+                start("s-" + i);
+                assertDoesNotThrow(() -> end(link, ENDED));
+            }
+            assertEquals(List.of("s-1", "s-2"), toldInAll());
+            assertEquals(2, errors.count(), "an Error too: a class missing from a native executable is one");
         }
-        assertEquals(List.of("s-1", "s-2"), toldInAll());
     }
 
     @Test

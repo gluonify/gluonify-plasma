@@ -52,7 +52,7 @@ class FermionClientShutdownTest {
     }
 
     @Test
-    void theShutdownClosesTheConnectionWhichIsNeverReopenedNorItsQueueReplayed() {
+    void theShutdownClosesTheConnectionWhichIsNeverReopenedForAStartSubmittedAfter() {
 
         FakeFermionServer.accepting = true;
         Waits.until("client connected", () -> client.isConnected() && nodeOpen(), Duration.ofSeconds(20));
@@ -63,10 +63,9 @@ class FermionClientShutdownTest {
         assertFalse(client.isConnected());
         Waits.until("the server sees the channel closed", () -> !nodeOpen(), Duration.ofSeconds(10));
         client.startWorkflow("order-flow", "late", Map.of());
-        assertEquals(1, client.pendingCount());
+        assertEquals(0, client.pendingCount(), "named by a WARN, not kept");
         Waits.holds("no reconnection over several reconnect intervals (1 s)", () -> sessions == FakeFermionServer.sessions && !nodeOpen(),
                 Duration.ofMillis(2500));
-        assertFalse(nodeSentAStart(), "the queue is not replayed");
-        assertEquals(1, client.pendingCount());
+        assertFalse(nodeSentAStart(), "nothing leaves any more");
     }
 }
